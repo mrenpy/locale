@@ -1,0 +1,74 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="/">Проекты</a> / <a href="{{.BackURL}}">{{.Project.Name}}</a> /</div>
+    <h1>Найти и заменить</h1>
+    <p class="muted">Замена слова или имени сразу во всех переводах — например, когда решили иначе писать имя персонажа.</p>
+  </div>
+</div>
+
+{{if not .Lang}}
+<div class="card empty-state"><p>В проекте пока нет языков.</p></div>
+{{else}}
+<form method="get" action="/projects/{{.Project.ID}}/replace" class="card card-pad replace-form">
+  <label class="field">Найти в переводах
+    <input class="input" name="find" value="{{.O.Find}}" required autofocus autocomplete="off">
+  </label>
+  <label class="field">Заменить на
+    <input class="input" name="replace" value="{{.O.Replace}}" autocomplete="off">
+  </label>
+  <label class="field">Язык
+    <select class="input" name="lang">
+      {{range .Langs}}<option value="{{.}}" {{if eq . $.Lang}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <label class="field">Файл
+    <select class="input" name="file">
+      <option value="">Все файлы</option>
+      {{range .Files}}{{if .File}}<option value="{{.File}}" {{if eq .File $.O.File}}selected{{end}}>{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</option>{{end}}{{end}}
+    </select>
+  </label>
+  <div class="replace-opts">
+    <label class="check"><input type="checkbox" name="case" value="1" {{if .O.MatchCase}}checked{{end}}><span>Учитывать регистр</span></label>
+    <label class="check"><input type="checkbox" name="word" value="1" {{if .O.WholeWord}}checked{{end}}><span>Только целые слова</span></label>
+  </div>
+  <button class="btn primary">Показать, что изменится</button>
+</form>
+
+{{if .Searched}}
+{{if .Hits}}
+<section class="card">
+  <div class="list-note">
+    <span>Найдено {{plural .Occurrences "вхождение" "вхождения" "вхождений"}} в {{plural .Total "переводе" "переводах" "переводах"}}.{{if gt .Total (len .Hits)}} Ниже первые {{len .Hits}}; заменено будет во всех.{{end}}</span>
+    <form method="post" action="/projects/{{.Project.ID}}/replace"
+          data-confirm="Заменить «{{.O.Find}}» на «{{.O.Replace}}» в {{plural .Total "переводе" "переводах" "переводах"}}?">
+      <input type="hidden" name="lang" value="{{.Lang}}">
+      <input type="hidden" name="find" value="{{.O.Find}}">
+      <input type="hidden" name="replace" value="{{.O.Replace}}">
+      <input type="hidden" name="file" value="{{.O.File}}">
+      {{if .O.MatchCase}}<input type="hidden" name="case" value="1">{{end}}
+      {{if .O.WholeWord}}<input type="hidden" name="word" value="1">{{end}}
+      <button class="btn small primary">Заменить в {{plural .Total "переводе" "переводах" "переводах"}}</button>
+    </form>
+  </div>
+  <div class="rows-head"><span>Сейчас</span><span>Станет</span><span></span></div>
+  <div class="rows">
+    {{range .Hits}}
+    <a class="row" href="{{.URL}}" title="{{.SourceText}}">
+      <span>{{.Before}}</span>
+      <span>{{.After}}</span>
+      <span class="row-meta">{{.ShortRef}}</span>
+    </a>
+    {{end}}
+  </div>
+</section>
+<p class="hint">Теги и переменные (<code>{b}</code>, <code>[name]</code>) замена не трогает, если вы не ищете саму разметку. Статус переводов сохраняется, прежний текст остаётся в истории каждой строки, перед заменой делается копия базы. Устаревшие строки не затрагиваются.</p>
+{{else}}
+<div class="card empty-state">
+  <h2>Совпадений нет</h2>
+  <p>«{{.O.Find}}» не встречается в переводах ({{.Lang}}){{if .O.File}} файла {{.O.File}}{{end}}{{if .O.WholeWord}} целым словом{{end}}.</p>
+</div>
+{{end}}
+{{end}}
+{{end}}
+{{end}}

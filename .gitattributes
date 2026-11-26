@@ -1,0 +1,7 @@
+# Text is stored with LF in the repository and checked out with the line
+# endings of the machine, whatever its git settings.
+* text=auto
+
+*.exe binary
+*.db binary
+*.zip binary

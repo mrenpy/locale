@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Вход</h1>
+    <p class="lead">Перевод игр на Ren'Py вместе с командой.</p>
+    <form method="post" action="/login" class="form">
+      <label class="field">Имя пользователя <input class="input" name="username" autocomplete="username" required autofocus></label>
+      <label class="field">Пароль <input class="input" name="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary block">Войти</button>
+    </form>
+  </div>
+  <p class="foot">Нет аккаунта? <a href="/register">Зарегистрироваться</a></p>
+</div>
+{{end}}

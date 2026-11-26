@@ -1,0 +1,49 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>Пользователи</h1>
+    {{if .Pending}}<p class="muted">Ждут одобрения: {{.Pending}}. Назначьте роль <b>переводчик</b>, чтобы впустить.</p>{{end}}
+  </div>
+</div>
+<div class="card table-wrap">
+  <table class="table">
+    <thead><tr><th>Пользователь</th><th>Роль</th><th>Проекты</th><th>Регистрация</th><th></th></tr></thead>
+    <tbody>
+    {{range .Users}}
+      <tr>
+        <td>
+          <div class="user-cell">
+            <span class="avatar">{{initial .Username}}</span>{{.Username}}
+            {{if eq .ID $.Me}}<span class="badge">вы</span>{{end}}
+            {{if eq .Role "pending"}}<span class="badge st-untranslated">ждёт одобрения</span>{{end}}
+          </div>
+        </td>
+        <td>
+          <form method="post" action="/admin/users/{{.ID}}/role">
+            <select class="input" name="role" data-autosubmit aria-label="Роль {{.Username}}">
+              <option value="pending" {{if eq .Role "pending"}}selected{{end}}>{{role "pending"}}</option>
+              <option value="translator" {{if eq .Role "translator"}}selected{{end}}>{{role "translator"}}</option>
+              <option value="admin" {{if eq .Role "admin"}}selected{{end}}>{{role "admin"}}</option>
+            </select>
+          </form>
+        </td>
+        <td>
+          {{if eq .Role "admin"}}<span class="muted small">все проекты</span>
+          {{else if .Projects}}<div class="chips">{{range .Projects}}<a href="/projects/{{.ID}}">{{.Name}}</a>{{end}}</div>
+          {{else}}<span class="faint small">нет</span>{{end}}
+        </td>
+        <td class="muted small nowrap"><time datetime="{{isotime .CreatedAt}}" data-local="date">{{.CreatedAt}}</time></td>
+        <td class="right">
+          {{if ne .ID $.Me}}
+          <form method="post" action="/admin/users/{{.ID}}/delete" data-confirm="Удалить пользователя {{.Username}}? Отменить это нельзя.">
+            <button class="linkbtn">удалить</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+<p class="hint">Переводчики видят только проекты, в которые их добавили, — это делается в блоке «Переводчики» на странице проекта. Админы видят всё.</p>
+{{end}}

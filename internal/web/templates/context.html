@@ -1,0 +1,86 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="/">Проекты</a> / <a href="{{.BackURL}}">{{.Project.Name}}</a> /</div>
+    <h1>Контекст игры</h1>
+    <p class="muted">То, что переводчик должен знать, чтобы строка прозвучала правильно. Видно всем участникам проекта прямо в редакторе.</p>
+  </div>
+</div>
+
+<form method="post" action="{{.ContextURL}}" class="context-form">
+  <section class="card card-pad">
+    <h3>Заметки для переводчиков</h3>
+    <label class="sr" for="about">Заметки для переводчиков</label>
+    <textarea class="textarea" id="about" name="about" rows="6" maxlength="4000" placeholder="О чём игра и в каком она тоне. Кто с кем на «ты», а кто на «вы». Как писать имена и названия. Что не переводить.">{{.Project.Notes}}</textarea>
+  </section>
+
+  <section class="card">
+    <div class="card-pad">
+      <h3>Персонажи <span class="count">{{len .Speakers}}</span></h3>
+      <p class="muted small">В сценарии перед репликой стоит короткий код — <code>m "Hey..."</code>. Напишите, кто за ним стоит, и переводчик увидит имя вместо кода.</p>
+    </div>
+    {{if .Speakers}}
+    <div class="table-wrap">
+      <table class="table chars">
+        <thead><tr><th>Код</th><th>Имя</th><th>Кто это</th><th>Пример реплики</th></tr></thead>
+        <tbody>
+        {{range .Speakers}}
+          <tr id="c-{{.Code}}">
+            <td class="nowrap">
+              <span class="speaker">{{.Code}}</span>
+              <span class="faint small">{{if .Lines}}{{plural .Lines "реплика" "реплики" "реплик"}}{{else}}нет реплик{{end}}</span>
+              <input type="hidden" name="code" value="{{.Code}}">
+            </td>
+            <td><input class="input" name="name" value="{{.Name}}" maxlength="80" placeholder="Имя" aria-label="Имя персонажа {{.Code}}"></td>
+            <td><input class="input" name="note" value="{{.Note}}" maxlength="300" placeholder="Пол, роль, манера речи…" aria-label="Кто такой {{.Code}}"></td>
+            <td class="muted small sample">{{if .Sample}}{{trunc .Sample 90}}{{end}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state">
+      <p>Персонажи появятся здесь после импорта файлов с диалогами.</p>
+    </div>
+    {{end}}
+  </section>
+
+  {{if .Lang}}
+  <section class="card" id="glossary">
+    <div class="card-pad">
+      <h3>Глоссарий · {{.Lang}}</h3>
+      <p class="muted small">Имена, названия и термины, которые должны переводиться везде одинаково. Когда термин встречается в строке, редактор показывает его перевод рядом с оригиналом, а модель получает его вместе со строкой.</p>
+      {{if gt (len .LangTabs) 1}}
+      <nav class="lang-tabs gloss-langs" aria-label="Язык глоссария">
+        {{range .LangTabs}}<a class="lang-tab{{if .Cur}} cur{{end}}" href="{{.URL}}#glossary">{{.Label}}</a>{{end}}
+      </nav>
+      <p class="hint">Перед сменой языка сохраните изменения: у каждого языка свой список.</p>
+      {{end}}
+    </div>
+    <div class="table-wrap">
+      <table class="table chars">
+        <thead><tr><th>В оригинале</th><th>Перевод</th><th>Пометка</th></tr></thead>
+        <tbody>
+        {{range .Terms}}
+          <tr>
+            <td><input class="input" name="g_term" value="{{.Term}}" maxlength="100" placeholder="{{if not .Term}}Новый термин{{end}}" aria-label="Термин в оригинале"></td>
+            <td><input class="input" name="g_translation" value="{{.Translation}}" maxlength="200" aria-label="Перевод термина"></td>
+            <td><input class="input" name="g_note" value="{{.Note}}" maxlength="200" placeholder="{{if not .Term}}не склоняется, мужской род…{{end}}" aria-label="Пометка к термину"></td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    <div class="card-pad">
+      <p class="hint">Чтобы удалить термин, очистите первое поле. Регистр при поиске в строке не важен; термин находится только целым словом. Для новых строк после сохранения появятся ещё пустые.</p>
+    </div>
+  </section>
+  {{end}}
+
+  <div class="form-foot">
+    <button class="btn primary">Сохранить</button>
+    <a class="btn ghost" href="{{.BackURL}}">К проекту</a>
+  </div>
+</form>
+{{end}}

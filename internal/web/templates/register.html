@@ -1,0 +1,20 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Регистрация</h1>
+    <p class="lead">{{if .First}}Вы первый пользователь и станете админом.{{else}}Админ должен одобрить аккаунт, прежде чем вы увидите проекты.{{end}}</p>
+    <form method="post" action="/register" class="form">
+      <label class="field">Имя пользователя
+        <input class="input" name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" required autofocus>
+        <small>3–32 символа: латинские буквы, цифры, _ . -</small>
+      </label>
+      <label class="field">Пароль
+        <input class="input" name="password" type="password" autocomplete="new-password" minlength="6" required>
+        <small>Не короче 6 символов</small>
+      </label>
+      <button class="btn primary block">Зарегистрироваться</button>
+    </form>
+  </div>
+  <p class="foot">Уже есть аккаунт? <a href="/login">Войти</a></p>
+</div>
+{{end}}

@@ -1,0 +1,20 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Аккаунт</h1>
+    <p class="lead">Вы вошли как <b>{{.User.Username}}</b> · {{role .User.Role}}</p>
+    <form method="post" action="/account" class="form">
+      <label class="field">Имя пользователя <input class="input" name="username" value="{{.User.Username}}" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" required></label>
+      <label class="field">Новый пароль
+        <input class="input" name="new_password" type="password" autocomplete="new-password" minlength="6">
+        <small>Оставьте пустым, чтобы не менять</small>
+      </label>
+      <label class="field">Текущий пароль
+        <input class="input" name="current_password" type="password" autocomplete="current-password" required>
+        <small>Нужен для подтверждения любых изменений</small>
+      </label>
+      <button class="btn primary block">Сохранить</button>
+    </form>
+  </div>
+</div>
+{{end}}

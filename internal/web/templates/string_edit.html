@@ -1,0 +1,207 @@
+{{define "content"}}
+<div class="ed-head">
+  <a class="back" href="{{.BackURL}}" data-key="back">← {{.Project.Name}}</a>
+  <span class="ed-pos">
+    {{if .Nav.In}}{{.Pos}} из {{.Nav.Total}}{{else}}в списке: {{.Nav.Total}}{{end}}{{if .FilterDesc}} · {{.FilterDesc}}{{end}}
+  </span>
+  <div class="head-actions">
+    {{if gt (len .LangTabs) 1}}{{range .LangTabs}}<a class="btn small{{if .Cur}} primary{{end}}" href="{{.URL}}">{{.Label}}</a>{{end}}{{end}}
+    <a class="btn small{{if not .PrevURL}} disabled{{end}}" {{if .PrevURL}}href="{{.PrevURL}}"{{end}} data-key="prev" title="Предыдущая строка (Alt+↑)">↑ Предыдущая</a>
+    <a class="btn small{{if not .NextURL}} disabled{{end}}" {{if .NextURL}}href="{{.NextURL}}"{{end}} data-key="next" title="Следующая строка (Alt+↓)">↓ Следующая</a>
+  </div>
+</div>
+
+{{if .String.Obsolete}}
+<div class="alert warn" role="status">
+  <span>Этой строки больше нет в игре: она не входит в списки, статистику и экспорт. Перевод сохранён — он может пригодиться для новой формулировки.</span>
+  {{if .IsAdmin}}
+  <form method="post" action="{{.ObsoleteURL}}">
+    <input type="hidden" name="value" value="0">
+    <button class="btn small">Вернуть в работу</button>
+  </form>
+  {{end}}
+</div>
+{{end}}
+
+<div class="layout">
+  <div>
+    <div class="ctx">
+      {{if not .Before}}<div class="ctx-edge">{{if .String.RefFile}}Начало файла {{.String.RefFile}}{{else}}Начало списка{{end}}</div>{{end}}
+      {{range .Before}}{{template "ctxrow" .}}{{end}}
+    </div>
+
+    <section class="card unit">
+      <div class="unit-src">
+        <div class="unit-meta">
+          <span class="badge st-{{.Trans.Status}}"><i class="dot st-{{.Trans.Status}}"></i>{{status .Trans.Status}}</span>
+          {{if .String.Speaker}}
+            <span class="speaker{{if .Who.Named}} named{{end}}" title="Кто говорит эту реплику">{{.Who.Label}}</span>
+            {{if .Who.Named}}<code title="Как это записано в сценарии">{{.String.Speaker}}</code>
+            {{else if .Who.Code}}<a class="small" href="{{.ContextURL}}#c-{{.Who.Code}}" title="Подписать персонажа в контексте игры">кто это?</a>{{end}}
+          {{else if eq .String.Kind "dialog"}}<span>авторский текст</span>{{else}}<span>текст интерфейса</span>{{end}}
+          {{if .String.SayFlags}}<code title="При экспорте сохраняется как есть">{{.String.SayFlags}}</code>{{end}}
+          <span class="faint">{{.String.SourceRef}}</span>
+        </div>
+        {{if .Who.Note}}<p class="who-note">{{.Who.Note}}</p>{{end}}
+        {{if .String.Pre}}<div class="pre-lines" title="Строки того же блока, при экспорте сохраняются как есть">{{.String.Pre}}</div>{{end}}
+        <div class="source" id="source">{{if .String.SourceText}}{{hl .String.SourceText}}{{else}}<span class="none">пустая строка</span>{{end}}</div>
+        {{if .Glossary}}
+        <div class="gloss" id="gloss" aria-label="Термины из глоссария">
+          {{range .Glossary}}<button type="button" class="gloss-term" data-insert="{{.Translation}}" title="Вставить в перевод{{if .Note}} · {{.Note}}{{end}}"><span>{{.Term}}</span> → <b>{{.Translation}}</b>{{if .Note}} <i>{{.Note}}</i>{{end}}</button>{{end}}
+        </div>
+        {{end}}
+      </div>
+
+      <form method="post" action="{{.SaveURL}}" class="unit-dst" id="editor" data-source="{{.String.SourceText}}">
+        <label class="sr" for="text">Перевод ({{.F.Lang}})</label>
+        <textarea id="text" name="text" rows="3" autofocus spellcheck="true" placeholder="Перевод ({{.F.Lang}})…">{{.Trans.Text}}</textarea>
+        <div class="under">
+          <div class="qa" id="qa" aria-live="polite"></div>
+          <span class="counter" id="counter" title="Длина перевода / длина оригинала"></span>
+        </div>
+        <div class="actions">
+          <button class="btn primary" name="action" value="next" title="Сохранить и перейти к следующей строке списка">Сохранить и дальше <kbd>Ctrl ↵</kbd></button>
+          <button class="btn approve" name="action" value="approve_next" title="Сохранить, отметить одобренным и перейти к следующей строке">Одобрить и дальше <kbd>Ctrl ⇧ ↵</kbd></button>
+          <button class="btn" name="action" value="save" title="Сохранить и остаться на этой строке">Сохранить <kbd>Ctrl S</kbd></button>
+          {{if eq .Trans.Status "approved"}}<button class="btn ghost" name="action" value="unapprove">Снять одобрение</button>{{end}}
+          <span class="spacer"></span>
+          <button type="button" class="btn ghost" id="copy-source" title="Заменить перевод текстом оригинала (Alt+C)">Скопировать оригинал</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="ctx">
+      {{range .After}}{{template "ctxrow" .}}{{end}}
+      {{if not .After}}<div class="ctx-edge">{{if .String.RefFile}}Конец файла {{.String.RefFile}}{{else}}Конец списка{{end}}</div>{{end}}
+    </div>
+
+    {{if .Earlier}}
+    <h3 class="sugg-title">Прежняя формулировка этой строки</h3>
+    {{range .Earlier}}
+    <div class="card sugg">
+      <div class="sugg-text">{{.Text}}</div>
+      <div class="sugg-meta">было: «{{trunc .SourceText 200}}» · совпадение {{.Score}}% · <a href="{{.URL}}">открыть</a></div>
+      <button type="button" class="btn small" data-use="{{.Text}}" title="Подставить прежний перевод, чтобы поправить его под новую формулировку">Подставить</button>
+    </div>
+    {{end}}
+    {{end}}
+
+    {{template "mt" .MT}}
+
+    {{if .Suggestions}}
+    <h3 class="sugg-title">Эта фраза уже переведена</h3>
+    {{range .Suggestions}}
+    <div class="card sugg">
+      <div class="sugg-text">{{.Text}}</div>
+      <div class="sugg-meta">
+        {{if .SameProject}}этот проект{{else}}{{.Project}}{{end}}{{if gt .Count 1}} · встречается {{plural .Count "раз" "раза" "раз"}}{{end}}
+        {{if .URL}} · <a href="{{.URL}}">открыть</a>{{end}}
+      </div>
+      <button type="button" class="btn small" data-use="{{.Text}}">Подставить</button>
+    </div>
+    {{end}}
+    {{end}}
+
+    {{if .History}}
+    <details class="history">
+      <summary>История правок <span class="count">{{len .History}}</span></summary>
+      {{range .History}}
+      <div class="card sugg ver{{if .Current}} cur{{end}}">
+        <div class="sugg-text">{{if .Text}}{{.Text}}{{else}}<span class="none">перевод очищен</span>{{end}}</div>
+        <div class="sugg-meta">
+          <time datetime="{{isotime .CreatedAt}}" data-local>{{.CreatedAt}} UTC</time> · {{.By}}{{if .Text}} · {{status .Status}}{{end}}{{if .Current}} · <b>сейчас</b>{{end}}
+        </div>
+        {{if .CanRestore}}
+        <form method="post" action="{{$.RestoreURL}}">
+          <input type="hidden" name="version" value="{{.ID}}">
+          <button class="btn small" title="Сделать эту версию текущим переводом. Нынешний текст останется в истории.">Вернуть</button>
+        </form>
+        {{end}}
+      </div>
+      {{end}}
+      {{if eq (len .History) 30}}<p class="hint">Показаны последние 30 версий.</p>{{end}}
+    </details>
+    {{end}}
+  </div>
+
+  <aside class="side">
+    {{if .NextUntrURL}}
+    <a class="btn block" href="{{.NextUntrURL}}" data-key="next-untr" title="Alt+U">Следующая без перевода →</a>
+    {{end}}
+
+    <section class="card card-pad">
+      <h3>Сведения</h3>
+      <dl class="details">
+        <dt>Язык</dt><dd>{{.F.Lang}}</dd>
+        {{if .String.RenpyID}}<dt>Блок</dt><dd class="mono">{{.String.RenpyID}}</dd>{{end}}
+        <dt>Файл</dt><dd>{{if .String.SourceRef}}{{.String.SourceRef}}{{else}}—{{end}}</dd>
+        <dt>Тип</dt><dd>{{if eq .String.Kind "dialog"}}реплика{{else}}строка интерфейса{{end}}</dd>
+        {{if .String.Obsolete}}<dt>В игре</dt><dd>больше нет</dd>{{end}}
+        {{if .Trans.UpdatedAt}}
+        <dt>Изменено</dt><dd><time datetime="{{isotime .Trans.UpdatedAt}}" data-local>{{.Trans.UpdatedAt}} UTC</time>{{if .Trans.UpdatedByName}} · {{.Trans.UpdatedByName}}{{else}} · импорт{{end}}</dd>
+        {{end}}
+      </dl>
+      {{if and .IsAdmin (not .String.Obsolete)}}
+      <form method="post" action="{{.ObsoleteURL}}" class="mark-obsolete" data-confirm="Пометить строку устаревшей? Она уйдёт из списков, статистики и экспорта; перевод останется в базе.">
+        <input type="hidden" name="value" value="1">
+        <button class="linkbtn" title="Если этой строки больше нет в игре, а сверка этого не заметила">пометить устаревшей</button>
+      </form>
+      {{end}}
+    </section>
+
+    {{if .Project.Notes}}
+    <section class="card card-pad">
+      <h3>Об игре</h3>
+      <p class="about">{{.Project.Notes}}</p>
+      <p class="hint"><a href="{{.ContextURL}}">Контекст игры</a></p>
+    </section>
+    {{end}}
+
+    <section class="card card-pad">
+      <h3>Горячие клавиши</h3>
+      <ul class="keys">
+        <li><span>Сохранить и дальше</span><span><kbd>Ctrl</kbd> <kbd>↵</kbd></span></li>
+        <li><span>Одобрить и дальше</span><span><kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>↵</kbd></span></li>
+        <li><span>Сохранить</span><span><kbd>Ctrl</kbd> <kbd>S</kbd></span></li>
+        <li><span>Предыдущая / следующая</span><span><kbd>Alt</kbd> <kbd>↑</kbd> <kbd>↓</kbd></span></li>
+        <li><span>Следующая без перевода</span><span><kbd>Alt</kbd> <kbd>U</kbd></span></li>
+        <li><span>Скопировать оригинал</span><span><kbd>Alt</kbd> <kbd>C</kbd></span></li>
+        {{if .MT.Enabled}}<li><span>Спросить модель</span><span><kbd>Alt</kbd> <kbd>M</kbd></span></li>{{end}}
+      </ul>
+      <p class="hint">Клик по подсвеченному <span class="tok">{тегу}</span> или <span class="tok">[переменной]</span> в оригинале вставляет их в перевод.</p>
+    </section>
+  </aside>
+</div>
+{{end}}
+
+{{define "ctxrow"}}
+<a class="ctx-row st-{{.Status}}" href="{{.URL}}">
+  <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{hl (trunc .SourceText 200)}}</span>
+  <span>{{if .Text}}{{hl (trunc .Text 200)}}{{else}}<span class="none">нет перевода</span>{{end}}</span>
+</a>
+{{end}}
+
+{{/* Machine suggestions. Also rendered on its own as the answer to POST …/suggest, which htmx swaps in place. */}}
+{{define "mt"}}
+<section id="mt" class="mt">
+  {{if .Enabled}}
+  <div class="mt-head">
+    <h3 class="sugg-title">Варианты от модели</h3>
+    <button type="button" class="btn small" data-key="suggest" title="Отправить строку, соседние реплики и контекст игры модели (Alt+M)"
+            hx-post="{{.SuggestURL}}" hx-include="#text" hx-target="#mt" hx-swap="outerHTML" hx-disabled-elt="this">{{if .Variants}}Спросить ещё раз{{else}}Предложить перевод{{end}}</button>
+    <span class="mt-wait" role="status">Модель думает…</span>
+  </div>
+  {{if .Error}}<p class="mt-error" role="alert">{{.Error}}</p>{{end}}
+  {{range .Variants}}
+  <div class="card sugg">
+    <div class="sugg-text">{{.Text}}</div>
+    {{if .Note}}<div class="sugg-meta">{{.Note}}</div>{{end}}
+    <button type="button" class="btn small" data-use="{{.Text}}">Подставить</button>
+  </div>
+  {{end}}
+  {{if .Variants}}<p class="hint">{{.Model}} · <time datetime="{{isotime .At}}" data-local>{{.At}} UTC</time>. Это черновик: проверьте смысл и теги.</p>{{end}}
+  {{else if .IsAdmin}}
+  <p class="hint">Подсказки модели выключены. Чтобы включить их, задайте серверу ключ API в переменных окружения — <code>ANTHROPIC_API_KEY</code> для Claude или <code>LLM_PROVIDER</code>, <code>LLM_API_KEY</code> и <code>LLM_MODEL</code> для другой модели — и перезапустите его. Подробности в README.</p>
+  {{end}}
+</section>
+{{end}}

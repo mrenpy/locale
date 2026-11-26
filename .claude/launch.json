@@ -1,0 +1,35 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "locale-dev",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:ADDR='127.0.0.1:8097'; $env:DB=\"$env:TEMP\\locale-dev\\locale.db\"; $env:ANTHROPIC_API_KEY=''; $env:ANTHROPIC_AUTH_TOKEN=''; go run ."
+      ],
+      "port": 8097
+    },
+    {
+      "name": "locale-dev-compat",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:ADDR='127.0.0.1:8097'; $env:DB=\"$env:TEMP\\locale-dev\\locale.db\"; $env:ANTHROPIC_API_KEY=''; $env:LLM_PROVIDER='compatible'; $env:LLM_BASE_URL='http://127.0.0.1:8098/v1'; $env:LLM_MODEL='stand-in-model'; go run ."
+      ],
+      "port": 8097
+    },
+    {
+      "name": "locale-dev-llm",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:ADDR='127.0.0.1:8097'; $env:DB=\"$env:TEMP\\locale-dev\\locale.db\"; $env:ANTHROPIC_BASE_URL='http://127.0.0.1:8098'; $env:ANTHROPIC_API_KEY='not-a-real-key'; go run ."
+      ],
+      "port": 8097
+    }
+  ]
+}

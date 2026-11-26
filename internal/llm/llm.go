@@ -1,0 +1,344 @@
+// Package llm asks a language model for translation suggestions.
+//
+// One request is one line: the model gets the line, the lines around it, the
+// team's notes about the game and its characters, and answers with a few
+// variants. Nothing here writes translations — a person picks and edits.
+//
+// Two kinds of provider are supported: Claude through Anthropic's official
+// SDK (claude.go), and anything that speaks the OpenAI chat-completions
+// protocol — OpenAI itself, DeepSeek, Gemini, Mistral, OpenRouter, a local
+// Ollama, … (openai.go). FromEnv picks one from the server's environment.
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+)
+
+const maxVariants = 3
+
+// Suggester offers translations of a line.
+type Suggester interface {
+	Suggest(ctx context.Context, req Request) (*Result, error)
+	// Describe names the provider and model, for the server log.
+	Describe() string
+}
+
+// Character is what the team wrote about one speaker code.
+type Character struct {
+	Code string
+	Name string
+	Note string
+}
+
+// Line is one string of the script.
+type Line struct {
+	Speaker     string // as written in the script: `m`, `e happy`, `"Narrator"`; "" for narration
+	Text        string
+	Translation string // existing translation, if any
+}
+
+// Request describes the line to translate and everything known around it.
+type Request struct {
+	Lang       string // target language as Ren'Py names it, e.g. "russian"
+	Interface  bool   // an interface string (menu, button) rather than dialogue
+	GameNotes  string
+	Characters []Character
+	Before     []Line
+	Line       Line // Translation holds the translator's current draft, if any
+	After      []Line
+	// Earlier holds wordings this line had before it was edited in the game,
+	// with the translations the team made for them.
+	Earlier []Line
+	// Glossary holds the team's fixed translations of terms found in the line.
+	Glossary []Term
+}
+
+// Term is a glossary entry: a name or term of the original and the
+// translation the team has settled on.
+type Term struct {
+	Term        string
+	Translation string
+	Note        string
+}
+
+// Variant is one suggested translation.
+type Variant struct {
+	Text string `json:"text"`
+	Note string `json:"note"` // what sets it apart, in a few words; may be empty
+}
+
+// Result is the model's answer.
+type Result struct {
+	Variants []Variant
+	Model    string // the model that answered
+}
+
+// Kinds of failure, for telling the user what to do about it.
+const (
+	KindAuth        = "auth"        // key missing, wrong or without access
+	KindRateLimit   = "rate_limit"  // 429
+	KindRefused     = "refused"     // declined by a safety filter
+	KindRequest     = "request"     // the API rejected the request (bad model name, …)
+	KindUnavailable = "unavailable" // the API is overloaded or down
+	KindNetwork     = "network"     // could not reach the API
+	KindAnswer      = "answer"      // answered, but not with usable variants
+)
+
+// Error is a failed suggestion request.
+type Error struct {
+	Kind   string
+	Detail string
+}
+
+func (e *Error) Error() string { return "llm: " + e.Kind + ": " + e.Detail }
+
+// ---------- configuration ----------
+
+// Base URLs of providers with an OpenAI-compatible API, so that
+// LLM_PROVIDER=deepseek is enough. LLM_BASE_URL overrides them.
+var presets = map[string]string{
+	"openai":     "https://api.openai.com/v1",
+	"deepseek":   "https://api.deepseek.com/v1",
+	"gemini":     "https://generativelanguage.googleapis.com/v1beta/openai",
+	"mistral":    "https://api.mistral.ai/v1",
+	"groq":       "https://api.groq.com/openai/v1",
+	"xai":        "https://api.x.ai/v1",
+	"openrouter": "https://openrouter.ai/api/v1",
+	"ollama":     "http://localhost:11434/v1",
+}
+
+// Providers lists the values LLM_PROVIDER accepts.
+func Providers() []string {
+	names := []string{"anthropic", "compatible"}
+	for name := range presets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// FromEnv builds the suggester the server's environment asks for. It returns
+// nil when suggestions are not configured, and an error when they are
+// configured wrongly — better to refuse to start than to stay silently off.
+//
+//	LLM_PROVIDER  anthropic (Claude), one of the presets above, or
+//	              "compatible" for any other OpenAI-compatible API
+//	LLM_API_KEY   the provider's key
+//	LLM_MODEL     model name; required except for Claude
+//	LLM_BASE_URL  API address; required for "compatible"
+//	LLM_EFFORT    Claude only: low | medium | high | xhigh | max
+//
+// Claude also works with nothing but ANTHROPIC_API_KEY set: the Anthropic
+// SDK reads its credentials itself. LOCALE_LLM=1 turns Claude on for setups
+// where the SDK finds them some other way (a profile from `ant auth login`).
+func FromEnv() (Suggester, error) {
+	get := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
+	provider := strings.ToLower(get("LLM_PROVIDER"))
+	key, model, base := get("LLM_API_KEY"), get("LLM_MODEL"), get("LLM_BASE_URL")
+
+	if provider == "" {
+		switch {
+		case get("ANTHROPIC_API_KEY") != "" || get("ANTHROPIC_AUTH_TOKEN") != "" || get("LOCALE_LLM") != "":
+			provider = "anthropic"
+		case base != "":
+			provider = "compatible"
+		default:
+			return nil, nil
+		}
+	}
+
+	switch provider {
+	case "off", "none":
+		return nil, nil
+	case "anthropic", "claude":
+		var opts []option.RequestOption
+		if key != "" && get("ANTHROPIC_API_KEY") == "" {
+			opts = append(opts, option.WithAPIKey(key))
+		}
+		return New(model, get("LLM_EFFORT"), opts...), nil
+	}
+
+	preset, known := presets[provider]
+	if !known && provider != "compatible" {
+		return nil, fmt.Errorf("LLM_PROVIDER=%q is not known; use one of: %s", provider, strings.Join(Providers(), ", "))
+	}
+	if base == "" {
+		base = preset
+	}
+	if base == "" {
+		return nil, fmt.Errorf("LLM_PROVIDER=compatible needs LLM_BASE_URL, e.g. https://api.example.com/v1")
+	}
+	if model == "" {
+		return nil, fmt.Errorf("LLM_PROVIDER=%s needs LLM_MODEL: the model name as the provider's documentation spells it", provider)
+	}
+	return NewOpenAICompatible(base, key, model), nil
+}
+
+// ---------- prompt ----------
+
+func systemPrompt(req Request) string {
+	var b strings.Builder
+	b.WriteString(`You are helping a small team translate a visual novel made with Ren'Py. A translator is looking at one line and wants suggestions for it in the target language. They will pick one and edit it by hand, so offer what a careful literary translator would write, not a word-for-word gloss.
+
+`)
+	fmt.Fprintf(&b, "Target language: %q. This is the name of the game's translation folder (game/tl/%s), so read it as the name of a language.\n\n", req.Lang, req.Lang)
+	b.WriteString(`The text is shown on screen in the game. Most of it is spoken dialogue: a good suggestion sounds like something this character would say, fits the lines around it, and stays consistent with what the team has already translated — names, forms of address, recurring terms. Interface strings (menus, buttons, labels) want the short, conventional wording players expect.
+
+Ren'Py markup has to come through unchanged, because the engine reads it:
+- text tags in curly braces, such as {b}…{/b}, {i}, {w}, {p}, {color=#f00}…{/color};
+- interpolations in square brackets, such as [name] or [player.name!t];
+- printf-style placeholders such as %s and %(name)s;
+- the doubled characters {{ [[ %% — they stand for a literal brace, bracket or percent sign;
+- line breaks.
+Keep every one of them, spelled exactly as in the original, placed where it fits the translated sentence. Do not translate what is inside them.
+`)
+
+	if notes := strings.TrimSpace(req.GameNotes); notes != "" {
+		b.WriteString("\nWhat the team says about the game. Follow it:\n<game_notes>\n")
+		b.WriteString(notes)
+		b.WriteString("\n</game_notes>\n")
+	}
+
+	// sorted, so the prompt is byte-for-byte the same for every line of a project
+	chars := make([]Character, 0, len(req.Characters))
+	for _, c := range req.Characters {
+		if c.Code != "" && (c.Name != "" || c.Note != "") {
+			chars = append(chars, c)
+		}
+	}
+	sort.Slice(chars, func(i, j int) bool { return chars[i].Code < chars[j].Code })
+	if len(chars) > 0 {
+		b.WriteString("\nThe script names each speaker by a short code. This is who the codes are, in the team's words:\n<characters>\n")
+		for _, c := range chars {
+			b.WriteString(c.Code)
+			b.WriteString(" — ")
+			b.WriteString(strings.Join(nonEmpty(c.Name, c.Note), ". "))
+			b.WriteString("\n")
+		}
+		b.WriteString("</characters>\n")
+	}
+
+	b.WriteString(`
+Answer with one to three variants. More than one is worth it only when they differ in something the translator would care about — register, tone, a different reading of an ambiguous line — so do not pad the list with near-duplicates. Give each variant a note of a few words, written in Russian for the team, saying what sets it apart; leave the note empty when there is a single variant or nothing needs saying.`)
+	return b.String()
+}
+
+func userPrompt(req Request) string {
+	names := map[string]string{}
+	for _, c := range req.Characters {
+		names[c.Code] = c.Name
+	}
+	who := func(l Line) string {
+		if l.Speaker == "" {
+			return "narration"
+		}
+		code, _, _ := strings.Cut(l.Speaker, " ")
+		if name := names[code]; name != "" {
+			return name + " (" + l.Speaker + ")"
+		}
+		return l.Speaker
+	}
+	context := func(b *strings.Builder, tag string, lines []Line) {
+		if len(lines) == 0 {
+			return
+		}
+		fmt.Fprintf(b, "<%s>\n", tag)
+		for _, l := range lines {
+			fmt.Fprintf(b, "[%s] %s\n", who(l), l.Text)
+			if l.Translation != "" {
+				fmt.Fprintf(b, "    translated as: %s\n", l.Translation)
+			}
+		}
+		fmt.Fprintf(b, "</%s>\n\n", tag)
+	}
+
+	var b strings.Builder
+	context(&b, "lines_before", req.Before)
+	if req.Interface {
+		b.WriteString("Translate this interface string:\n<line>\n")
+	} else {
+		fmt.Fprintf(&b, "Translate this line. Speaker: %s.\n<line>\n", who(req.Line))
+	}
+	b.WriteString(req.Line.Text)
+	b.WriteString("\n</line>\n")
+	if len(req.Glossary) > 0 {
+		b.WriteString("\nThe team's glossary has these terms of the line. Use their translations, in whatever grammatical form the sentence needs unless a note says otherwise:\n<glossary>\n")
+		for _, t := range req.Glossary {
+			fmt.Fprintf(&b, "%s — %s", t.Term, t.Translation)
+			if t.Note != "" {
+				fmt.Fprintf(&b, " (%s)", t.Note)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("</glossary>\n")
+	}
+	if len(req.Earlier) > 0 {
+		b.WriteString("\nThe game used to word this line differently, and the team had translated that wording. Keep what still fits, so the line stays in the voice it had:\n<earlier_wording>\n")
+		for _, l := range req.Earlier {
+			fmt.Fprintf(&b, "%s\n    translated as: %s\n", l.Text, l.Translation)
+		}
+		b.WriteString("</earlier_wording>\n")
+	}
+	if req.Line.Translation != "" {
+		b.WriteString("\nThe translator's current version — offer improvements or alternatives rather than repeating it:\n<current_translation>\n")
+		b.WriteString(req.Line.Translation)
+		b.WriteString("\n</current_translation>\n")
+	}
+	if len(req.After) > 0 {
+		b.WriteString("\n")
+		context(&b, "lines_after", req.After)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func nonEmpty(parts ...string) []string {
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ---------- answer ----------
+
+// parseVariants reads `{"variants": [{"text": …, "note": …}]}`.
+func parseVariants(text string) ([]Variant, error) {
+	var answer struct {
+		Variants []Variant `json:"variants"`
+	}
+	if err := json.Unmarshal([]byte(text), &answer); err != nil {
+		return nil, &Error{Kind: KindAnswer, Detail: "not JSON: " + err.Error()}
+	}
+	return answer.Variants, nil
+}
+
+// result tidies the variants a model returned: drops empty ones and
+// duplicates, keeps at most maxVariants.
+func result(variants []Variant, model string) (*Result, error) {
+	res := &Result{Model: model}
+	seen := map[string]bool{}
+	for _, v := range variants {
+		v.Text = strings.ReplaceAll(v.Text, "\r\n", "\n")
+		v.Note = strings.TrimSpace(v.Note)
+		if strings.TrimSpace(v.Text) == "" || seen[v.Text] {
+			continue
+		}
+		seen[v.Text] = true
+		if res.Variants = append(res.Variants, v); len(res.Variants) == maxVariants {
+			break
+		}
+	}
+	if len(res.Variants) == 0 {
+		return nil, &Error{Kind: KindAnswer, Detail: "no variants"}
+	}
+	return res, nil
+}

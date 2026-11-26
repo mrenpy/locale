@@ -1,0 +1,30 @@
+{{define "content"}}
+<div class="page-head">
+  <h1>Проекты</h1>
+  {{if .IsAdmin}}<a class="btn primary" href="/projects/new">Новый проект</a>{{end}}
+</div>
+{{if .Projects}}
+<div class="project-grid">
+  {{range .Projects}}
+  <a class="card project-card" href="/projects/{{.ID}}">
+    <h2>{{.Name}}</h2>
+    <p class="sub">{{plural .Strings "строка" "строки" "строк"}}{{if not .Langs}} · языков пока нет{{end}}</p>
+    {{range .Langs}}
+    <div class="lang-progress" title="Одобрено: {{.Approved}}, переведено: {{.Translated}}, осталось: {{.Remaining}}">
+      <span>{{.Lang}}</span>
+      <div class="bar"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>
+      <span class="pct">{{.Pct}}%</span>
+    </div>
+    {{end}}
+  </a>
+  {{end}}
+</div>
+{{else}}
+<div class="card empty-state">
+  <h2>Проектов пока нет</h2>
+  {{if .IsAdmin}}<p>Создайте проект для игры, затем импортируйте файлы из <code>game/tl/&lt;язык&gt;/</code>.</p>
+  <a class="btn primary" href="/projects/new">Новый проект</a>
+  {{else}}<p>Попросите админа добавить вас в проект.</p>{{end}}
+</div>
+{{end}}
+{{end}}

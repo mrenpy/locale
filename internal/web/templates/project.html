@@ -1,0 +1,238 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="/">Проекты</a> /</div>
+    <h1>{{.Project.Name}}</h1>
+  </div>
+  {{if .F.Lang}}
+  <div class="head-actions">
+    <details class="menu">
+      <summary class="btn">Экспорт</summary>
+      <div class="menu-list">
+        <a href="{{.Export.Zip}}">
+          <b>Архив по файлам игры</b>
+          <span>.zip с папкой <code>{{.F.Lang}}</code>: распакуйте в <code>game/tl/</code> с заменой файлов</span>
+        </a>
+        <a href="{{.Export.File}}">
+          <b>Одним файлом</b>
+          <span>.rpy — только если в <code>game/tl/{{.F.Lang}}/</code> нет других файлов с переводом</span>
+        </a>
+      </div>
+    </details>
+    {{if .StartURL}}<a class="btn primary" href="{{.StartURL}}">Начать перевод →</a>{{end}}
+  </div>
+  {{end}}
+</div>
+
+{{if .LangTabs}}
+<nav class="lang-tabs" aria-label="Язык">
+  {{range .LangTabs}}<a class="lang-tab{{if .Cur}} cur{{end}}" href="{{.URL}}">{{.Label}} <span class="pct">{{.Pct}}%</span></a>{{end}}
+</nav>
+{{end}}
+
+{{if .Stats.Total}}
+<section class="card progress-card">
+  <div class="progress-top">
+    <span class="big">{{.Stats.Pct}}%</span>
+    <span class="muted">переведено · {{.F.Lang}}</span>
+  </div>
+  <div class="bar"><i class="appr" style="width:{{.Stats.ApprovedPct}}%"></i><i class="tr" style="width:{{.Stats.TranslatedPct}}%"></i></div>
+  <div class="legend">
+    <span><i class="dot st-approved"></i>Одобрено <b>{{.Stats.Approved}}</b></span>
+    <span><i class="dot st-translated"></i>Переведено <b>{{.Stats.Translated}}</b></span>
+    <span><i class="dot st-untranslated"></i>Не переведено <b>{{.Stats.Remaining}}</b></span>
+    <span>Всего <b>{{.Stats.Total}}</b></span>
+  </div>
+</section>
+{{end}}
+
+<div class="layout">
+  <section class="card">
+    {{if .Stats.Total}}
+    <form class="toolbar" method="get" action="/projects/{{.Project.ID}}">
+      <input type="hidden" name="lang" value="{{.F.Lang}}">
+      {{if .F.Status}}<input type="hidden" name="status" value="{{.F.Status}}">{{end}}
+      <label class="search">
+        <span class="sr">Поиск</span>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        {{/* results update while typing; Enter still submits the form normally */}}
+        <input class="input" type="search" name="q" value="{{.F.Q}}" placeholder="Поиск по оригиналу, переводу или id блока…" autocomplete="off"
+               hx-get="/projects/{{.Project.ID}}" hx-include="closest form" hx-trigger="input changed delay:300ms"
+               hx-target="#list" hx-select="#list" hx-swap="outerHTML" hx-replace-url="true">
+      </label>
+      <select class="input" name="file" aria-label="Файл" data-autosubmit>
+        <option value="">Все файлы</option>
+        {{range .GameFiles}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.File}}</option>{{end}}
+        {{if .EngineFiles}}<optgroup label="Встроенные Ren'Py">
+          {{range .EngineFiles}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.Short}}</option>{{end}}
+        </optgroup>{{end}}
+      </select>
+    </form>
+    {{end}}
+
+    <div id="list">
+      {{if .Stats.Total}}
+      <nav class="seg" aria-label="Статус">
+        {{range .StatusTabs}}<a href="{{.URL}}" {{if .Cur}}class="cur"{{end}}>{{if .Value}}<i class="dot st-{{.Value}}"></i>{{end}}{{.Label}} <span class="n">{{.Count}}</span></a>{{end}}
+      </nav>
+      {{end}}
+
+      {{if eq .F.Status "errors"}}
+      <div class="list-note err">
+        <span>Эти переводы Ren'Py, скорее всего, не сможет показать: игра остановится с ошибкой или выведет строку испорченной. Что исправить, написано под каждым.</span>
+        {{if .Problems}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>
+        <a class="small" href="{{.ForceExport.File}}">одним файлом</a>{{end}}
+      </div>
+      {{else if eq .F.Status "warnings"}}
+      <div class="list-note">
+        <span>Игра с этими переводами работает, но в них что-то не как в оригинале: пропал тег или переменная, другой перенос строки, лишний пробел. Часть таких отличий задумана — правьте только настоящие промахи.</span>
+      </div>
+      {{end}}
+
+      {{if .Rows}}
+      <div class="rows-head"><span>Оригинал</span><span>Перевод · {{.F.Lang}}</span><span></span></div>
+      <div class="rows">
+        {{range .Rows}}
+        <a class="row st-{{.Status}}{{if .Obsolete}} obsolete{{end}}" href="{{.URL}}" title="{{if .Obsolete}}этой строки больше нет в игре · {{end}}{{status .Status}}">
+          <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{if .SourceText}}{{hl (trunc .SourceText 240)}}{{else}}<span class="none">пусто</span>{{end}}</span>
+          <span>{{if .Text}}{{hl (trunc .Text 240)}}{{else}}<span class="none">нет перевода</span>{{end}}
+            {{range .Issues}}<span class="issue{{if .IsError}} err{{end}}">{{.Text}}</span>{{end}}</span>
+          <span class="row-meta">{{.ShortRef}}</span>
+        </a>
+        {{end}}
+      </div>
+      <div class="list-foot">
+        <span>{{.First}}–{{.Last}} из {{.Total}}{{if .Filtered}} · <a href="{{.ClearURL}}">сбросить фильтры</a>{{end}}{{if .IsAdmin}} · <a href="{{.ReplaceURL}}" title="Заменить слово или имя сразу во всех переводах">найти и заменить</a>{{end}}</span>
+        {{if gt .Pages 1}}
+        <nav class="pager" aria-label="Страницы">
+          {{if gt .Page 1}}<a href="{{.PrevPage}}" rel="prev" aria-label="Предыдущая страница">←</a>{{else}}<span class="off">←</span>{{end}}
+          {{range .PageLinks}}{{if .Gap}}<span>…</span>{{else if .Cur}}<span class="cur">{{.N}}</span>{{else}}<a href="{{.URL}}">{{.N}}</a>{{end}}{{end}}
+          {{if lt .Page .Pages}}<a href="{{.NextPage}}" rel="next" aria-label="Следующая страница">→</a>{{else}}<span class="off">→</span>{{end}}
+        </nav>
+        {{end}}
+      </div>
+      {{else if .Stats.Total}}
+      <div class="empty-state">
+        <h2>Ничего не найдено</h2>
+        <p>{{if eq .F.Status "untranslated"}}{{if or .F.Q .F.File}}Непереведённых строк по этим фильтрам нет.{{else}}Всё переведено ({{.F.Lang}}).{{end}}
+          {{else if eq .F.Status "errors"}}Ошибок разметки нет — можно экспортировать.
+          {{else if eq .F.Status "warnings"}}Замечаний нет.
+          {{else}}По этим фильтрам строк нет.{{end}}</p>
+        {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
+      </div>
+      {{else}}
+      <div class="empty-state">
+        <h2>Строк пока нет</h2>
+        <p>Запустите <b>Generate Translations</b> в лаунчере Ren'Py и импортируйте .rpy файлы из <code>game/tl/&lt;язык&gt;/</code>.</p>
+      </div>
+      {{end}}
+    </div>
+  </section>
+
+  <aside class="side">
+    {{if or .GameFiles .EngineFiles}}
+    <section class="card card-pad">
+      <h3>Файлы</h3>
+      <div class="file-list">
+        <a class="file-item{{if not .F.File}} cur{{end}}" href="{{.AllFiles}}"><span class="name">Все файлы</span><span class="n">{{.Stats.Done}} / {{.Stats.Total}}</span></a>
+        {{range .GameFiles}}{{template "fileitem" .}}{{end}}
+        {{if .EngineFiles}}
+        <details {{if .EngineOpen}}open{{end}}>
+          <summary class="file-item" title="Меню, диалоги и сообщения самого движка">
+            <span class="name">Встроенные Ren'Py <span class="faint">· {{plural (len .EngineFiles) "файл" "файла" "файлов"}}</span></span><span class="n">{{.Engine.Done}} / {{.Engine.Total}}</span>
+            <div class="bar thin"><i class="appr" style="width:{{.Engine.ApprovedPct}}%"></i><i class="tr" style="width:{{.Engine.TranslatedPct}}%"></i></div>
+          </summary>
+          {{range .EngineFiles}}{{template "fileitem" .}}{{end}}
+        </details>
+        {{end}}
+      </div>
+    </section>
+    {{end}}
+
+    {{if .Stats.Total}}
+    <section class="card card-pad">
+      <h3>Контекст</h3>
+      {{if .Project.Notes}}<p class="about clamp">{{.Project.Notes}}</p>{{end}}
+      <p class="muted small">{{if .Speakers}}Персонажей подписано: {{.Named}} из {{.Speakers}}.{{else if not .Project.Notes}}Заметки об игре и персонажах для переводчиков.{{end}}</p>
+      <a class="btn block" href="{{.ContextURL}}">{{if or .Named .Project.Notes}}Открыть контекст{{else}}Заполнить контекст{{end}}</a>
+    </section>
+    {{end}}
+
+    <section class="card card-pad">
+      <h3>Импорт</h3>
+      <form method="post" action="/projects/{{.Project.ID}}/import" enctype="multipart/form-data" class="form">
+        <label class="drop" data-drop>
+          <input type="file" name="files" accept=".rpy" multiple required>
+          <b data-drop-label>Выберите .rpy файлы</b>
+          <span data-drop-hint>или перетащите их сюда</span>
+        </label>
+        <label class="check"><input type="checkbox" name="overwrite" value="1"><span>Заменять переводы, которые отличаются от файла</span></label>
+        <button class="btn block">Импортировать</button>
+      </form>
+      <p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена галочка.</p>
+
+      {{if .IsAdmin}}
+      <details class="sync">
+        <summary>Игра обновилась? Сверка строк</summary>
+        <p class="hint">Когда реплику правят в игре, Ren'Py заводит для неё новый блок, а старый оставляет в файлах. Чтобы убрать такие строки из работы:</p>
+        <ol class="hint steps">
+          <li>В лаунчере Ren'Py запустите <b>Generate Translations</b> для языка, которого у игры ещё нет, например <code>fresh</code>.</li>
+          <li>Загрузите сюда все файлы из <code>game/tl/fresh/</code>.</li>
+        </ol>
+        <form method="post" action="/projects/{{.Project.ID}}/sync" enctype="multipart/form-data" class="form">
+          <label class="drop" data-drop>
+            <input type="file" name="files" accept=".rpy" multiple required>
+            <b data-drop-label>Выберите свежие .rpy</b>
+            <span data-drop-hint>все файлы папки сразу</span>
+          </label>
+          <button class="btn block">Сверить</button>
+        </form>
+        <p class="hint">Строки, которых в свежем наборе нет, станут устаревшими: уйдут из списков, статистики и экспорта, но останутся в базе вместе с переводом. Новые строки добавятся. Сами переводы из этих файлов не берутся.</p>
+      </details>
+      {{end}}
+    </section>
+
+    {{if .IsAdmin}}
+    <section class="card card-pad" id="members">
+      <h3>Переводчики <span class="count">{{len .Members}}</span></h3>
+      {{if .Members}}
+      <ul class="members">
+        {{range .Members}}
+        <li>
+          <span class="avatar">{{initial .Username}}</span> {{.Username}}
+          <form method="post" action="/projects/{{$.Project.ID}}/members/remove" data-confirm="Убрать {{.Username}} из проекта?">
+            <input type="hidden" name="user_id" value="{{.ID}}"><button class="linkbtn">убрать</button>
+          </form>
+        </li>
+        {{end}}
+      </ul>
+      {{else}}<p class="muted small" style="margin-bottom:10px">Пока никого. Админам проект доступен и так.</p>{{end}}
+      {{if .NonMembers}}
+      <form method="post" action="/projects/{{.Project.ID}}/members/add" class="inline-form">
+        <select class="input" name="user_id" aria-label="Переводчик">
+          {{range .NonMembers}}<option value="{{.ID}}">{{.Username}}</option>{{end}}
+        </select>
+        <button class="btn">Добавить</button>
+      </form>
+      {{else}}<p class="hint">Новых людей сначала нужно одобрить на странице <a href="/admin/users">Пользователи</a>.</p>{{end}}
+    </section>
+
+    <section class="card card-pad">
+      <h3>Добавить язык</h3>
+      <form method="post" action="/projects/{{.Project.ID}}/languages" class="inline-form">
+        <input class="input" name="code" placeholder="например, russian" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="32" required aria-label="Название языка">
+        <button class="btn">Добавить</button>
+      </form>
+      <p class="hint">Имя папки из <code>game/tl/</code>. При импорте язык добавляется сам.</p>
+    </section>
+    {{end}}
+  </aside>
+</div>
+{{end}}
+
+{{define "fileitem"}}
+<a class="file-item{{if .Cur}} cur{{end}}" href="{{.URL}}" title="{{.File}}">
+  <span class="name">{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</span><span class="n">{{.Done}} / {{.Total}}</span>
+  <div class="bar thin"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>
+</a>
+{{end}}

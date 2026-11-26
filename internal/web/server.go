@@ -1,0 +1,2190 @@
+// Package web contains the HTTP handlers and UI for the localization tool.
+package web
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"locale/internal/db"
+	"locale/internal/llm"
+	"locale/internal/qa"
+	"locale/internal/rpy"
+)
+
+//go:embed all:static
+var staticFS embed.FS
+
+//go:embed all:templates
+var templatesFS embed.FS
+
+const (
+	sessionTTL   = 30 * 24 * time.Hour
+	perPage      = 50
+	contextLines = 3
+
+	// what a language model is shown around the line it translates
+	llmLinesBefore = 6
+	llmLinesAfter  = 3
+	llmTimeout     = 2 * time.Minute
+	llmConcurrent  = 4 // requests to the model running at once
+
+	historyShown = 30 // versions of a translation listed in the editor
+
+	// how alike, in percent, an obsolete string must be to count as an
+	// earlier wording of the line being translated
+	similarMinScore = 60
+
+	glossaryBlankRows = 5   // empty rows for new terms on the context page
+	replaceShown      = 200 // translations listed in a search-and-replace preview
+
+	backupEvery      = 23 * time.Hour  // a copy is due once the newest is older than this
+	backupCheck      = time.Hour       // how often that is looked at
+	backupBeforeBulk = 5 * time.Minute // an overwriting import first makes a copy, unless one is this fresh
+)
+
+type Server struct {
+	db      *db.DB
+	tmpls   map[string]*template.Template
+	dataDir string
+
+	llm      llm.Suggester // nil: machine suggestions are off
+	llmSlots chan struct{} // limits concurrent requests to the model
+
+	backupDir  string
+	backupKeep int // copies to keep; 0: automatic copies are off
+	backupMu   sync.Mutex
+}
+
+// New builds the server. suggester may be nil: the editor then has no
+// machine suggestions.
+func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, error) {
+	ver, err := assetVersion()
+	if err != nil {
+		return nil, err
+	}
+	funcs := template.FuncMap{
+		"trunc": func(s string, n int) string {
+			r := []rune(s)
+			if len(r) <= n {
+				return s
+			}
+			return string(r[:n]) + "…"
+		},
+		"add":    func(a, b int) int { return a + b },
+		"hl":     highlight,
+		"asset":  func(name string) string { return "/static/" + name + "?v=" + ver },
+		"status": statusLabel,
+		"role":   roleLabel,
+		"plural": plural,
+		// stored timestamps are UTC "YYYY-MM-DD HH:MM:SS"; app.js shows them in local time
+		"isotime": func(s string) string { return strings.Replace(s, " ", "T", 1) + "Z" },
+		"initial": func(s string) string {
+			for _, r := range s {
+				return strings.ToUpper(string(r))
+			}
+			return "?"
+		},
+	}
+
+	pages, err := fs.ReadDir(templatesFS, "templates")
+	if err != nil {
+		return nil, err
+	}
+	tmpls := map[string]*template.Template{}
+	for _, p := range pages {
+		if p.IsDir() || p.Name() == "base.html" {
+			continue
+		}
+		name := strings.TrimSuffix(p.Name(), ".html")
+		t := template.New("base").Funcs(funcs)
+		if _, err := t.ParseFS(templatesFS, "templates/base.html", "templates/"+p.Name()); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", p.Name(), err)
+		}
+		tmpls[name] = t
+	}
+	return &Server{
+		db: database, tmpls: tmpls, dataDir: dataDir,
+		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
+		backupDir: filepath.Join(dataDir, "backups"),
+	}, nil
+}
+
+// StartBackups makes the server keep copies of the database next to it, in
+// backups/: one right away if the newest is older than a day, then about one
+// a day, keeping the newest keep. With keep <= 0 no copies are made on their
+// own; an admin can still make one from the Server page.
+func (s *Server) StartBackups(keep int) {
+	if keep <= 0 {
+		return
+	}
+	s.backupKeep = keep
+	go func() {
+		for {
+			s.backupIfOlder(backupEvery)
+			time.Sleep(backupCheck)
+		}
+	}()
+}
+
+// backupIfOlder makes a copy unless the newest one is younger than age.
+func (s *Server) backupIfOlder(age time.Duration) {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	list, err := db.ListBackups(s.backupDir)
+	if err != nil {
+		log.Printf("backup: %v", err)
+		return
+	}
+	if len(list) > 0 && time.Since(list[0].Time) < age {
+		return
+	}
+	if b, err := s.db.Backup(s.backupDir, s.backupKeep); err != nil {
+		log.Printf("backup: %v", err)
+	} else {
+		log.Printf("backup: %s", filepath.Join(s.backupDir, b.Name))
+	}
+}
+
+// assetVersion hashes the embedded static files so their URLs change whenever
+// the binary ships new ones and browsers can cache them forever.
+func assetVersion() (string, error) {
+	h := sha1.New()
+	err := fs.WalkDir(staticFS, "static", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := staticFS.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		h.Write([]byte(path))
+		h.Write(data)
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:10], err
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// static
+	staticSub, _ := fs.Sub(staticFS, "static")
+	files := http.StripPrefix("/static/", http.FileServer(http.FS(staticSub)))
+	mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		files.ServeHTTP(w, r)
+	})
+
+	// auth
+	mux.HandleFunc("GET /login", s.loginForm)
+	mux.HandleFunc("POST /login", s.login)
+	mux.HandleFunc("GET /register", s.registerForm)
+	mux.HandleFunc("POST /register", s.register)
+	mux.HandleFunc("POST /logout", s.logout)
+	mux.Handle("GET /pending", s.requireAuth(http.HandlerFunc(s.pending)))
+
+	// authed
+	mux.Handle("GET /{$}", s.requireAuth(http.HandlerFunc(s.home)))
+	mux.Handle("GET /projects/new", s.requireAuth(http.HandlerFunc(s.newProjectForm)))
+	mux.Handle("POST /projects/new", s.requireAuth(http.HandlerFunc(s.createProject)))
+	mux.Handle("GET /projects/{id}", s.requireAuth(http.HandlerFunc(s.projectPage)))
+	mux.Handle("POST /projects/{id}/import", s.requireAuth(http.HandlerFunc(s.importFiles)))
+	mux.Handle("GET /projects/{id}/export", s.requireAuth(http.HandlerFunc(s.exportLang)))
+	mux.Handle("POST /projects/{id}/languages", s.requireAuth(http.HandlerFunc(s.addLanguage)))
+	mux.Handle("POST /projects/{id}/members/add", s.requireAuth(http.HandlerFunc(s.addMember)))
+	mux.Handle("POST /projects/{id}/members/remove", s.requireAuth(http.HandlerFunc(s.removeMember)))
+	mux.Handle("GET /projects/{id}/context", s.requireAuth(http.HandlerFunc(s.contextPage)))
+	mux.Handle("POST /projects/{id}/context", s.requireAuth(http.HandlerFunc(s.contextSave)))
+	mux.Handle("GET /projects/{pid}/strings/{sid}", s.requireAuth(http.HandlerFunc(s.stringEdit)))
+	mux.Handle("POST /projects/{pid}/strings/{sid}/save", s.requireAuth(http.HandlerFunc(s.stringSave)))
+	mux.Handle("POST /projects/{pid}/strings/{sid}/suggest", s.requireAuth(http.HandlerFunc(s.stringSuggest)))
+	mux.Handle("POST /projects/{pid}/strings/{sid}/restore", s.requireAuth(http.HandlerFunc(s.stringRestore)))
+	mux.Handle("POST /projects/{pid}/strings/{sid}/obsolete", s.requireAuth(http.HandlerFunc(s.stringObsolete)))
+	mux.Handle("POST /projects/{id}/sync", s.requireAuth(http.HandlerFunc(s.syncSources)))
+	mux.Handle("GET /projects/{id}/replace", s.requireAuth(http.HandlerFunc(s.replacePage)))
+	mux.Handle("POST /projects/{id}/replace", s.requireAuth(http.HandlerFunc(s.replaceApply)))
+	mux.Handle("GET /admin/server", s.requireAuth(http.HandlerFunc(s.adminServer)))
+	mux.Handle("POST /admin/backups", s.requireAuth(http.HandlerFunc(s.backupNow)))
+	mux.Handle("GET /admin/backups/{name}", s.requireAuth(http.HandlerFunc(s.backupDownload)))
+	mux.Handle("GET /admin/users", s.requireAuth(http.HandlerFunc(s.adminUsers)))
+	mux.Handle("POST /admin/users/{id}/role", s.requireAuth(http.HandlerFunc(s.setRole)))
+	mux.Handle("POST /admin/users/{id}/delete", s.requireAuth(http.HandlerFunc(s.deleteUser)))
+	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
+	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
+
+	return mux
+}
+
+// ---------- helpers ----------
+
+type ctxKey string
+
+const ctxUser ctxKey = "user"
+
+func (s *Server) currentUser(r *http.Request) *db.User {
+	u, _ := r.Context().Value(ctxUser).(*db.User)
+	return u
+}
+
+func (s *Server) isAdmin(u *db.User) bool { return u != nil && u.Role == "admin" }
+
+// sessionUser returns the logged-in user, or nil.
+func (s *Server) sessionUser(r *http.Request) *db.User {
+	cookie, err := r.Cookie("sid")
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	u, err := s.db.UserBySession(cookie.Value)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := s.sessionUser(r)
+		if u == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		if (u.Role == "pending") != (r.URL.Path == "/pending") {
+			if u.Role == "pending" {
+				http.Redirect(w, r, "/pending", http.StatusSeeOther)
+			} else {
+				http.Redirect(w, r, "/", http.StatusSeeOther)
+			}
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUser, u)))
+	})
+}
+
+// Flash is a one-time message shown on the next page.
+type Flash struct {
+	Kind string // ok | err | toast
+	Msg  string
+}
+
+func setFlash(w http.ResponseWriter, kind, msg string) {
+	// the message travels in a cookie, and Cyrillic takes six bytes a letter
+	// there: past this length browsers would drop it whole
+	if r := []rune(msg); len(r) > 600 {
+		msg = string(r[:600]) + "…"
+	}
+	http.SetCookie(w, &http.Cookie{Name: "flash", Value: kind + "." + url.QueryEscape(msg),
+		Path: "/", MaxAge: 60, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+
+func popFlash(w http.ResponseWriter, r *http.Request) *Flash {
+	c, err := r.Cookie("flash")
+	if err != nil {
+		return nil
+	}
+	http.SetCookie(w, &http.Cookie{Name: "flash", Value: "", Path: "/", MaxAge: -1})
+	kind, msg, ok := strings.Cut(c.Value, ".")
+	if !ok {
+		return nil
+	}
+	msg, _ = url.QueryUnescape(msg)
+	if msg == "" {
+		return nil
+	}
+	return &Flash{Kind: kind, Msg: msg}
+}
+
+// page renders a full page. It adds the common template data.
+func (s *Server) page(w http.ResponseWriter, r *http.Request, name string, data map[string]any) {
+	s.pageStatus(w, r, http.StatusOK, name, data)
+}
+
+func (s *Server) pageStatus(w http.ResponseWriter, r *http.Request, code int, name string, data map[string]any) {
+	t, ok := s.tmpls[name]
+	if !ok {
+		http.Error(w, "template not found: "+name, http.StatusInternalServerError)
+		return
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	u := s.currentUser(r)
+	data["User"] = u
+	data["IsAdmin"] = s.isAdmin(u)
+	if _, has := data["Title"]; !has {
+		data["Title"] = ""
+	}
+	if _, has := data["Section"]; !has {
+		data["Section"] = ""
+	}
+	data["Flash"] = popFlash(w, r)
+
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "base", data); err != nil {
+		log.Printf("render %s: %v", name, err)
+		http.Error(w, "template error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_, _ = w.Write(buf.Bytes())
+}
+
+// fail renders an error page.
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	if code >= 500 {
+		log.Printf("%s %s: %s", r.Method, r.URL.Path, msg)
+	}
+	title := "Ошибка"
+	switch code {
+	case http.StatusForbidden:
+		title = "Нет доступа"
+	case http.StatusNotFound:
+		title = "Не найдено"
+	case http.StatusInternalServerError:
+		title = "Ошибка сервера"
+	}
+	s.pageStatus(w, r, code, "error", map[string]any{"Title": title, "Code": code, "Message": msg})
+}
+
+// ---------- wording ----------
+//
+// The interface is in Russian. Statuses and roles keep their English names in
+// the database, URLs and CSS classes; these helpers give the words to show.
+
+func statusLabel(status string) string {
+	switch status {
+	case "untranslated":
+		return "не переведено"
+	case "translated":
+		return "переведено"
+	case "approved":
+		return "одобрено"
+	case db.StatusObsolete:
+		return "устаревшие"
+	case db.StatusErrors:
+		return "с ошибками"
+	case db.StatusWarnings:
+		return "с замечаниями"
+	}
+	return status
+}
+
+func roleLabel(role string) string {
+	switch role {
+	case "admin":
+		return "админ"
+	case "translator":
+		return "переводчик"
+	case "pending":
+		return "ожидает"
+	}
+	return role
+}
+
+// plural picks the Russian form for n: plural(3, "файл", "файла", "файлов")
+// gives "3 файла".
+func plural(n int, one, few, many string) string {
+	form := many
+	switch m10, m100 := n%10, n%100; {
+	case m10 == 1 && m100 != 11:
+		form = one
+	case m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14):
+		form = few
+	}
+	return fmt.Sprintf("%d %s", n, form)
+}
+
+// highlight escapes s and marks Ren'Py text tags, interpolations and line
+// breaks, which must survive translation untouched. What counts as markup is
+// decided by the checks (qa.Token); app.js has the same pattern.
+func highlight(s string) template.HTML {
+	var b strings.Builder
+	last := 0
+	for _, loc := range qa.Token.FindAllStringIndex(s, -1) {
+		b.WriteString(template.HTMLEscapeString(s[last:loc[0]]))
+		tok := s[loc[0]:loc[1]]
+		if tok == "{{" || tok == "[[" || tok == "%%" {
+			b.WriteString(template.HTMLEscapeString(tok))
+		} else {
+			b.WriteString(`<span class="tok">`)
+			b.WriteString(template.HTMLEscapeString(tok))
+			b.WriteString(`</span>`)
+		}
+		last = loc[1]
+	}
+	b.WriteString(template.HTMLEscapeString(s[last:]))
+	return template.HTML(strings.ReplaceAll(b.String(), "\n", "<span class=\"nl\">↵</span>\n"))
+}
+
+var (
+	reUsername = regexp.MustCompile(`^[A-Za-z0-9_.\-]{3,32}$`)
+	reLangCode = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,31}$`)
+)
+
+func atoiDef(v string, def int) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return def
+	}
+	return n
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- URLs ----------
+
+// filterFrom reads list filters from the query string. The language falls
+// back to the project's first one; it is "" only if the project has none.
+func filterFrom(q url.Values, langs []string) db.Filter {
+	f := db.Filter{
+		Lang:   q.Get("lang"),
+		Status: q.Get("status"),
+		Q:      strings.TrimSpace(q.Get("q")),
+		File:   q.Get("file"),
+	}
+	if !contains(langs, f.Lang) {
+		f.Lang = ""
+		if len(langs) > 0 {
+			f.Lang = langs[0]
+		}
+	}
+	switch f.Status {
+	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings:
+	default:
+		f.Status = ""
+	}
+	return f
+}
+
+func filterValues(f db.Filter) url.Values {
+	v := url.Values{}
+	if f.Lang != "" {
+		v.Set("lang", f.Lang)
+	}
+	if f.Status != "" {
+		v.Set("status", f.Status)
+	}
+	if f.Q != "" {
+		v.Set("q", f.Q)
+	}
+	if f.File != "" {
+		v.Set("file", f.File)
+	}
+	return v
+}
+
+func withQuery(path string, v url.Values) string {
+	if len(v) == 0 {
+		return path
+	}
+	return path + "?" + v.Encode()
+}
+
+func projectURL(pid int64, f db.Filter, page int) string {
+	v := filterValues(f)
+	if page > 1 {
+		v.Set("page", strconv.Itoa(page))
+	}
+	return withQuery(fmt.Sprintf("/projects/%d", pid), v)
+}
+
+func stringURL(pid, sid int64, f db.Filter) string {
+	return withQuery(fmt.Sprintf("/projects/%d/strings/%d", pid, sid), filterValues(f))
+}
+
+// ---------- auth ----------
+
+func (s *Server) startSession(w http.ResponseWriter, userID int64) error {
+	token, err := newToken()
+	if err != nil {
+		return err
+	}
+	if err := s.db.CreateSession(token, userID, sessionTTL); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{Name: "sid", Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds())})
+	return nil
+}
+
+func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
+	if s.sessionUser(r) != nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.page(w, r, "login", map[string]any{"Title": "Вход"})
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+	u, err := s.db.UserByName(username)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PassHash), []byte(password)) != nil {
+		setFlash(w, "err", "Неверное имя пользователя или пароль.")
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	if err := s.startSession(w, u.ID); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) registerForm(w http.ResponseWriter, r *http.Request) {
+	if s.sessionUser(r) != nil {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	count, _ := s.db.CountUsers()
+	s.page(w, r, "register", map[string]any{"Title": "Регистрация", "First": count == 0})
+}
+
+func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+	back := func(msg string) {
+		setFlash(w, "err", msg)
+		http.Redirect(w, r, "/register", http.StatusSeeOther)
+	}
+	if !reUsername.MatchString(username) {
+		back("Имя пользователя: 3–32 символа, только латинские буквы, цифры и _ . -")
+		return
+	}
+	if len(password) < 6 {
+		back("Пароль должен быть не короче 6 символов.")
+		return
+	}
+	count, _ := s.db.CountUsers()
+	role := "pending"
+	if count == 0 {
+		role = "admin"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		back("Пароль слишком длинный.")
+		return
+	}
+	id, err := s.db.CreateUser(username, string(hash), role)
+	if err != nil {
+		back("Это имя уже занято.")
+		return
+	}
+	if err := s.startSession(w, id); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("sid"); err == nil {
+		_ = s.db.DeleteSession(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: "sid", Value: "", Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
+	s.page(w, r, "pending", map[string]any{"Title": "Ожидание одобрения"})
+}
+
+func newToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// ---------- projects ----------
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	projects, err := s.db.ListProjects(u.ID, s.isAdmin(u))
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	type card struct {
+		db.Project
+		Strings int
+		Langs   []db.LangProgress
+	}
+	cards := make([]card, 0, len(projects))
+	for _, p := range projects {
+		langs, total, _ := s.db.LanguageProgress(p.ID)
+		cards = append(cards, card{p, total, langs})
+	}
+	s.page(w, r, "projects", map[string]any{"Title": "Проекты", "Projects": cards, "Section": "projects"})
+}
+
+func (s *Server) newProjectForm(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Создавать проекты могут только админы.")
+		return
+	}
+	s.page(w, r, "project_new", map[string]any{"Title": "Новый проект", "Section": "projects"})
+}
+
+func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Создавать проекты могут только админы.")
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" || len(name) > 100 {
+		setFlash(w, "err", "Укажите название проекта (до 100 символов).")
+		http.Redirect(w, r, "/projects/new", http.StatusSeeOther)
+		return
+	}
+	id, err := s.db.CreateProject(name)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/projects/%d", id), http.StatusSeeOther)
+}
+
+// project resolves {id}, checks access and loads the project. On failure it
+// has already written the response.
+func (s *Server) project(w http.ResponseWriter, r *http.Request, param string, adminOnly bool) (*db.Project, bool) {
+	id, err := strconv.ParseInt(r.PathValue(param), 10, 64)
+	if err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такого проекта нет.")
+		return nil, false
+	}
+	u := s.currentUser(r)
+	if ok, err := s.db.CanAccessProject(u.ID, id, s.isAdmin(u)); err != nil || !ok {
+		s.fail(w, r, http.StatusForbidden, "Вы не участник этого проекта.")
+		return nil, false
+	}
+	if adminOnly && !s.isAdmin(u) {
+		s.fail(w, r, http.StatusForbidden, "Это может делать только админ.")
+		return nil, false
+	}
+	p, err := s.db.ProjectByID(id)
+	if err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такого проекта нет.")
+		return nil, false
+	}
+	return p, true
+}
+
+type link struct {
+	Label string
+	URL   string
+	Cur   bool
+	Count int
+	Pct   int
+	Value string
+}
+
+type pageLink struct {
+	N   int
+	URL string
+	Cur bool
+	Gap bool // an ellipsis instead of a link
+}
+
+// pageLinks builds "1 … 4 5 [6] 7 8 … 12".
+func pageLinks(cur, pages int, mk func(int) string) []pageLink {
+	var out []pageLink
+	prev := 0
+	for n := 1; n <= pages; n++ {
+		if n != 1 && n != pages && (n < cur-2 || n > cur+2) {
+			continue
+		}
+		if n-prev > 1 {
+			out = append(out, pageLink{Gap: true})
+		}
+		out = append(out, pageLink{N: n, URL: mk(n), Cur: n == cur})
+		prev = n
+	}
+	return out
+}
+
+func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", false)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	langs, _ := s.db.ListLanguages(p.ID)
+	f := filterFrom(r.URL.Query(), langs)
+	page := atoiDef(r.URL.Query().Get("page"), 1)
+
+	rows, total, err := s.db.ListStrings(p.ID, f, page, perPage)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pages := max((total+perPage-1)/perPage, 1)
+	if page > pages { // e.g. a stale link after strings left the filter
+		http.Redirect(w, r, projectURL(p.ID, f, pages), http.StatusSeeOther)
+		return
+	}
+
+	files, stats, _ := s.db.FileStats(p.ID, f.Lang)
+	langProgress, _, _ := s.db.LanguageProgress(p.ID)
+
+	// counts on the status tabs follow the file filter
+	scope := stats
+	type fileItem struct {
+		db.FileProgress
+		URL string
+		Cur bool
+	}
+	var gameFiles, engineFiles []fileItem
+	var engine db.Progress // Ren'Py's built-in files, shown as one folded group
+	engineOpen := false
+	for _, fp := range files {
+		if fp.File == "" {
+			continue // strings without a location cannot be filtered by file
+		}
+		ff := f
+		ff.File = fp.File
+		it := fileItem{fp, projectURL(p.ID, ff, 1), fp.File == f.File}
+		if it.Cur {
+			scope = fp.Progress
+		}
+		if fp.Engine {
+			engineFiles = append(engineFiles, it)
+			engine.Total += fp.Total
+			engine.Translated += fp.Translated
+			engine.Approved += fp.Approved
+			engineOpen = engineOpen || it.Cur
+		} else {
+			gameFiles = append(gameFiles, it)
+		}
+	}
+	allFiles := f
+	allFiles.File = ""
+
+	statusTabs := []link{
+		{Label: "Все", Value: "", Count: scope.Total},
+		{Label: "Не переведено", Value: "untranslated", Count: scope.Remaining()},
+		{Label: "Переведено", Value: "translated", Count: scope.Translated},
+		{Label: "Одобрено", Value: "approved", Count: scope.Approved},
+	}
+	// what the checks found; these tabs, like the next, appear once there is something in them
+	problems, remarks, _ := s.db.IssueCounts(p.ID, f.Lang, f.File)
+	if problems > 0 || f.Status == db.StatusErrors {
+		statusTabs = append(statusTabs, link{Label: "Ошибки", Value: db.StatusErrors, Count: problems})
+	}
+	if remarks > 0 || f.Status == db.StatusWarnings {
+		statusTabs = append(statusTabs, link{Label: "Замечания", Value: db.StatusWarnings, Count: remarks})
+	}
+	// strings the game no longer has
+	if gone, _ := s.db.ObsoleteCount(p.ID, f.File); gone > 0 || f.Status == db.StatusObsolete {
+		statusTabs = append(statusTabs, link{Label: "Устаревшие", Value: db.StatusObsolete, Count: gone})
+	}
+	for i := range statusTabs {
+		sf := f
+		sf.Status = statusTabs[i].Value
+		statusTabs[i].URL = projectURL(p.ID, sf, 1)
+		statusTabs[i].Cur = f.Status == statusTabs[i].Value
+	}
+
+	langTabs := make([]link, 0, len(langProgress))
+	for _, lp := range langProgress {
+		lf := f
+		lf.Lang = lp.Lang
+		langTabs = append(langTabs, link{Label: lp.Lang, URL: projectURL(p.ID, lf, 1), Cur: lp.Lang == f.Lang, Pct: lp.Pct()})
+	}
+
+	// "Start translating": the first untranslated string within the file filter
+	startURL := ""
+	uf := db.Filter{Lang: f.Lang, Status: "untranslated", File: f.File}
+	if f.Lang != "" {
+		if id, _ := s.db.FirstMatch(p.ID, uf); id != 0 {
+			startURL = stringURL(p.ID, id, uf)
+		}
+	}
+
+	chars, _ := s.db.Characters(p.ID)
+	type row struct {
+		db.StringRow
+		URL    string
+		Who    who
+		Issues []qa.Issue // what the checks say, for rows that have something
+	}
+	list := make([]row, len(rows))
+	for i, sr := range rows {
+		list[i] = row{StringRow: sr, URL: stringURL(p.ID, sr.ID, f), Who: describe(chars, sr.Speaker)}
+		if sr.QA != qa.None {
+			list[i].Issues = qa.Check(sr.SourceText, sr.Text)
+		}
+	}
+
+	// the "Context" box: how many of the speakers have been given a name
+	speakers, _ := s.db.Speakers(p.ID)
+	named := 0
+	for _, sp := range speakers {
+		if sp.Name != "" {
+			named++
+		}
+	}
+
+	data := map[string]any{
+		"Title":       p.Name,
+		"Section":     "projects",
+		"Project":     p,
+		"F":           f,
+		"Filtered":    f.Status != "" || f.Q != "" || f.File != "",
+		"ClearURL":    projectURL(p.ID, db.Filter{Lang: f.Lang}, 1),
+		"Rows":        list,
+		"Total":       total,
+		"First":       (page-1)*perPage + 1,
+		"Last":        (page-1)*perPage + len(rows),
+		"Page":        page,
+		"Pages":       pages,
+		"PageLinks":   pageLinks(page, pages, func(n int) string { return projectURL(p.ID, f, n) }),
+		"PrevPage":    projectURL(p.ID, f, page-1),
+		"NextPage":    projectURL(p.ID, f, page+1),
+		"Stats":       stats,
+		"GameFiles":   gameFiles,
+		"EngineFiles": engineFiles,
+		"Engine":      engine,
+		"EngineOpen":  engineOpen,
+		"AllFiles":    projectURL(p.ID, allFiles, 1),
+		"StatusTabs":  statusTabs,
+		"LangTabs":    langTabs,
+		"StartURL":    startURL,
+		"Export":      exportLinks(p.ID, f.Lang, ""),
+		"ForceExport": exportLinks(p.ID, f.Lang, "1"), // past the stop that errors put up
+		"Problems":    problems,
+		"ContextURL":  contextURL(p.ID, f.Lang),
+		// search and replace starts from what the list is searching for
+		"ReplaceURL": withQuery(fmt.Sprintf("/projects/%d/replace", p.ID), func() url.Values {
+			v := url.Values{"lang": {f.Lang}}
+			if f.Q != "" {
+				v.Set("find", f.Q)
+			}
+			if f.File != "" {
+				v.Set("file", f.File)
+			}
+			return v
+		}()),
+		"Speakers": len(speakers),
+		"Named":    named,
+	}
+	if s.isAdmin(u) {
+		members, _ := s.db.ListMembers(p.ID)
+		translators, _ := s.db.ListTranslators()
+		memberIDs := map[int64]bool{}
+		for _, m := range members {
+			memberIDs[m.ID] = true
+		}
+		var nonMembers []db.User
+		for _, t := range translators {
+			if !memberIDs[t.ID] {
+				nonMembers = append(nonMembers, t)
+			}
+		}
+		data["Members"] = members
+		data["NonMembers"] = nonMembers
+	}
+	s.page(w, r, "project", data)
+}
+
+func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", false)
+	if !ok {
+		return
+	}
+	back := fmt.Sprintf("/projects/%d", p.ID)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	files := r.MultipartForm.File["files"]
+	if len(files) == 0 {
+		setFlash(w, "err", "Сначала выберите один или несколько .rpy файлов.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	overwrite := r.FormValue("overwrite") == "1"
+	if overwrite && s.backupKeep > 0 {
+		// replacing translations in bulk: keep a way back to the state before it
+		s.backupIfOlder(backupBeforeBulk)
+	}
+
+	var total db.ImportResult
+	var problems []string
+	imported := 0
+	for _, fh := range files {
+		entries, problem := readTL(fh)
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		res, err := s.db.ImportEntries(p.ID, entries, overwrite, s.currentUser(r).ID)
+		if err != nil {
+			problems = append(problems, fh.Filename+": "+err.Error())
+			continue
+		}
+		total.Add(res)
+		imported++
+	}
+
+	var parts []string
+	if imported > 0 {
+		parts = append(parts, fmt.Sprintf("Импорт: %s, %s (новых: %d).",
+			plural(imported, "файл", "файла", "файлов"),
+			plural(total.New+total.Existing, "строка", "строки", "строк"), total.New))
+		tr := fmt.Sprintf("Переводы: добавлено %d", total.TrAdded)
+		if total.TrUpdated > 0 {
+			tr += fmt.Sprintf(", заменено %d", total.TrUpdated)
+		}
+		if total.TrKept > 0 {
+			tr += fmt.Sprintf(", отличаются от файла и оставлены как были: %d", total.TrKept)
+		}
+		if total.Untranslated > 0 {
+			tr += fmt.Sprintf(", пустых или совпадающих с оригиналом: %d", total.Untranslated)
+		}
+		parts = append(parts, tr+".")
+	}
+	if len(problems) > 0 {
+		parts = append(parts, "Пропущено: "+strings.Join(problems, "; ")+".")
+	}
+	kind := "ok"
+	if imported == 0 {
+		kind = "err"
+	}
+	setFlash(w, kind, strings.Join(parts, " "))
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// readTL reads an uploaded translation file. If it cannot be used, it says
+// why in words fit to show the user.
+func readTL(fh *multipart.FileHeader) (entries []rpy.Entry, problem string) {
+	if !strings.HasSuffix(strings.ToLower(fh.Filename), ".rpy") {
+		return nil, fh.Filename + " — не .rpy файл"
+	}
+	f, err := fh.Open()
+	if err != nil {
+		return nil, fh.Filename + " не удалось прочитать"
+	}
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return nil, fh.Filename + " не удалось прочитать"
+	}
+	if !utf8.Valid(data) {
+		return nil, fh.Filename + " — не UTF-8 (файлы Ren'Py должны быть в UTF-8)"
+	}
+	entries, _ = rpy.Parse(fh.Filename, data)
+	if len(entries) == 0 {
+		return nil, fh.Filename + " — нет блоков translate (нужны файлы из game/tl/<язык>/)"
+	}
+	return entries, ""
+}
+
+// syncSources compares the project with a fresh set of the game's strings:
+// what is no longer in the game is marked obsolete, what is new is added.
+// See db.SyncSources. All files are judged together, and a file that cannot
+// be read cancels the whole sync — half a set would bury living strings.
+func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	back := fmt.Sprintf("/projects/%d", p.ID)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+
+	var all []rpy.Entry
+	var problems []string
+	for _, fh := range r.MultipartForm.File["files"] {
+		entries, problem := readTL(fh)
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		all = append(all, entries...)
+	}
+	switch {
+	case len(problems) > 0:
+		setFlash(w, "err", "Сверка не выполнена, ничего не изменено: "+strings.Join(problems, "; ")+".")
+	case len(all) == 0:
+		setFlash(w, "err", "Сначала выберите свежие .rpy файлы игры.")
+	default:
+		if s.backupKeep > 0 {
+			s.backupIfOlder(backupBeforeBulk)
+		}
+		res, err := s.db.SyncSources(p.ID, all)
+		if err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		msg := fmt.Sprintf("Сверка выполнена: в наборе %s. Новых: %d, устарело: %d, вернулось в работу: %d.",
+			plural(res.Current, "строка", "строки", "строк"), res.New, res.Obsoleted, res.Revived)
+		if n := len(res.Untouched); n > 0 {
+			msg += fmt.Sprintf(" Не затронуты файлы, которых нет в наборе: %s.", someOf(res.Untouched, 4))
+		}
+		setFlash(w, "ok", msg)
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// someOf lists up to n names and says how many more there are.
+func someOf(names []string, n int) string {
+	if len(names) <= n {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s и ещё %d", strings.Join(names[:n], ", "), len(names)-n)
+}
+
+func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", false)
+	if !ok {
+		return
+	}
+	langs, _ := s.db.ListLanguages(p.ID)
+	lang := r.URL.Query().Get("lang")
+	if !contains(langs, lang) {
+		s.fail(w, r, http.StatusNotFound, "В проекте нет такого языка.")
+		return
+	}
+	// Markup the game cannot read is better met here than in the game: show
+	// the lines first. The list has a button to export regardless.
+	if r.URL.Query().Get("force") != "1" {
+		if problems, _, _ := s.db.IssueCounts(p.ID, lang, ""); problems > 0 {
+			setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
+				plural(problems, "перевод", "перевода", "переводов")))
+			http.Redirect(w, r, projectURL(p.ID, db.Filter{Lang: lang, Status: db.StatusErrors}, 1), http.StatusSeeOther)
+			return
+		}
+	}
+	rows, err := s.db.AllStringsForExport(p.ID, lang)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// In script order; byFile sorts them into the files Ren'Py would use.
+	entries := make([]rpy.Entry, 0, len(rows))
+	byFile := map[string][]rpy.Entry{}
+	for _, row := range rows {
+		if row.Text == "" && !row.Stored {
+			continue // no translation: Ren'Py falls back to the source
+		}
+		e := rpy.Entry{
+			Kind:      row.Kind,
+			Lang:      lang,
+			RenpyID:   row.RenpyID,
+			Source:    row.SourceText,
+			Target:    row.Text,
+			Speaker:   row.Speaker,
+			SayFlags:  row.SayFlags,
+			Pre:       row.Pre,
+			SourceRef: row.SourceRef,
+			Seq:       row.Seq,
+		}
+		entries = append(entries, e)
+		file := rpy.TLPath(row.RefFile, row.RefRank == 1)
+		byFile[file] = append(byFile[file], e)
+	}
+
+	if r.URL.Query().Get("format") != "zip" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rpy.FileName(p.Name, lang)))
+		_, _ = io.WriteString(w, rpy.Export(entries, lang))
+		return
+	}
+
+	archive, err := tlArchive(byFile, lang)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := strings.TrimSuffix(rpy.FileName(p.Name, lang), ".rpy") + "_tl.zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	_, _ = w.Write(archive)
+}
+
+// exportLinks are the two ways to download a language: as an archive laid
+// out like game/tl/, or as one combined .rpy file.
+func exportLinks(pid int64, lang, force string) map[string]string {
+	base := fmt.Sprintf("/projects/%d/export", pid)
+	v := url.Values{"lang": {lang}}
+	if force != "" {
+		v.Set("force", force)
+	}
+	file := withQuery(base, v)
+	v.Set("format", "zip")
+	return map[string]string{"Zip": withQuery(base, v), "File": file}
+}
+
+// tlArchive packs translations the way game/tl/ holds them: a folder named
+// after the language with one .rpy per source file of the game, and
+// common.rpy for the engine's own strings. Unpacked into game/tl/ over what
+// is there, it replaces those files one for one and touches nothing else —
+// which a single combined file cannot do: next to the old files it would
+// give Ren'Py two translations of every line.
+//
+// Each file has its dialogue first, then one strings block, as Ren'Py
+// writes them.
+func tlArchive(byFile map[string][]rpy.Entry, lang string) ([]byte, error) {
+	names := make([]string, 0, len(byFile))
+	for name := range byFile {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	now := time.Now()
+	for _, name := range names {
+		entries := byFile[name]
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].Kind == rpy.KindDialog && entries[j].Kind != rpy.KindDialog
+		})
+		f, err := zw.CreateHeader(&zip.FileHeader{Name: lang + "/" + name, Method: zip.Deflate, Modified: now})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := io.WriteString(f, rpy.Export(entries, lang)); err != nil {
+			return nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *Server) addLanguage(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	code := strings.TrimSpace(r.FormValue("code"))
+	if !reLangCode.MatchString(code) {
+		setFlash(w, "err", "Язык называется так же, как его папка в game/tl/: латинские буквы, цифры и _ (например, russian).")
+		http.Redirect(w, r, fmt.Sprintf("/projects/%d", p.ID), http.StatusSeeOther)
+		return
+	}
+	if err := s.db.EnsureLanguage(p.ID, code, code); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	http.Redirect(w, r, projectURL(p.ID, db.Filter{Lang: code}, 1), http.StatusSeeOther)
+}
+
+func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	if uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64); uid > 0 {
+		_ = s.db.AddMember(p.ID, uid)
+	}
+	http.Redirect(w, r, fmt.Sprintf("/projects/%d#members", p.ID), http.StatusSeeOther)
+}
+
+func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	if uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64); uid > 0 {
+		_ = s.db.RemoveMember(p.ID, uid)
+	}
+	http.Redirect(w, r, fmt.Sprintf("/projects/%d#members", p.ID), http.StatusSeeOther)
+}
+
+// ---------- strings ----------
+
+// stringCtx resolves the project and string of a /projects/{pid}/strings/{sid}
+// request, plus the list filter the editor was opened with.
+func (s *Server) stringCtx(w http.ResponseWriter, r *http.Request) (*db.Project, *db.String, db.Filter, []string, bool) {
+	var f db.Filter
+	p, ok := s.project(w, r, "pid", false)
+	if !ok {
+		return nil, nil, f, nil, false
+	}
+	id, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
+	if err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такой строки нет.")
+		return nil, nil, f, nil, false
+	}
+	row, err := s.db.StringByID(id)
+	if err != nil || row.ProjectID != p.ID {
+		s.fail(w, r, http.StatusNotFound, "В этом проекте нет такой строки.")
+		return nil, nil, f, nil, false
+	}
+	langs, _ := s.db.ListLanguages(p.ID)
+	if l := r.URL.Query().Get("lang"); l != "" && !contains(langs, l) {
+		// never fall back silently: a save would land in another language
+		s.fail(w, r, http.StatusNotFound, "В проекте нет языка «"+l+"».")
+		return nil, nil, f, nil, false
+	}
+	f = filterFrom(r.URL.Query(), langs)
+	if f.Lang == "" {
+		setFlash(w, "err", "Сначала добавьте в проект язык.")
+		http.Redirect(w, r, fmt.Sprintf("/projects/%d", p.ID), http.StatusSeeOther)
+		return nil, nil, f, nil, false
+	}
+	return p, row, f, langs, true
+}
+
+func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
+	p, row, f, langs, ok := s.stringCtx(w, r)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	tr, err := s.db.TranslationFor(row.ID, f.Lang)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	nav, err := s.db.Navigate(row, f)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// next untranslated string after this one, wrapping around to the start
+	uf := db.Filter{Lang: f.Lang, Status: "untranslated"}
+	nextUntr, _ := s.db.NextMatch(row, uf)
+	if nextUntr == 0 {
+		if id, _ := s.db.FirstMatch(p.ID, uf); id != row.ID {
+			nextUntr = id
+		}
+	}
+
+	chars, _ := s.db.Characters(p.ID)
+	type ctxRow struct {
+		db.StringRow
+		URL string
+		Who who
+	}
+	before, after, _ := s.db.Context(row, f.Lang, contextLines)
+	wrap := func(rows []db.StringRow) []ctxRow {
+		out := make([]ctxRow, len(rows))
+		for i, sr := range rows {
+			out[i] = ctxRow{sr, stringURL(p.ID, sr.ID, f), describe(chars, sr.Speaker)}
+		}
+		return out
+	}
+
+	type sugg struct {
+		db.Suggestion
+		URL string // empty if the user may not open the other project
+	}
+	// the wording this line had before it was edited in the game, if the old
+	// string is still around with a translation
+	type similar struct {
+		db.Similar
+		URL string
+	}
+	var earlier []similar
+	if !row.Obsolete {
+		near, _ := s.db.SimilarObsolete(row, f.Lang, similarMinScore, 3)
+		for _, c := range near {
+			earlier = append(earlier, similar{c, stringURL(p.ID, c.ID, db.Filter{Lang: f.Lang, Status: db.StatusObsolete})})
+		}
+	}
+
+	found, _ := s.db.FindSuggestions(row, f.Lang, 8)
+	suggestions := make([]sugg, len(found))
+	for i, sg := range found {
+		suggestions[i].Suggestion = sg
+		if sg.SameProject || s.isAdmin(u) {
+			suggestions[i].URL = stringURL(sg.ProjectID, sg.StringID, db.Filter{Lang: f.Lang})
+		}
+	}
+
+	langTabs := make([]link, len(langs))
+	for i, l := range langs {
+		lf := f
+		lf.Lang = l
+		langTabs[i] = link{Label: l, URL: stringURL(p.ID, row.ID, lf), Cur: l == f.Lang}
+	}
+
+	var filterDesc []string
+	if f.Status != "" {
+		filterDesc = append(filterDesc, statusLabel(f.Status))
+	}
+	if f.File != "" {
+		filterDesc = append(filterDesc, f.File)
+	}
+	if f.Q != "" {
+		filterDesc = append(filterDesc, "«"+f.Q+"»")
+	}
+
+	urlOr := func(id int64) string {
+		if id == 0 {
+			return ""
+		}
+		return stringURL(p.ID, id, f)
+	}
+	// earlier versions of this translation; nothing to show while the only
+	// version is the one in the field
+	type version struct {
+		db.Version
+		Current    bool   // the newest: what the translation is now
+		CanRestore bool   // its text differs from the current one
+		By         string // who or what made it
+	}
+	history, _ := s.db.History(row.ID, f.Lang, historyShown)
+	versions := make([]version, len(history))
+	for i, v := range history {
+		versions[i] = version{v, i == 0, v.Text != tr.Text, versionAuthor(v)}
+	}
+	if len(versions) == 1 && !versions[0].CanRestore {
+		versions = nil
+	}
+
+	title := row.RenpyID
+	if title == "" {
+		title = "Строка"
+	}
+	s.page(w, r, "string_edit", map[string]any{
+		"History":     versions,
+		"RestoreURL":  withQuery(fmt.Sprintf("/projects/%d/strings/%d/restore", p.ID, row.ID), filterValues(f)),
+		"Title":       title + " · " + p.Name,
+		"Section":     "projects",
+		"Project":     p,
+		"String":      row,
+		"Trans":       tr,
+		"F":           f,
+		"LangTabs":    langTabs,
+		"Nav":         nav,
+		"Pos":         nav.Pos + 1,
+		"FilterDesc":  strings.Join(filterDesc, " · "),
+		"BackURL":     projectURL(p.ID, f, nav.Pos/perPage+1),
+		"PrevURL":     urlOr(nav.PrevID),
+		"NextURL":     urlOr(nav.NextID),
+		"NextUntrURL": urlOr(nextUntr),
+		"SaveURL":     withQuery(fmt.Sprintf("/projects/%d/strings/%d/save", p.ID, row.ID), filterValues(f)),
+		"Before":      wrap(before),
+		"After":       wrap(after),
+		"Suggestions": suggestions,
+		"Earlier":     earlier,
+		"Glossary":    s.glossaryFor(p.ID, f.Lang, row.SourceText),
+		"ObsoleteURL": withQuery(fmt.Sprintf("/projects/%d/strings/%d/obsolete", p.ID, row.ID), filterValues(f)),
+		"Who":         describe(chars, row.Speaker),
+		"ContextURL":  contextURL(p.ID, f.Lang),
+		"MT":          s.machineBlock(p.ID, row, f.Lang, s.isAdmin(u), ""),
+	})
+}
+
+// ---------- machine suggestions ----------
+
+// machineBlock is the data of the "mt" template: the model's last answer for
+// a string, and the button that asks for a new one.
+func (s *Server) machineBlock(pid int64, row *db.String, lang string, admin bool, problem string) map[string]any {
+	m := map[string]any{
+		"Enabled":    s.llm != nil,
+		"IsAdmin":    admin,
+		"Error":      problem,
+		"SuggestURL": withQuery(fmt.Sprintf("/projects/%d/strings/%d/suggest", pid, row.ID), url.Values{"lang": {lang}}),
+	}
+	if saved, _ := s.db.MachineSuggestionsFor(row.ID, lang); saved != nil {
+		m["Variants"], m["Model"], m["At"] = saved.Variants, saved.Model, saved.CreatedAt
+	}
+	return m
+}
+
+// stringSuggest asks the model for translations of one string and answers
+// with the "mt" block, which the editor swaps in place.
+func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
+	p, row, f, _, ok := s.stringCtx(w, r)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	reply := func(problem string) {
+		var buf bytes.Buffer
+		data := s.machineBlock(p.ID, row, f.Lang, s.isAdmin(u), problem)
+		if err := s.tmpls["string_edit"].ExecuteTemplate(&buf, "mt", data); err != nil {
+			log.Printf("render mt: %v", err)
+			http.Error(w, "template error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(buf.Bytes())
+	}
+	if s.llm == nil {
+		reply("Подсказки модели на этом сервере выключены.")
+		return
+	}
+	select {
+	case s.llmSlots <- struct{}{}:
+		defer func() { <-s.llmSlots }()
+	default:
+		reply("Модель занята другими запросами. Попробуйте через несколько секунд.")
+		return
+	}
+
+	// what the translator has typed so far, saved or not
+	draft := cleanText(r.FormValue("text"))
+	if draft == "" {
+		if tr, err := s.db.TranslationFor(row.ID, f.Lang); err == nil {
+			draft = tr.Text
+		}
+	}
+	req := llm.Request{
+		Lang:      f.Lang,
+		Interface: row.Kind != rpy.KindDialog,
+		GameNotes: p.Notes,
+		Line:      llm.Line{Speaker: row.Speaker, Text: row.SourceText, Translation: draft},
+	}
+	chars, _ := s.db.Characters(p.ID)
+	for _, c := range chars {
+		req.Characters = append(req.Characters, llm.Character{Code: c.Code, Name: c.Name, Note: c.Note})
+	}
+	before, after, _ := s.db.Context(row, f.Lang, llmLinesBefore)
+	if len(after) > llmLinesAfter {
+		after = after[:llmLinesAfter]
+	}
+	lines := func(rows []db.StringRow) []llm.Line {
+		out := make([]llm.Line, len(rows))
+		for i, sr := range rows {
+			out[i] = llm.Line{Speaker: sr.Speaker, Text: sr.SourceText, Translation: sr.Text}
+		}
+		return out
+	}
+	req.Before, req.After = lines(before), lines(after)
+	for _, t := range s.glossaryFor(p.ID, f.Lang, row.SourceText) {
+		req.Glossary = append(req.Glossary, llm.Term{Term: t.Term, Translation: t.Translation, Note: t.Note})
+	}
+	if !row.Obsolete {
+		near, _ := s.db.SimilarObsolete(row, f.Lang, similarMinScore, 2)
+		for _, c := range near {
+			req.Earlier = append(req.Earlier, llm.Line{Speaker: c.Speaker, Text: c.SourceText, Translation: c.Text})
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), llmTimeout)
+	defer cancel()
+	res, err := s.llm.Suggest(ctx, req)
+	if err != nil {
+		log.Printf("suggest string %d (%s): %v", row.ID, f.Lang, err)
+		reply(suggestProblem(err))
+		return
+	}
+	variants := make([]db.MachineVariant, len(res.Variants))
+	for i, v := range res.Variants {
+		variants[i] = db.MachineVariant{Text: v.Text, Note: v.Note}
+	}
+	if err := s.db.SaveMachineSuggestions(row.ID, f.Lang, variants, res.Model, u.ID); err != nil {
+		log.Printf("save suggestions for string %d: %v", row.ID, err)
+		reply("Не удалось сохранить ответ модели.")
+		return
+	}
+	reply("")
+}
+
+// suggestProblem says in the user's words why the model gave no answer.
+func suggestProblem(err error) string {
+	var e *llm.Error
+	if !errors.As(err, &e) {
+		return "Не удалось получить ответ модели."
+	}
+	switch e.Kind {
+	case llm.KindAuth:
+		return "API не принял ключ. Проверьте ключ в окружении сервера (LLM_API_KEY или ANTHROPIC_API_KEY)."
+	case llm.KindRateLimit:
+		return "Превышен лимит запросов к API. Попробуйте чуть позже."
+	case llm.KindRefused:
+		return "Модель отказалась переводить эту строку."
+	case llm.KindRequest:
+		return "API отклонил запрос — возможно, в LLM_MODEL неверное имя модели или в LLM_BASE_URL неверный адрес. Подробности в журнале сервера."
+	case llm.KindUnavailable:
+		return "API перегружен или не отвечает. Попробуйте позже."
+	case llm.KindNetwork:
+		return "Нет связи с API."
+	default:
+		return "Модель ответила не по форме. Попробуйте ещё раз."
+	}
+}
+
+// cleanText normalizes text typed into a textarea: browsers submit line
+// breaks as CRLF.
+func cleanText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ToValidUTF8(s, "�")
+}
+
+// ---------- project context ----------
+
+// who is how a speaker is shown: by the name the team gave the character,
+// or, until someone does, by the raw code from the script.
+type who struct {
+	Code  string // character code, "" for narration and string-literal speakers
+	Label string // name, or the speaker as written in the script
+	Named bool
+	Note  string
+	Title string // tooltip
+}
+
+func describe(chars map[string]db.Character, speaker string) who {
+	code := db.SpeakerCode(speaker)
+	c := chars[code]
+	if c.Name == "" {
+		return who{Code: code, Label: speaker, Note: c.Note, Title: "Кто говорит: " + speaker}
+	}
+	title := c.Name + " (" + speaker + ")"
+	if c.Note != "" {
+		title += " — " + c.Note
+	}
+	return who{Code: code, Label: c.Name, Named: true, Note: c.Note, Title: title}
+}
+
+func contextURL(pid int64, lang string) string {
+	v := url.Values{}
+	if lang != "" {
+		v.Set("lang", lang)
+	}
+	return withQuery(fmt.Sprintf("/projects/%d/context", pid), v)
+}
+
+// clip trims s and cuts it to at most n characters.
+func clip(s string, n int) string {
+	s = strings.TrimSpace(strings.ToValidUTF8(s, ""))
+	if r := []rune(s); len(r) > n {
+		s = string(r[:n])
+	}
+	return s
+}
+
+func (s *Server) contextPage(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", false)
+	if !ok {
+		return
+	}
+	speakers, err := s.db.Speakers(p.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// the glossary is kept per language; the page edits the one in ?lang=
+	langs, _ := s.db.ListLanguages(p.ID)
+	lang := filterFrom(r.URL.Query(), langs).Lang
+	langTabs := make([]link, len(langs))
+	for i, l := range langs {
+		langTabs[i] = link{Label: l, URL: contextURL(p.ID, l), Cur: l == lang}
+	}
+	terms, _ := s.db.Glossary(p.ID, lang)
+	// room for new entries below the existing ones
+	for i := 0; i < glossaryBlankRows; i++ {
+		terms = append(terms, db.Term{})
+	}
+	s.page(w, r, "context", map[string]any{
+		"Title":      "Контекст · " + p.Name,
+		"Section":    "projects",
+		"Project":    p,
+		"Speakers":   speakers,
+		"Lang":       lang,
+		"LangTabs":   langTabs,
+		"Terms":      terms,
+		"BackURL":    projectURL(p.ID, db.Filter{Lang: lang}, 1),
+		"ContextURL": contextURL(p.ID, lang),
+	})
+}
+
+// contextSave stores the notes and the character list. Any member of the
+// project may edit them: translators are the ones who know the characters.
+func (s *Server) contextSave(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", false)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+		return
+	}
+	codes, names, notes := r.PostForm["code"], r.PostForm["name"], r.PostForm["note"]
+	if len(names) != len(codes) || len(notes) != len(codes) {
+		s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+		return
+	}
+	chars := make([]db.Character, 0, len(codes))
+	for i, code := range codes {
+		if code == "" || len(code) > 100 {
+			continue
+		}
+		chars = append(chars, db.Character{Code: code, Name: clip(names[i], 80), Note: clip(notes[i], 300)})
+	}
+	about := strings.ReplaceAll(r.PostFormValue("about"), "\r\n", "\n")
+	if err := s.db.SetProjectNotes(p.ID, clip(about, 4000)); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.db.SaveCharacters(p.ID, chars); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// the glossary of the language the page was showing
+	langs, _ := s.db.ListLanguages(p.ID)
+	lang := r.URL.Query().Get("lang")
+	if contains(langs, lang) {
+		terms, translations, termNotes := r.PostForm["g_term"], r.PostForm["g_translation"], r.PostForm["g_note"]
+		if len(translations) != len(terms) || len(termNotes) != len(terms) {
+			s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+			return
+		}
+		glossary := make([]db.Term, 0, len(terms))
+		for i := range terms {
+			if term := clip(terms[i], 100); term != "" {
+				glossary = append(glossary, db.Term{Term: term, Translation: clip(translations[i], 200), Note: clip(termNotes[i], 200)})
+			}
+		}
+		if err := s.db.SaveGlossary(p.ID, lang, glossary); err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	setFlash(w, "ok", "Контекст сохранён.")
+	http.Redirect(w, r, contextURL(p.ID, lang), http.StatusSeeOther)
+}
+
+// glossaryFor returns the glossary terms that occur in a source text and have
+// a translation into lang.
+func (s *Server) glossaryFor(projectID int64, lang, source string) []db.Term {
+	all, _ := s.db.Glossary(projectID, lang)
+	var out []db.Term
+	for _, t := range db.MatchTerms(all, source) {
+		if t.Translation != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ---------- search and replace ----------
+
+// replaceOptions reads the search-and-replace form.
+func replaceOptions(v url.Values) db.ReplaceOptions {
+	return db.ReplaceOptions{
+		Find:      cleanText(v.Get("find")),
+		Replace:   cleanText(v.Get("replace")),
+		MatchCase: v.Get("case") == "1",
+		WholeWord: v.Get("word") == "1",
+		File:      v.Get("file"),
+	}
+}
+
+// marked renders text with the given stretches highlighted.
+func marked(text string, spans []db.Span, class string) template.HTML {
+	var b strings.Builder
+	last := 0
+	for _, s := range spans {
+		if s.Start < last || s.End > len(text) {
+			continue
+		}
+		b.WriteString(template.HTMLEscapeString(text[last:s.Start]))
+		b.WriteString(`<mark class="` + class + `">`)
+		b.WriteString(template.HTMLEscapeString(text[s.Start:s.End]))
+		b.WriteString(`</mark>`)
+		last = s.End
+	}
+	b.WriteString(template.HTMLEscapeString(text[last:]))
+	return template.HTML(b.String())
+}
+
+// replacePage is the search-and-replace form and, once something is searched
+// for, a preview of every translation it would change.
+func (s *Server) replacePage(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	langs, _ := s.db.ListLanguages(p.ID)
+	q := r.URL.Query()
+	lang := filterFrom(q, langs).Lang
+	o := replaceOptions(q)
+
+	type hit struct {
+		db.ReplaceHit
+		URL           string
+		Before, After template.HTML
+	}
+	var shown []hit
+	total, occurrences := 0, 0
+	if lang != "" && o.Find != "" {
+		hits, err := s.db.FindReplace(p.ID, lang, o)
+		if err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		total = len(hits)
+		for i, h := range hits {
+			occurrences += h.Count
+			if i < replaceShown {
+				shown = append(shown, hit{h, stringURL(p.ID, h.ID, db.Filter{Lang: lang}),
+					marked(h.Before, h.Old, "old"), marked(h.After, h.New, "new")})
+			}
+		}
+	}
+	files, _, _ := s.db.FileStats(p.ID, lang)
+	s.page(w, r, "replace", map[string]any{
+		"Title":       "Найти и заменить · " + p.Name,
+		"Section":     "projects",
+		"Project":     p,
+		"Lang":        lang,
+		"Langs":       langs,
+		"O":           o,
+		"Files":       files,
+		"Searched":    o.Find != "",
+		"Hits":        shown,
+		"Total":       total,
+		"Occurrences": occurrences,
+		"BackURL":     projectURL(p.ID, db.Filter{Lang: lang}, 1),
+	})
+}
+
+// replaceApply carries the replacement out. It is computed again here from
+// the same form, so what is replaced is what matches now, not what a preview
+// showed a while ago.
+func (s *Server) replaceApply(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, "id", true)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+		return
+	}
+	langs, _ := s.db.ListLanguages(p.ID)
+	lang := r.PostForm.Get("lang")
+	if !contains(langs, lang) {
+		s.fail(w, r, http.StatusNotFound, "В проекте нет такого языка.")
+		return
+	}
+	o := replaceOptions(r.PostForm)
+	back := withQuery(fmt.Sprintf("/projects/%d/replace", p.ID), url.Values{"lang": {lang}})
+	if o.Find == "" {
+		setFlash(w, "err", "Укажите, что искать.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if s.backupKeep > 0 {
+		s.backupIfOlder(backupBeforeBulk)
+	}
+	n, occurrences, err := s.db.ApplyReplace(p.ID, lang, o, s.currentUser(r).ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n == 0 {
+		setFlash(w, "err", "Ничего не заменено: совпадений нет.")
+	} else {
+		setFlash(w, "ok", fmt.Sprintf("Заменено: %s в %s. Прежний текст каждого есть в истории строки.",
+			plural(occurrences, "вхождение", "вхождения", "вхождений"), plural(n, "переводе", "переводах", "переводах")))
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+func (s *Server) stringSave(w http.ResponseWriter, r *http.Request) {
+	p, row, f, _, ok := s.stringCtx(w, r)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	cur, err := s.db.TranslationFor(row.ID, f.Lang)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	text := cleanText(r.FormValue("text"))
+
+	action := r.FormValue("action") // save | next | approve | approve_next | unapprove
+	status := "translated"
+	switch {
+	case action == "approve" || action == "approve_next":
+		status = "approved"
+	case action == "unapprove":
+	case cur.Status == "approved" && text == cur.Text:
+		status = "approved" // saving without changes keeps the approval
+	}
+	if text == "" {
+		status = "untranslated"
+	}
+
+	if text != cur.Text || status != cur.Status {
+		if err := s.db.SetTranslation(row.ID, f.Lang, text, status, u.ID, db.SourceEdit); err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		switch {
+		case status == "approved" && cur.Status != "approved":
+			setFlash(w, "toast", "Одобрено")
+		case text == "" && cur.Text != "":
+			setFlash(w, "toast", "Перевод очищен")
+		default:
+			setFlash(w, "toast", "Сохранено")
+		}
+	}
+
+	if action == "next" || action == "approve_next" {
+		next, _ := s.db.NextMatch(row, f)
+		if next == 0 {
+			setFlash(w, "ok", "Это была последняя строка списка.")
+			nav, _ := s.db.Navigate(row, f)
+			http.Redirect(w, r, projectURL(p.ID, f, nav.Pos/perPage+1), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, stringURL(p.ID, next, f), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, stringURL(p.ID, row.ID, f), http.StatusSeeOther)
+}
+
+// versionAuthor says who or what made a version of a translation.
+func versionAuthor(v db.Version) string {
+	switch v.Source {
+	case db.SourceImport:
+		if v.User != "" {
+			return "импорт · " + v.User
+		}
+		return "импорт"
+	case db.SourceInitial:
+		if v.User != "" {
+			return v.User + " · до ведения истории"
+		}
+		return "до ведения истории"
+	case db.SourceReplace:
+		if v.User != "" {
+			return v.User + " · поиск и замена"
+		}
+		return "поиск и замена"
+	case db.SourceRestore:
+		if v.User != "" {
+			return v.User + " · возврат версии"
+		}
+		return "возврат версии"
+	}
+	if v.User != "" {
+		return v.User
+	}
+	return "пользователь удалён"
+}
+
+// stringRestore brings an earlier version of a translation back. The current
+// text is not lost: it stays in the history as a version of its own.
+func (s *Server) stringRestore(w http.ResponseWriter, r *http.Request) {
+	p, row, f, _, ok := s.stringCtx(w, r)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(r.FormValue("version"), 10, 64)
+	v, err := s.db.VersionByID(id)
+	if err != nil || v.StringID != row.ID || v.Language != f.Lang {
+		s.fail(w, r, http.StatusNotFound, "У этой строки нет такой версии.")
+		return
+	}
+	cur, err := s.db.TranslationFor(row.ID, f.Lang)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if v.Text != cur.Text {
+		// a restored text is a translation again, to be approved anew
+		if err := s.db.SetTranslation(row.ID, f.Lang, v.Text, "translated", s.currentUser(r).ID, db.SourceRestore); err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		setFlash(w, "toast", "Версия возвращена")
+	}
+	http.Redirect(w, r, stringURL(p.ID, row.ID, f), http.StatusSeeOther)
+}
+
+// stringObsolete marks one string as gone from the game, or brings it back,
+// by hand — for what a sync cannot know, such as a file deleted from the game.
+func (s *Server) stringObsolete(w http.ResponseWriter, r *http.Request) {
+	p, row, f, _, ok := s.stringCtx(w, r)
+	if !ok {
+		return
+	}
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Это может делать только админ.")
+		return
+	}
+	obsolete := r.FormValue("value") == "1"
+	if err := s.db.SetObsolete(row.ID, obsolete); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if obsolete {
+		setFlash(w, "toast", "Строка помечена устаревшей")
+	} else {
+		setFlash(w, "toast", "Строка возвращена в работу")
+	}
+	http.Redirect(w, r, stringURL(p.ID, row.ID, f), http.StatusSeeOther)
+}
+
+// ---------- server page & backups ----------
+
+func (s *Server) adminServer(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	type backup struct {
+		Name string
+		Size string
+		Time string // UTC, as the timestamps from the database
+	}
+	list, err := db.ListBackups(s.backupDir)
+	if err != nil {
+		log.Printf("backup: %v", err)
+	}
+	backups := make([]backup, len(list))
+	for i, b := range list {
+		backups[i] = backup{b.Name, fileSize(b.Size), b.Time.UTC().Format("2006-01-02 15:04:05")}
+	}
+	dir, err := filepath.Abs(s.backupDir)
+	if err != nil {
+		dir = s.backupDir
+	}
+	model := ""
+	if s.llm != nil {
+		model = s.llm.Describe()
+	}
+	s.page(w, r, "admin_server", map[string]any{
+		"Title":     "Сервер",
+		"Section":   "server",
+		"Backups":   backups,
+		"BackupDir": dir,
+		"Keep":      s.backupKeep,
+		"Model":     model,
+	})
+}
+
+func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	s.backupMu.Lock()
+	b, err := s.db.Backup(s.backupDir, s.backupKeep)
+	s.backupMu.Unlock()
+	if err != nil {
+		log.Printf("backup: %v", err)
+		setFlash(w, "err", "Не удалось сделать копию: "+err.Error())
+	} else {
+		setFlash(w, "ok", "Копия создана: "+b.Name)
+	}
+	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
+}
+
+func (s *Server) backupDownload(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	name := r.PathValue("name")
+	path := filepath.Join(s.backupDir, name)
+	if !db.IsBackupName(name) { // also keeps the path inside the backup directory
+		s.fail(w, r, http.StatusNotFound, "Такой копии нет.")
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такой копии нет.")
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	http.ServeFile(w, r, path)
+}
+
+// fileSize formats a size for people: "412 КБ", "3,4 МБ".
+func fileSize(n int64) string {
+	switch {
+	case n < 1<<10:
+		return fmt.Sprintf("%d Б", n)
+	case n < 1<<20:
+		return fmt.Sprintf("%d КБ", (n+512)>>10)
+	default:
+		return strings.Replace(fmt.Sprintf("%.1f МБ", float64(n)/(1<<20)), ".", ",", 1)
+	}
+}
+
+// ---------- admin ----------
+
+func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
+		return
+	}
+	users, _ := s.db.ListUsers()
+	type row struct {
+		db.User
+		Projects []db.Project
+	}
+	rows := make([]row, 0, len(users))
+	pending := 0
+	for _, u := range users {
+		projs, _ := s.db.UserProjects(u.ID)
+		rows = append(rows, row{u, projs})
+		if u.Role == "pending" {
+			pending++
+		}
+	}
+	s.page(w, r, "admin_users", map[string]any{
+		"Title":   "Пользователи",
+		"Section": "users",
+		"Users":   rows,
+		"Pending": pending,
+		"Me":      s.currentUser(r).ID,
+	})
+}
+
+func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	role := r.FormValue("role")
+	target, err := s.db.UserByID(id)
+	switch {
+	case err != nil:
+		setFlash(w, "err", "Такого пользователя нет.")
+	case role != "admin" && role != "translator" && role != "pending":
+		setFlash(w, "err", "Неизвестная роль.")
+	case target.Role == role:
+	default:
+		if target.Role == "admin" {
+			if n, _ := s.db.CountAdmins(); n <= 1 {
+				setFlash(w, "err", "Это единственный админ. Сначала назначьте админом кого-то ещё.")
+				break
+			}
+		}
+		if err := s.db.SetUserRole(id, role); err != nil {
+			setFlash(w, "err", err.Error())
+		} else {
+			setFlash(w, "ok", fmt.Sprintf("Роль %s: %s.", target.Username, roleLabel(role)))
+		}
+	}
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if !s.isAdmin(u) {
+		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if id == u.ID {
+		setFlash(w, "err", "Нельзя удалить собственный аккаунт.")
+	} else if target, err := s.db.UserByID(id); err == nil {
+		if err := s.db.DeleteUser(id); err != nil {
+			setFlash(w, "err", err.Error())
+		} else {
+			setFlash(w, "ok", "Пользователь "+target.Username+" удалён.")
+		}
+	}
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// ---------- account ----------
+
+func (s *Server) accountForm(w http.ResponseWriter, r *http.Request) {
+	s.page(w, r, "account", map[string]any{"Title": "Аккаунт", "Section": "account"})
+}
+
+func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	username := strings.TrimSpace(r.FormValue("username"))
+	current := r.FormValue("current_password")
+	newPass := r.FormValue("new_password")
+	back := func(kind, msg string) {
+		setFlash(w, kind, msg)
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+	}
+
+	if !reUsername.MatchString(username) {
+		back("err", "Имя пользователя: 3–32 символа, только латинские буквы, цифры и _ . -")
+		return
+	}
+	if username == u.Username && newPass == "" {
+		back("ok", "Менять нечего.")
+		return
+	}
+	hash, err := s.db.PassHashForUser(u.ID)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
+		back("err", "Текущий пароль неверен.")
+		return
+	}
+	if newPass != "" && len(newPass) < 6 {
+		back("err", "Новый пароль должен быть не короче 6 символов.")
+		return
+	}
+	var newHash []byte
+	if newPass != "" {
+		if newHash, err = bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost); err != nil {
+			back("err", "Новый пароль слишком длинный.")
+			return
+		}
+	}
+
+	if username != u.Username {
+		if err := s.db.UpdateUsername(u.ID, username); err != nil {
+			back("err", "Это имя уже занято.")
+			return
+		}
+	}
+	if newHash != nil {
+		if err := s.db.SetPassword(u.ID, string(newHash)); err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	back("ok", "Сохранено.")
+}

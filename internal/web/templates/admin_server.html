@@ -1,0 +1,52 @@
+{{define "content"}}
+<div class="page-head">
+  <h1>Сервер</h1>
+</div>
+
+<div class="server-grid">
+  <section class="card">
+    <div class="card-pad">
+      <h3>Резервные копии базы <span class="count">{{len .Backups}}</span></h3>
+      <p class="muted small">
+        {{if .Keep}}Копия делается сама раз в сутки и перед импортом с заменой переводов. Хранятся последние {{.Keep}}.
+        {{else}}Автоматические копии выключены (<code>BACKUP_KEEP=0</code>). Копию можно сделать вручную.{{end}}
+        Папка: <code>{{.BackupDir}}</code>
+      </p>
+      <form method="post" action="/admin/backups" class="backup-now"><button class="btn">Сделать копию сейчас</button></form>
+    </div>
+    {{if .Backups}}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Файл</th><th>Создана</th><th>Размер</th><th></th></tr></thead>
+        <tbody>
+        {{range .Backups}}
+          <tr>
+            <td class="mono">{{.Name}}</td>
+            <td class="muted small nowrap"><time datetime="{{isotime .Time}}" data-local>{{.Time}} UTC</time></td>
+            <td class="muted small nowrap">{{.Size}}</td>
+            <td class="right"><a href="/admin/backups/{{.Name}}">скачать</a></td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state"><p>Копий пока нет.</p></div>
+    {{end}}
+    <div class="card-pad">
+      <p class="hint">Чтобы вернуться к копии: остановите сервер, положите её на место файла базы и удалите рядом файлы <code>-wal</code> и <code>-shm</code>. В копии есть всё, включая учётные записи, — не передавайте её посторонним.</p>
+    </div>
+  </section>
+
+  <section class="card card-pad">
+    <h3>Подсказки модели</h3>
+    {{if .Model}}
+    <p><span class="badge st-approved">включены</span></p>
+    <p class="muted small" style="margin-top:8px">{{.Model}}</p>
+    {{else}}
+    <p><span class="badge">выключены</span></p>
+    <p class="hint">Включаются переменными окружения сервера — см. README, раздел «Подсказки модели».</p>
+    {{end}}
+  </section>
+</div>
+{{end}}
