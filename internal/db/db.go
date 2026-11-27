@@ -1056,12 +1056,7 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 			continue
 		}
 		var curText string
-		exists := true
-		switch err := tx.QueryRow(`SELECT text FROM translations WHERE string_id = ? AND language = ?`, id, e.Lang).Scan(&curText); err {
-		case nil:
-		case sql.ErrNoRows:
-			exists = false
-		default:
+		if err := tx.QueryRow(`SELECT text FROM translations WHERE string_id = ? AND language = ?`, id, e.Lang).Scan(&curText); err != nil && err != sql.ErrNoRows {
 			return res, err
 		}
 		genuine := e.Target != "" && (e.Target != e.Source || !rpy.HasWords(e.Source))
@@ -1095,12 +1090,7 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 			}
 			res.TrAdded++
 		default:
-			if e.Target == "" && !exists {
-				// remember an explicit empty translation so export writes it back
-				if _, err := tx.Exec(upsert, id, e.Lang, "", qa.None); err != nil {
-					return res, err
-				}
-			}
+			// an empty line or a copy of the original: a template, not a translation
 			res.Untranslated++
 		}
 	}
@@ -1616,17 +1606,16 @@ func (d *DB) MachineSuggestionsFor(stringID int64, lang string) (*MachineSuggest
 	return &m, nil
 }
 
-// ExportRow is a string with its stored translation, for export.
+// ExportRow is a string with its translation, for export.
 type ExportRow struct {
 	String
-	Text   string
-	Stored bool // a translation row exists and is not marked untranslated
+	Text string // "" if the string is not translated
 }
 
-// AllStringsForExport returns all strings of a project joined with their
-// translation in lang, in script order.
+// AllStringsForExport returns the strings of a project that are in the game,
+// each with its translation into lang, in script order.
 func (d *DB) AllStringsForExport(projectID int64, lang string) ([]ExportRow, error) {
-	rows, err := d.Query(`SELECT `+stringCols+`, COALESCE(t.text,''), COALESCE(t.status,'untranslated') != 'untranslated'
+	rows, err := d.Query(`SELECT `+stringCols+`, COALESCE(t.text,'')
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 ORDER BY `+stringOrder, lang, projectID)
 	if err != nil {
@@ -1636,7 +1625,7 @@ func (d *DB) AllStringsForExport(projectID int64, lang string) ([]ExportRow, err
 	var out []ExportRow
 	for rows.Next() {
 		var r ExportRow
-		if err := rows.Scan(append(r.String.scanDest(), &r.Text, &r.Stored)...); err != nil {
+		if err := rows.Scan(append(r.String.scanDest(), &r.Text)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

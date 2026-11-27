@@ -1357,15 +1357,22 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	entries := make([]rpy.Entry, 0, len(rows))
 	byFile := map[string][]rpy.Entry{}
 	for _, row := range rows {
-		if row.Text == "" && !row.Stored {
-			continue // no translation: Ren'Py falls back to the source
+		// A string without a translation goes out with its original text, as
+		// Ren'Py itself fills its templates. Leaving it out would do for a
+		// string the game has no block for, but not for one whose block in
+		// game/tl is an empty placeholder: half-translated, the game would
+		// show blank lines there. The import reads such a copy back as
+		// untranslated.
+		target := row.Text
+		if target == "" {
+			target = row.SourceText
 		}
 		e := rpy.Entry{
 			Kind:      row.Kind,
 			Lang:      lang,
 			RenpyID:   row.RenpyID,
 			Source:    row.SourceText,
-			Target:    row.Text,
+			Target:    target,
 			Speaker:   row.Speaker,
 			SayFlags:  row.SayFlags,
 			Pre:       row.Pre,

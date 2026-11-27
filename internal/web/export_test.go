@@ -155,3 +155,120 @@ translate russian strings:
 		}
 	}
 }
+
+// A template as Ren'Py generates it with empty placeholders, partly translated.
+const templateTL = `# game/script.rpy:10
+translate russian start_a:
+
+    # s "Hi there! How was class?"
+    s "Привет! Как прошли занятия?"
+
+# game/script.rpy:12
+translate russian start_b:
+
+    # m "Hey... {i}Umm{/i}..."
+    m ""
+
+# game/script.rpy:14
+translate russian start_c:
+
+    # "She said \"no\"."
+    ""
+
+translate russian strings:
+
+    # game/script.rpy:20
+    old "Go left"
+    new ""
+
+    # game/script.rpy:22
+    old "Go right"
+    new "Направо"
+`
+
+// A file of the same game that nobody has started on.
+const untouchedTL = `# game/ending.rpy:3
+translate russian end_a:
+
+    # s "Goodbye."
+    s ""
+`
+
+// What is not translated yet is exported with the original text: a game
+// tested half-translated must show the original there, not blank lines.
+func TestExportFillsUntranslatedWithOriginal(t *testing.T) {
+	a := newApp(t, nil)
+	a.post("/new", url.Values{"name": {"Half"}})
+	a.upload(a.client, "/Half/import", map[string]string{"script.rpy": templateTL, "ending.rpy": untouchedTL})
+
+	resp, err := a.client.Get(a.url + "/Half/russian/export?format=zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		files[strings.TrimPrefix(f.Name, "russian/")] = string(data)
+	}
+	// the file nothing is translated in is there too: unpacked over game/tl,
+	// it takes the place of the template with its empty lines
+	if len(files) != 2 || files["script.rpy"] == "" || files["ending.rpy"] == "" {
+		t.Fatalf("files in the archive: %d", len(files))
+	}
+	for name, wants := range map[string][]string{
+		"script.rpy": {
+			"    s \"Привет! Как прошли занятия?\"\n",
+			"    m \"Hey... {i}Umm{/i}...\"\n",
+			"    \"She said \\\"no\\\".\"\n",
+			"    old \"Go left\"\n    new \"Go left\"\n",
+			"    old \"Go right\"\n    new \"Направо\"\n",
+		},
+		"ending.rpy": {"    s \"Goodbye.\"\n"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(files[name], want) {
+				t.Errorf("%s lacks %q:\n%s", name, want, files[name])
+			}
+		}
+		entries, _ := rpy.Parse(name, []byte(files[name]))
+		for _, e := range entries {
+			if e.Target == "" {
+				t.Errorf("%s: %s is exported empty", name, key(e))
+			}
+		}
+	}
+	// the single file says the same
+	single, _ := rpy.Parse("one.rpy", []byte(a.get("/Half/russian/export")))
+	if len(single) != 6 {
+		t.Errorf("entries in the single file: %d", len(single))
+	}
+	for _, e := range single {
+		if e.Target == "" {
+			t.Errorf("single file: %s is exported empty", key(e))
+		}
+	}
+
+	// in locale itself nothing became translated by this…
+	if _, stats, _ := a.db.FileStats(2, "russian"); stats.Total != 6 || stats.Translated != 2 {
+		t.Errorf("progress of the project: %+v", stats)
+	}
+	// …nor does it when the export is read back: a copy of the original is not a translation
+	a.post("/new", url.Values{"name": {"Again"}})
+	a.upload(a.client, "/Again/import", files)
+	if _, stats, _ := a.db.FileStats(3, "russian"); stats.Total != 6 || stats.Translated != 2 {
+		t.Errorf("progress after reading the export back: %+v", stats)
+	}
+	var filled int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM translations t JOIN strings s ON s.id = t.string_id
+		WHERE s.project_id = 3 AND t.text != '' AND s.renpy_id IN ('start_b', 'start_c', 'end_a')`).Scan(&filled); err != nil || filled != 0 {
+		t.Errorf("untranslated lines read back as translations: %d, err=%v", filled, err)
+	}
+}
