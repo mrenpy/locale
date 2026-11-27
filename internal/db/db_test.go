@@ -722,7 +722,8 @@ func TestMigrateCopyOfRealDB(t *testing.T) {
 	}
 
 	// what addresses are made of: every project has a name of its own, and
-	// its strings are numbered 1…n without gaps or repeats
+	// its strings are numbered from 1 without repeats (with gaps where files
+	// were deleted)
 	for _, id := range ids {
 		p, err := d.ProjectByID(id)
 		if err != nil {
@@ -734,9 +735,39 @@ func TestMigrateCopyOfRealDB(t *testing.T) {
 		var n, distinct, lo, hi int
 		d.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT num), COALESCE(MIN(num),0), COALESCE(MAX(num),0)
 			FROM strings WHERE project_id = ?`, id).Scan(&n, &distinct, &lo, &hi)
-		if n > 0 && (distinct != n || lo != 1 || hi != n) {
+		if n > 0 && (distinct != n || lo < 1 || hi < n) {
 			t.Errorf("project %d: %d strings numbered %d…%d, %d distinct", id, n, lo, hi, distinct)
 		}
-		t.Logf("project %d %q: /%s, strings 1…%d", id, p.Name, p.Slug, hi)
+		t.Logf("project %d %q: /%s, %d strings numbered %d…%d", id, p.Name, p.Slug, n, lo, hi)
+	}
+
+	// deleting, on this copy: a file of every project, then the projects
+	// themselves, until nothing of them is left
+	for _, id := range ids {
+		files, err := d.SourceFiles(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(files) > 0 {
+			n, err := d.DeleteFile(id, files[0].File)
+			if err != nil || n != files[0].Strings {
+				t.Errorf("project %d: deleting %s removed %d of %d strings, err=%v", id, files[0].File, n, files[0].Strings, err)
+			}
+		}
+		if err := d.DeleteProject(id); err != nil {
+			t.Errorf("project %d: %v", id, err)
+		}
+	}
+	for _, table := range []string{"strings", "translations", "translation_history", "machine_suggestions", "glossary", "characters", "languages", "project_members"} {
+		var left int
+		d.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&left)
+		if left != 0 {
+			t.Errorf("%s: %d rows left after every project was deleted", table, left)
+		}
+	}
+	var users int
+	d.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users)
+	if users == 0 {
+		t.Error("the accounts went with the projects")
 	}
 }

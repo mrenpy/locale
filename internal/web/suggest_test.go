@@ -45,6 +45,7 @@ type app struct {
 	client  *http.Client
 	db      *db.DB
 	dataDir string
+	srv     *Server
 }
 
 func newApp(t *testing.T, suggester llm.Suggester) *app {
@@ -62,7 +63,7 @@ func newApp(t *testing.T, suggester llm.Suggester) *app {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	a := &app{t: t, url: ts.URL, client: &http.Client{Jar: jar}, db: database, dataDir: dataDir}
+	a := &app{t: t, url: ts.URL, client: &http.Client{Jar: jar}, db: database, dataDir: dataDir, srv: srv}
 
 	a.post("/register", url.Values{"username": {"ann"}, "password": {"test-pass"}})
 	a.post("/new", url.Values{"name": {"Game"}})

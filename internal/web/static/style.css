@@ -165,6 +165,8 @@ code { background: var(--surface-3); padding: 1px 5px; border-radius: 4px; }
 .btn.primary:hover { background: var(--ink-hover); border-color: var(--ink-hover); }
 .btn.approve { border-color: var(--appr-solid); color: var(--appr); }
 .btn.approve:hover { background: var(--appr-bg); }
+.btn.danger { border-color: var(--danger); color: var(--danger); }
+.btn.danger:hover { background: var(--danger-bg); }
 .btn.ghost { border-color: transparent; background: none; color: var(--text-2); }
 .btn.ghost:hover { background: var(--surface-3); color: var(--text); }
 .btn.small { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
@@ -460,10 +462,13 @@ mark.new { background: var(--appr-bg); color: var(--appr); border-radius: 3px; p
 .row.obsolete > span:not(.row-meta) { color: var(--text-3); text-decoration: line-through; text-decoration-color: var(--border-strong); }
 .dot.st-obsolete { background: var(--text-3); }
 .mark-obsolete { margin-top: 12px; }
-.sync { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
-.sync summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); }
-.sync summary:hover, .sync[open] summary { color: var(--text); }
-.sync .form { margin-top: 10px; }
+/* something rarely needed, folded away under what a card is mainly for */
+.fold { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.fold:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.fold summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.fold summary:hover, .fold[open] summary { color: var(--text); }
+.fold .form { margin-top: 10px; }
+.fold .field { font-weight: 400; color: var(--text-2); }
 .steps { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
 
 .history { margin-top: 22px; }

@@ -161,7 +161,9 @@ CREATE TABLE IF NOT EXISTS characters(
 	// Columns added after the first release. ref_rank/ref_file/ref_line are
 	// source_ref taken apart so strings can be listed in script order (see
 	// splitRef); say_pre keeps statements that precede the say line inside a
-	// block (voice, …); projects.notes is free-form context for translators.
+	// block (voice, …); projects.notes is free-form context for translators;
+	// projects.last_num is how far the project had counted its strings when
+	// some were last deleted (see DeleteFile).
 	for _, c := range []struct{ table, name, decl string }{
 		{"strings", "ref_file", "TEXT NOT NULL DEFAULT ''"},
 		{"strings", "ref_line", "INTEGER NOT NULL DEFAULT 0"},
@@ -172,6 +174,7 @@ CREATE TABLE IF NOT EXISTS characters(
 		{"projects", "slug", "TEXT NOT NULL DEFAULT ''"},
 		{"strings", "num", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "notes", "TEXT NOT NULL DEFAULT ''"},
+		{"projects", "last_num", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err
@@ -863,9 +866,13 @@ func upsertString(tx *sql.Tx, projectID int64, e rpy.Entry) (id int64, isNew, wa
 		}
 		return id, false, wasObsolete, err
 	case sql.ErrNoRows:
+		// the next number of the project: after the highest in use, and after
+		// the highest ever deleted, which is not given out a second time
 		r, err := tx.Exec(`INSERT INTO strings(project_id, kind, renpy_id, source_text, speaker, say_flags, say_pre, source_ref, ref_file, ref_line, ref_rank, seq, num)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?, (SELECT COALESCE(MAX(num), 0) + 1 FROM strings WHERE project_id = ?))`,
-			projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, projectID)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?, MAX(
+				COALESCE((SELECT MAX(num) FROM strings WHERE project_id = ?), 0),
+				COALESCE((SELECT last_num FROM projects WHERE id = ?), 0)) + 1)`,
+			projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, projectID, projectID)
 		if err != nil {
 			return 0, false, false, err
 		}

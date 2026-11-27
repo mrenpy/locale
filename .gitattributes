@@ -1,6 +1,7 @@
-# Text is stored with LF in the repository and checked out with the line
-# endings of the machine, whatever its git settings.
-* text=auto
+# Text is stored with LF in the repository and checked out with LF too,
+# whatever the machine's git settings: gofmt wants it, and files written by
+# hand here have always had it.
+* text=auto eol=lf
 
 *.exe binary
 *.db binary

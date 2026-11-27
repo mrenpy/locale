@@ -129,7 +129,7 @@
   </section>
 
   <aside class="side">
-    {{if or .GameFiles .EngineFiles}}
+    {{if or .GameFiles .EngineFiles .SourceFiles}}
     <section class="card card-pad">
       <h3>Файлы</h3>
       <div class="file-list">
@@ -145,6 +145,23 @@
         </details>
         {{end}}
       </div>
+      {{if .SourceFiles}}{{/* admins only */}}
+      <details class="fold">
+        <summary>Удалить файл из проекта</summary>
+        <form method="post" action="/{{.Project.Slug}}/files/delete" class="form" data-confirm-fields
+              data-confirm="Удалить из проекта файл {file}? Его строки и их переводы на всех языках исчезнут насовсем.">
+          <select class="input" name="file" aria-label="Файл, который нужно удалить" required>
+            <option value="">Выберите файл…</option>
+            {{range .SourceFiles}}{{if not .Engine}}<option value="{{.File}}" {{if eq .File $.F.File}}selected{{end}}>{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
+            {{if .EngineSources}}<optgroup label="Встроенные Ren'Py">
+              {{range .SourceFiles}}{{if .Engine}}<option value="{{.File}}" {{if eq .File $.F.File}}selected{{end}}>{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
+            </optgroup>{{end}}
+          </select>
+          <button class="btn block danger">Удалить файл</button>
+        </form>
+        <p class="hint">Для файла, который попал в проект по ошибке или которого в игре больше нет. Вместе с ним удаляются его строки, их переводы на всех языках и история правок. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть удалённое будет нельзя.{{end}}</p>
+      </details>
+      {{end}}
     </section>
     {{end}}
 
@@ -171,7 +188,7 @@
       <p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена галочка.</p>
 
       {{if .IsAdmin}}
-      <details class="sync">
+      <details class="fold">
         <summary>Игра обновилась? Сверка строк</summary>
         <p class="hint">Когда реплику правят в игре, Ren'Py заводит для неё новый блок, а старый оставляет в файлах. Чтобы убрать такие строки из работы:</p>
         <ol class="hint steps">
@@ -223,6 +240,19 @@
         <button class="btn">Добавить</button>
       </form>
       <p class="hint">Имя папки из <code>game/tl/</code>. При импорте язык добавляется сам.</p>
+    </section>
+
+    <section class="card card-pad">
+      <details class="fold">
+        <summary>Удалить проект</summary>
+        <form method="post" action="/{{.Project.Slug}}/delete" class="form">
+          <label class="field">Для подтверждения введите название проекта
+            <input class="input" name="name" placeholder="{{.Project.Name}}" required autocomplete="off">
+          </label>
+          <button class="btn block danger">Удалить проект насовсем</button>
+        </form>
+        <p class="hint">Удалятся все строки проекта, переводы на всех языках с историей правок, глоссарий и заметки о персонажах. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть проект будет нельзя.{{end}}</p>
+      </details>
     </section>
     {{end}}
   </aside>

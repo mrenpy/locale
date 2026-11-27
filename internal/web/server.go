@@ -152,23 +152,27 @@ func (s *Server) StartBackups(keep int) {
 	}()
 }
 
-// backupIfOlder makes a copy unless the newest one is younger than age.
-func (s *Server) backupIfOlder(age time.Duration) {
+// backupIfOlder makes a copy unless the newest one is younger than age. A
+// failure is logged here and returned for those who must not go on without
+// a copy; the rest carry on.
+func (s *Server) backupIfOlder(age time.Duration) error {
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
 	list, err := db.ListBackups(s.backupDir)
 	if err != nil {
 		log.Printf("backup: %v", err)
-		return
+		return err
 	}
 	if len(list) > 0 && time.Since(list[0].Time) < age {
-		return
+		return nil
 	}
-	if b, err := s.db.Backup(s.backupDir, s.backupKeep); err != nil {
+	b, err := s.db.Backup(s.backupDir, s.backupKeep)
+	if err != nil {
 		log.Printf("backup: %v", err)
-	} else {
-		log.Printf("backup: %s", filepath.Join(s.backupDir, b.Name))
+		return err
 	}
+	log.Printf("backup: %s", filepath.Join(s.backupDir, b.Name))
+	return nil
 }
 
 // assetVersion hashes the embedded static files so their URLs change whenever
@@ -475,6 +479,7 @@ func contains(list []string, v string) bool {
 //	/{project}/{lang}/{num}/save …       what the editor posts
 //	/{project}/{lang}/export, /replace   tools of one language
 //	/{project}/context, /import …        tools of the project
+//	/{project}/files/delete, /delete     removing a file, or the project
 //
 // The mux cannot hold these as patterns: /{project}/{lang} and /static/ each
 // match paths the other does not, which it refuses to register.
@@ -504,6 +509,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			h = pick(nil, s.syncSources)
 		case "languages":
 			h = pick(nil, s.addLanguage)
+		case "delete":
+			h = pick(nil, s.deleteProject)
 		default:
 			lang, h = seg[1], pick(s.projectPage, nil)
 		}
@@ -513,6 +520,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			h = pick(nil, s.addMember)
 		case seg[1] == "members" && seg[2] == "remove":
 			h = pick(nil, s.removeMember)
+		case seg[1] == "files" && seg[2] == "delete":
+			h = pick(nil, s.deleteFile)
 		case seg[2] == "export":
 			lang, h = seg[1], pick(s.exportLang, nil)
 		case seg[2] == "replace":
@@ -1107,6 +1116,12 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		}
 		data["Members"] = members
 		data["NonMembers"] = nonMembers
+		// what can be deleted, and whether a copy of the database is made first
+		sources, _ := s.db.SourceFiles(p.ID)
+		data["SourceFiles"] = sources
+		// the game's own files come first, so the last tells if Ren'Py's are there
+		data["EngineSources"] = len(sources) > 0 && sources[len(sources)-1].Engine
+		data["Backups"] = s.backupKeep > 0
 	}
 	s.page(w, r, "project", data)
 }
@@ -1445,6 +1460,101 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 		_ = s.db.RemoveMember(p.ID, uid)
 	}
 	http.Redirect(w, r, "/"+p.Slug+"#members", http.StatusSeeOther)
+}
+
+// ---------- deleting ----------
+//
+// A file can be taken out of a project, and a project removed whole. Both are
+// for admins and for good, so each first makes sure there is a way back.
+
+// copyBeforeDelete sees to it that a copy of the database from the last few
+// minutes exists before something is deleted, and refuses to go on if one
+// cannot be made: then it has answered already. With copies switched off
+// (BACKUP_KEEP=0) there is nothing to make, and the forms say so.
+func (s *Server) copyBeforeDelete(w http.ResponseWriter, r *http.Request, back string) bool {
+	if s.backupKeep <= 0 {
+		return true
+	}
+	if err := s.backupIfOlder(backupBeforeBulk); err != nil {
+		setFlash(w, "err", "Ничего не удалено: не получилось сделать копию базы ("+err.Error()+").")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return false
+	}
+	return true
+}
+
+// copyNote is what a message about a deletion adds on where to look for what
+// was deleted.
+func (s *Server) copyNote() string {
+	if s.backupKeep <= 0 {
+		return ""
+	}
+	return " Каким всё было до этого, хранит копия базы на странице «Сервер»."
+}
+
+// deleteFile takes one source file out of a project: its strings, with their
+// translations in every language.
+func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, true)
+	if !ok {
+		return
+	}
+	back := "/" + p.Slug
+	file := r.FormValue("file")
+	files, err := s.db.SourceFiles(p.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	known := false
+	for _, f := range files {
+		known = known || f.File == file
+	}
+	if !known {
+		msg := "Сначала выберите файл."
+		if file != "" {
+			msg = "В проекте нет файла " + file + " — возможно, его уже удалили."
+		}
+		setFlash(w, "err", msg)
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if !s.copyBeforeDelete(w, r, back) {
+		return
+	}
+	n, err := s.db.DeleteFile(p.ID, file)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	setFlash(w, "ok", fmt.Sprintf("Файл %s удалён из проекта: %s вместе с переводами.%s",
+		file, plural(n, "строка", "строки", "строк"), s.copyNote()))
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// deleteProject removes a project with all that is in it. The form asks for
+// the project's name, and it is checked here: a stray click, or a request
+// made up elsewhere, deletes nothing.
+func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, true)
+	if !ok {
+		return
+	}
+	back := "/" + p.Slug
+	if typed := strings.TrimSpace(r.FormValue("name")); !strings.EqualFold(typed, p.Name) {
+		setFlash(w, "err", "Проект не удалён: для подтверждения нужно ввести его название — "+p.Name+".")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if !s.copyBeforeDelete(w, r, back) {
+		return
+	}
+	if err := s.db.DeleteProject(p.ID); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // ---------- strings ----------

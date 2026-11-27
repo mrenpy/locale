@@ -55,8 +55,18 @@
   });
 
   document.addEventListener('submit', function (e) {
-    var msg = e.target.getAttribute('data-confirm');
-    if (msg && !confirm(msg)) e.preventDefault();
+    var form = e.target;
+    var msg = form.getAttribute('data-confirm');
+    if (!msg) return;
+    // with data-confirm-fields, {name} in the question stands for what that
+    // field of the form holds: the question names the thing chosen
+    if (form.hasAttribute('data-confirm-fields')) {
+      msg = msg.replace(/\{(\w+)\}/g, function (all, name) {
+        var field = form.elements[name];
+        return field ? field.value : all;
+      });
+    }
+    if (!confirm(msg)) e.preventDefault();
   });
 
   document.addEventListener('change', function (e) {

@@ -22,7 +22,7 @@ var reservedSlugs = map[string]bool{
 // stand right after the project, where these pages of a project live.
 var ReservedLanguages = map[string]bool{
 	"context": true, "import": true, "sync": true, "languages": true, "members": true,
-	"export": true, "replace": true,
+	"export": true, "replace": true, "files": true, "delete": true,
 }
 
 var translit = map[rune]string{
