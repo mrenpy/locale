@@ -1306,13 +1306,23 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 		if s.backupKeep > 0 {
 			s.backupIfOlder(backupBeforeBulk)
 		}
-		res, err := s.db.SyncSources(p.ID, all)
+		// "this is the whole game": files the set lacks are gone from the game
+		complete := r.FormValue("complete") == "1"
+		res, err := s.db.SyncSources(p.ID, all, complete)
 		if err != nil {
 			s.fail(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if res.Refused {
+			setFlash(w, "err", fmt.Sprintf("Сверка не выполнена, ничего не изменено: набор назван полным, но в нём нет большей части файлов проекта (%s: %s). Загрузите все файлы из game/tl/<свежий язык>/ или снимите отметку «Это вся игра».",
+				plural(len(res.Retired), "файла", "файлов", "файлов"), someOf(res.Retired, 4)))
+			break
+		}
 		msg := fmt.Sprintf("Сверка выполнена: в наборе %s. Новых: %d, устарело: %d, вернулось в работу: %d.",
 			plural(res.Current, "строка", "строки", "строк"), res.New, res.Obsoleted, res.Revived)
+		if n := len(res.Retired); n > 0 {
+			msg += fmt.Sprintf(" Файлов в игре больше нет, их строки стали устаревшими: %s.", someOf(res.Retired, 6))
+		}
 		if n := len(res.Untouched); n > 0 {
 			msg += fmt.Sprintf(" Не затронуты файлы, которых нет в наборе: %s.", someOf(res.Untouched, 4))
 		}

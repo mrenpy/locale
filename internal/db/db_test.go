@@ -344,7 +344,7 @@ func TestSyncSources(t *testing.T) {
 	d.SetTranslation(left, "russian", "Налево!", "approved", uid, SourceEdit)
 
 	entries, _ := rpy.Parse("fresh.rpy", []byte(freshTL))
-	res, err := d.SyncSources(pid, entries)
+	res, err := d.SyncSources(pid, entries, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestSyncSources(t *testing.T) {
 	}
 	// …a sync with a set that has them does, and buries what replaced them
 	old, _ := rpy.Parse("old.rpy", []byte(tl))
-	res, _ = d.SyncSources(pid, old)
+	res, _ = d.SyncSources(pid, old, false)
 	if res.Revived != 2 || res.Obsoleted != 2 || res.New != 0 {
 		t.Errorf("sync back: %+v", res)
 	}

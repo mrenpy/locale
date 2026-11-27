@@ -896,7 +896,17 @@ type SyncResult struct {
 	Revived   int      // obsolete strings that are back in the game
 	Files     []string // source files the set covers
 	Untouched []string // source files of the project the set says nothing about
+	// Retired: files of the game that a complete set does not have — gone
+	// from the game, so all their strings were marked obsolete.
+	Retired []string
+	// Refused: the set was called complete but lacks most of the project's
+	// files, listed in Retired. Nothing was changed.
+	Refused bool
 }
+
+// A set called complete may lack this many of the project's files, and up to
+// half of them, before it is taken for a partial upload sent by mistake.
+const syncMissingAllowed = 3
 
 // SyncSources compares the project with a fresh, complete set of the game's
 // strings — what Ren'Py generates for a language it has no translations for.
@@ -911,7 +921,16 @@ type SyncResult struct {
 // game is safe; files it does not mention are reported as untouched. Strings
 // are only marked, never deleted, and a later sync that has a string again
 // brings it back. Translations and languages in the set are ignored.
-func (d *DB) SyncSources(projectID int64, entries []rpy.Entry) (SyncResult, error) {
+//
+// With complete, the set is the whole game: a file of the game that it does
+// not mention has been deleted or renamed there, and what the project still
+// keeps under its name is marked obsolete as well. (Strings of a renamed file
+// are not lost: found by id in the set, they have moved to the new name
+// already.) Ren'Py's own files are left out of this — their strings come from
+// the engine, which a set of the game's files says nothing about. A set that
+// lacks most of the project's files is refused: that is a partial upload with
+// the box ticked by mistake, not a game that shed most of its script.
+func (d *DB) SyncSources(projectID int64, entries []rpy.Entry, complete bool) (SyncResult, error) {
 	var res SyncResult
 	tx, err := d.Begin()
 	if err != nil {
@@ -962,6 +981,30 @@ func (d *DB) SyncSources(projectID int64, entries []rpy.Entry) (SyncResult, erro
 	}
 	n, _ := r.RowsAffected()
 	res.Obsoleted = int(n)
+
+	if complete {
+		// the game's own files that still have living strings but are not in the set
+		const gone = ` FROM strings WHERE project_id = ? AND obsolete = 0 AND ref_rank = 0 AND ref_file != ''
+			AND ref_file NOT IN (SELECT file FROM sync_files)`
+		if res.Retired, err = textColumn(tx, `SELECT DISTINCT ref_file`+gone+` ORDER BY ref_file`, projectID); err != nil {
+			return res, err
+		}
+		var files int
+		if err := tx.QueryRow(`SELECT COUNT(DISTINCT ref_file) FROM strings
+			WHERE project_id = ? AND obsolete = 0 AND ref_rank = 0 AND ref_file != ''`, projectID).Scan(&files); err != nil {
+			return res, err
+		}
+		if missing := len(res.Retired); missing > syncMissingAllowed && missing*2 > files {
+			// the transaction is rolled back: nothing of the above is kept
+			return SyncResult{Retired: res.Retired, Refused: true}, nil
+		}
+		r, err := tx.Exec(`UPDATE strings SET obsolete = 1 WHERE id IN (SELECT id`+gone+`)`, projectID)
+		if err != nil {
+			return res, err
+		}
+		n, _ := r.RowsAffected()
+		res.Obsoleted += int(n)
+	}
 
 	if res.Files, err = textColumn(tx, `SELECT file FROM sync_files ORDER BY file`); err != nil {
 		return res, err
