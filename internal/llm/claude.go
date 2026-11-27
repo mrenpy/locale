@@ -126,15 +126,108 @@ func (c *Client) Suggest(ctx context.Context, req Request) (*Result, error) {
 	return result(variants, string(msg.Model))
 }
 
+var linesSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"lines": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"n":    map[string]any{"type": "integer"},
+					"text": map[string]any{"type": "string"},
+				},
+				"required":             []string{"n", "text"},
+				"additionalProperties": false,
+			},
+		},
+	},
+	"required":             []string{"lines"},
+	"additionalProperties": false,
+}
+
+// TranslateLines translates the lines of req.Batch, with the whole file as
+// context. See file.go.
+func (c *Client) TranslateLines(ctx context.Context, req FileRequest) (*FileResult, error) {
+	text := func(s string, cached bool) anthropic.BetaContentBlockParamUnion {
+		block := anthropic.BetaTextBlockParam{Text: s}
+		if cached {
+			block.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
+		}
+		return anthropic.BetaContentBlockParamUnion{OfText: &block}
+	}
+	// Three cache breakpoints, at the three places where a run's requests stop
+	// being alike: after the instructions (the same for every file of the
+	// project), after the file (the same for the whole run) and after what the
+	// run has translated so far (the previous request's, plus one batch).
+	file, done, task := filePrompt(req)
+	content := []anthropic.BetaContentBlockParamUnion{text(file, true)}
+	for i, part := range done {
+		content = append(content, text(part, i == len(done)-1))
+	}
+	content = append(content, text(task, false))
+
+	params := anthropic.BetaMessageNewParams{
+		Model:     anthropic.Model(c.model),
+		MaxTokens: 32000,
+		System: []anthropic.BetaTextBlockParam{{
+			Text:         fileSystemPrompt(req),
+			CacheControl: anthropic.NewBetaCacheControlEphemeralParam(),
+		}},
+		Messages: []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(content...)},
+		OutputConfig: anthropic.BetaOutputConfigParam{
+			Effort: c.effort,
+			Format: anthropic.BetaJSONSchemaOutputFormat(linesSchema),
+		},
+	}
+	if serverFallback[c.model] {
+		params.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
+		params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01}
+	}
+
+	// streamed: with a file in the prompt the answer can be a while in coming,
+	// and a connection that stays silent that long may be dropped on the way
+	stream := c.api.Beta.Messages.NewStreaming(ctx, params)
+	defer stream.Close()
+	var msg anthropic.BetaMessage
+	for stream.Next() {
+		if err := msg.Accumulate(stream.Current()); err != nil {
+			return nil, &Error{Kind: KindAnswer, Detail: "broken stream: " + err.Error()}
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return nil, classify(err)
+	}
+	if msg.StopReason == anthropic.BetaStopReasonRefusal {
+		return nil, &Error{Kind: KindRefused, Detail: string(msg.StopDetails.Category)}
+	}
+
+	var answer strings.Builder
+	for _, block := range msg.Content {
+		if t, ok := block.AsAny().(anthropic.BetaTextBlock); ok {
+			answer.WriteString(t.Text)
+		}
+	}
+	// an answer cut off at max_tokens still has whole lines in it
+	return fileResult(answer.String(), req, string(msg.Model), msg.StopReason == anthropic.BetaStopReasonMaxTokens)
+}
+
 func classify(err error) error {
 	var apierr *anthropic.Error
 	if !errors.As(err, &apierr) {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return &Error{Kind: KindUnavailable, Detail: "timed out"}
 		}
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
 		return &Error{Kind: KindNetwork, Detail: err.Error()}
 	}
-	return &Error{Kind: kindOfStatus(apierr.StatusCode), Detail: fmt.Sprintf("HTTP %d: %s", apierr.StatusCode, apierr.Error())}
+	detail := fmt.Sprintf("HTTP %d: %s", apierr.StatusCode, apierr.Error())
+	if tooLong(apierr.StatusCode, detail) {
+		return &Error{Kind: KindTooLong, Detail: detail}
+	}
+	return &Error{Kind: kindOfStatus(apierr.StatusCode), Detail: detail}
 }
 
 // kindOfStatus maps an HTTP error status to a failure kind.

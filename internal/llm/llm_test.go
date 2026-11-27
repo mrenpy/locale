@@ -33,11 +33,44 @@ func (f *fakeAPI) client(t *testing.T, model string) *Client {
 			t.Errorf("request body is not JSON: %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(f.body, "event:") { // a streamed answer, see events
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
 		w.WriteHeader(f.status)
 		io.WriteString(w, f.body)
 	}))
 	t.Cleanup(srv.Close)
 	return New(model, "", option.WithBaseURL(srv.URL), option.WithAPIKey("test-key"), option.WithMaxRetries(0))
+}
+
+// events is message as the API streams it: the text comes in two pieces.
+func events(stopReason, text string) string {
+	half := len(text) / 2
+	for half > 0 && half < len(text) && text[half]&0xC0 == 0x80 { // not inside a character
+		half++
+	}
+	var b strings.Builder
+	event := func(name string, data map[string]any) {
+		data["type"] = name
+		raw, _ := json.Marshal(data)
+		b.WriteString("event: " + name + "\ndata: " + string(raw) + "\n\n")
+	}
+	event("message_start", map[string]any{"message": map[string]any{
+		"id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+		"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+		"usage": map[string]any{"input_tokens": 100, "output_tokens": 0},
+	}})
+	event("content_block_start", map[string]any{"index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
+	for _, piece := range []string{text[:half], text[half:]} {
+		event("content_block_delta", map[string]any{"index": 0, "delta": map[string]any{"type": "text_delta", "text": piece}})
+	}
+	event("content_block_stop", map[string]any{"index": 0})
+	event("message_delta", map[string]any{
+		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
+		"usage": map[string]any{"output_tokens": 20},
+	})
+	event("message_stop", map[string]any{})
+	return b.String()
 }
 
 func message(stopReason, text string) string {

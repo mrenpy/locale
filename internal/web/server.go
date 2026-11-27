@@ -79,6 +79,14 @@ type Server struct {
 	backupDir  string
 	backupKeep int // copies to keep; 0: automatic copies are off
 	backupMu   sync.Mutex
+
+	// runs of the model over whole files, see translate.go
+	jobsMu        sync.Mutex
+	jobs          map[jobKey]*fileJob
+	batchLines    int
+	contextTokens int
+	jobPause      time.Duration
+	jobWaits      []time.Duration
 }
 
 // New builds the server. suggester may be nil: the editor then has no
@@ -131,7 +139,10 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	return &Server{
 		db: database, tmpls: tmpls, dataDir: dataDir,
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
-		backupDir: filepath.Join(dataDir, "backups"),
+		backupDir:  filepath.Join(dataDir, "backups"),
+		jobs:       map[jobKey]*fileJob{},
+		batchLines: fileBatchLines, contextTokens: fileContextTokens,
+		jobPause: filePause, jobWaits: fileWaits,
 	}, nil
 }
 
@@ -386,6 +397,8 @@ func statusLabel(status string) string {
 		return "с ошибками"
 	case db.StatusWarnings:
 		return "с замечаниями"
+	case db.StatusMachine:
+		return "от модели"
 	}
 	return status
 }
@@ -478,6 +491,7 @@ func contains(list []string, v string) bool {
 //	/{project}/{lang}/{num}              a string in the editor
 //	/{project}/{lang}/{num}/save …       what the editor posts
 //	/{project}/{lang}/export, /replace   tools of one language
+//	/{project}/{lang}/translate, /stop   the model's run over a file
 //	/{project}/context, /import …        tools of the project
 //	/{project}/files/delete, /delete     removing a file, or the project
 //
@@ -526,19 +540,25 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			lang, h = seg[1], pick(s.exportLang, nil)
 		case seg[2] == "replace":
 			lang, h = seg[1], pick(s.replacePage, s.replaceApply)
+		case seg[2] == "translate":
+			lang, h = seg[1], pick(s.fileTranslateStatus, s.fileTranslateStart)
 		default:
 			lang, num, h = seg[1], seg[2], pick(s.stringEdit, nil)
 		}
 	case 4:
 		lang, num = seg[1], seg[2]
-		switch seg[3] {
-		case "save":
+		switch {
+		case seg[2] == "translate":
+			if num = ""; seg[3] == "stop" {
+				h = pick(nil, s.fileTranslateStop)
+			}
+		case seg[3] == "save":
 			h = pick(nil, s.stringSave)
-		case "suggest":
+		case seg[3] == "suggest":
 			h = pick(nil, s.stringSuggest)
-		case "restore":
+		case seg[3] == "restore":
 			h = pick(nil, s.stringRestore)
-		case "obsolete":
+		case seg[3] == "obsolete":
 			h = pick(nil, s.stringObsolete)
 		}
 	}
@@ -624,7 +644,7 @@ func filterFrom(lang string, q url.Values, langs []string) db.Filter {
 		f.Lang = langs[0]
 	}
 	switch f.Status {
-	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings:
+	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings, db.StatusMachine:
 	default:
 		f.Status = ""
 	}
@@ -1006,6 +1026,10 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	if remarks > 0 || f.Status == db.StatusWarnings {
 		statusTabs = append(statusTabs, link{Label: "Замечания", Value: db.StatusWarnings, Count: remarks})
 	}
+	// what a model translated and nobody has gone over yet
+	if drafts, _ := s.db.MachineCount(p.ID, f.Lang, f.File); drafts > 0 || f.Status == db.StatusMachine {
+		statusTabs = append(statusTabs, link{Label: "От модели", Value: db.StatusMachine, Count: drafts})
+	}
 	// strings the game no longer has
 	if gone, _ := s.db.ObsoleteCount(p.ID, f.File); gone > 0 || f.Status == db.StatusObsolete {
 		statusTabs = append(statusTabs, link{Label: "Устаревшие", Value: db.StatusObsolete, Count: gone})
@@ -1100,6 +1124,14 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		}()),
 		"Speakers": len(speakers),
 		"Named":    named,
+		// the model's run over a file of this language, if there is or was one
+		"Job": s.jobView(p, f.Lang, s.isAdmin(u)),
+	}
+	if s.isAdmin(u) && s.llm != nil && f.Lang != "" {
+		// giving a file to the model
+		data["TranslateURL"] = toolURL(p.Slug, f.Lang, "translate")
+		data["Model"] = s.llm.Describe()
+		data["BatchLines"] = s.batchLines
 	}
 	if s.isAdmin(u) {
 		members, _ := s.db.ListMembers(p.ID)
@@ -1522,6 +1554,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 	if !s.copyBeforeDelete(w, r, back) {
 		return
 	}
+	s.stopFileJobs(p.ID, file) // a model translating the file has nothing left to write to
 	n, err := s.db.DeleteFile(p.ID, file)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
@@ -1549,6 +1582,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !s.copyBeforeDelete(w, r, back) {
 		return
 	}
+	s.stopFileJobs(p.ID, "")
 	if err := s.db.DeleteProject(p.ID); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
@@ -2181,7 +2215,9 @@ func (s *Server) stringSave(w http.ResponseWriter, r *http.Request) {
 		status = "untranslated"
 	}
 
-	if text != cur.Text || status != cur.Status {
+	// a model's translation saved as it is has been read by a person: it
+	// becomes theirs, with a version in the history to say who took it
+	if text != cur.Text || status != cur.Status || cur.Machine {
 		if err := s.db.SetTranslation(row.ID, f.Lang, text, status, u.ID, db.SourceEdit); err != nil {
 			s.fail(w, r, http.StatusInternalServerError, err.Error())
 			return
@@ -2233,6 +2269,11 @@ func versionAuthor(v db.Version) string {
 			return v.User + " · возврат версии"
 		}
 		return "возврат версии"
+	case db.SourceMachine:
+		if v.User != "" {
+			return "модель · запустил " + v.User
+		}
+		return "модель"
 	}
 	if v.User != "" {
 		return v.User

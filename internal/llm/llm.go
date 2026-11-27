@@ -1,8 +1,11 @@
-// Package llm asks a language model for translation suggestions.
+// Package llm asks a language model for translations.
 //
-// One request is one line: the model gets the line, the lines around it, the
-// team's notes about the game and its characters, and answers with a few
-// variants. Nothing here writes translations — a person picks and edits.
+// It is asked in two ways. For a translator at work on a line: the model gets
+// the line, the lines around it, the team's notes about the game and its
+// characters, and answers with a few variants for the person to pick from
+// and edit (this file). And for a whole file: the model translates the lines
+// that have no translation, a batch per request, each time with the file
+// before it (file.go). Nothing here stores anything — that is the caller's.
 //
 // Two kinds of provider are supported: Claude through Anthropic's official
 // SDK (claude.go), and anything that speaks the OpenAI chat-completions
@@ -23,9 +26,11 @@ import (
 
 const maxVariants = 3
 
-// Suggester offers translations of a line.
+// Suggester offers translations of a line, and translates lines of a file in
+// bulk (see file.go).
 type Suggester interface {
 	Suggest(ctx context.Context, req Request) (*Result, error)
+	TranslateLines(ctx context.Context, req FileRequest) (*FileResult, error)
 	// Describe names the provider and model, for the server log.
 	Describe() string
 }
@@ -89,6 +94,7 @@ const (
 	KindUnavailable = "unavailable" // the API is overloaded or down
 	KindNetwork     = "network"     // could not reach the API
 	KindAnswer      = "answer"      // answered, but not with usable variants
+	KindTooLong     = "too_long"    // the request does not fit the model's context window
 )
 
 // Error is a failed suggestion request.
@@ -188,9 +194,25 @@ func systemPrompt(req Request) string {
 	b.WriteString(`You are helping a small team translate a visual novel made with Ren'Py. A translator is looking at one line and wants suggestions for it in the target language. They will pick one and edit it by hand, so offer what a careful literary translator would write, not a word-for-word gloss.
 
 `)
-	fmt.Fprintf(&b, "Target language: %q. This is the name of the game's translation folder (game/tl/%s), so read it as the name of a language.\n\n", req.Lang, req.Lang)
+	writeLanguage(&b, req.Lang)
 	b.WriteString(`The text is shown on screen in the game. Most of it is spoken dialogue: a good suggestion sounds like something this character would say, fits the lines around it, and stays consistent with what the team has already translated — names, forms of address, recurring terms. Interface strings (menus, buttons, labels) want the short, conventional wording players expect.
+`)
+	b.WriteString(markupRules)
+	writeNotes(&b, req.GameNotes)
+	writeCharacters(&b, req.Characters)
 
+	b.WriteString(`
+Answer with one to three variants. More than one is worth it only when they differ in something the translator would care about — register, tone, a different reading of an ambiguous line — so do not pad the list with near-duplicates. Give each variant a note of a few words, written in Russian for the team, saying what sets it apart; leave the note empty when there is a single variant or nothing needs saying.`)
+	return b.String()
+}
+
+// The parts of a system prompt that a single line and a whole file share.
+
+func writeLanguage(b *strings.Builder, lang string) {
+	fmt.Fprintf(b, "Target language: %q. This is the name of the game's translation folder (game/tl/%s), so read it as the name of a language.\n\n", lang, lang)
+}
+
+const markupRules = `
 Ren'Py markup has to come through unchanged, because the engine reads it:
 - text tags in curly braces, such as {b}…{/b}, {i}, {w}, {p}, {color=#f00}…{/color};
 - interpolations in square brackets, such as [name] or [player.name!t];
@@ -198,52 +220,63 @@ Ren'Py markup has to come through unchanged, because the engine reads it:
 - the doubled characters {{ [[ %% — they stand for a literal brace, bracket or percent sign;
 - line breaks.
 Keep every one of them, spelled exactly as in the original, placed where it fits the translated sentence. Do not translate what is inside them.
-`)
+`
 
-	if notes := strings.TrimSpace(req.GameNotes); notes != "" {
+func writeNotes(b *strings.Builder, notes string) {
+	if notes = strings.TrimSpace(notes); notes != "" {
 		b.WriteString("\nWhat the team says about the game. Follow it:\n<game_notes>\n")
 		b.WriteString(notes)
 		b.WriteString("\n</game_notes>\n")
 	}
+}
 
+func writeCharacters(b *strings.Builder, all []Character) {
 	// sorted, so the prompt is byte-for-byte the same for every line of a project
-	chars := make([]Character, 0, len(req.Characters))
-	for _, c := range req.Characters {
+	chars := make([]Character, 0, len(all))
+	for _, c := range all {
 		if c.Code != "" && (c.Name != "" || c.Note != "") {
 			chars = append(chars, c)
 		}
 	}
 	sort.Slice(chars, func(i, j int) bool { return chars[i].Code < chars[j].Code })
-	if len(chars) > 0 {
-		b.WriteString("\nThe script names each speaker by a short code. This is who the codes are, in the team's words:\n<characters>\n")
-		for _, c := range chars {
-			b.WriteString(c.Code)
-			b.WriteString(" — ")
-			b.WriteString(strings.Join(nonEmpty(c.Name, c.Note), ". "))
-			b.WriteString("\n")
-		}
-		b.WriteString("</characters>\n")
+	if len(chars) == 0 {
+		return
 	}
+	b.WriteString("\nThe script names each speaker by a short code. This is who the codes are, in the team's words:\n<characters>\n")
+	for _, c := range chars {
+		b.WriteString(c.Code)
+		b.WriteString(" — ")
+		b.WriteString(strings.Join(nonEmpty(c.Name, c.Note), ". "))
+		b.WriteString("\n")
+	}
+	b.WriteString("</characters>\n")
+}
 
-	b.WriteString(`
-Answer with one to three variants. More than one is worth it only when they differ in something the translator would care about — register, tone, a different reading of an ambiguous line — so do not pad the list with near-duplicates. Give each variant a note of a few words, written in Russian for the team, saying what sets it apart; leave the note empty when there is a single variant or nothing needs saying.`)
-	return b.String()
+// speakerLabel is how a line's speaker is named to the model: by the name the
+// team gave the character, with the code as the script writes it.
+func speakerLabel(names map[string]string, speaker string) string {
+	code, _, _ := strings.Cut(speaker, " ")
+	if name := names[code]; name != "" {
+		return name + " (" + speaker + ")"
+	}
+	return speaker
+}
+
+func characterNames(chars []Character) map[string]string {
+	names := map[string]string{}
+	for _, c := range chars {
+		names[c.Code] = c.Name
+	}
+	return names
 }
 
 func userPrompt(req Request) string {
-	names := map[string]string{}
-	for _, c := range req.Characters {
-		names[c.Code] = c.Name
-	}
+	names := characterNames(req.Characters)
 	who := func(l Line) string {
 		if l.Speaker == "" {
 			return "narration"
 		}
-		code, _, _ := strings.Cut(l.Speaker, " ")
-		if name := names[code]; name != "" {
-			return name + " (" + l.Speaker + ")"
-		}
-		return l.Speaker
+		return speakerLabel(names, l.Speaker)
 	}
 	context := func(b *strings.Builder, tag string, lines []Line) {
 		if len(lines) == 0 {

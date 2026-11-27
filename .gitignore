@@ -4,3 +4,7 @@ data/
 *.db
 *.db-wal
 *.db-shm
+
+# launch scripts kept next to the binary: they hold API keys
+/locale.ps1
+/*.local.ps1

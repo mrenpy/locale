@@ -229,6 +229,7 @@ kbd {
 .badge.st-untranslated { background: var(--untr-bg); color: var(--untr); }
 .badge.st-translated { background: var(--tr-bg); color: var(--tr); }
 .badge.st-approved { background: var(--appr-bg); color: var(--appr); }
+.badge.machine { background: var(--surface-3); color: var(--text-2); cursor: help; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-3); }
 .dot.st-untranslated { background: var(--untr-solid); }
 .dot.st-translated { background: var(--tr-solid); }
@@ -462,6 +463,19 @@ mark.new { background: var(--appr-bg); color: var(--appr); border-radius: 3px; p
 .row.obsolete > span:not(.row-meta) { color: var(--text-3); text-decoration: line-through; text-decoration-color: var(--border-strong); }
 .dot.st-obsolete { background: var(--text-3); }
 .mark-obsolete { margin-top: 12px; }
+/* a run of the model over a file */
+.job { padding: 14px 18px; margin-bottom: 20px; }
+.job-top { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 10px; }
+.job-top form { margin-left: auto; }
+.job .hint { margin-top: 8px; }
+.spin {
+  display: inline-block; width: 12px; height: 12px; margin-right: 8px; vertical-align: -1px;
+  border: 2px solid var(--border-strong); border-top-color: var(--tr-solid); border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
 /* something rarely needed, folded away under what a card is mainly for */
 .fold { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .fold:first-child { margin-top: 0; padding-top: 0; border-top: 0; }

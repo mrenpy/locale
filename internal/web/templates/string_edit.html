@@ -35,6 +35,7 @@
       <div class="unit-src">
         <div class="unit-meta">
           <span class="badge st-{{.Trans.Status}}"><i class="dot st-{{.Trans.Status}}"></i>{{status .Trans.Status}}</span>
+          {{if .Trans.Machine}}<span class="badge machine" title="Этот перевод написала модель, и его ещё никто не проверил. Сохраните, поправьте или одобрите его — отметка снимется.">перевод модели</span>{{end}}
           {{if .String.Speaker}}
             <span class="speaker{{if .Who.Named}} named{{end}}" title="Кто говорит эту реплику">{{.Who.Label}}</span>
             {{if .Who.Named}}<code title="Как это записано в сценарии">{{.String.Speaker}}</code>
@@ -139,7 +140,7 @@
         <dt>Тип</dt><dd>{{if eq .String.Kind "dialog"}}реплика{{else}}строка интерфейса{{end}}</dd>
         {{if .String.Obsolete}}<dt>В игре</dt><dd>больше нет</dd>{{end}}
         {{if .Trans.UpdatedAt}}
-        <dt>Изменено</dt><dd><time datetime="{{isotime .Trans.UpdatedAt}}" data-local>{{.Trans.UpdatedAt}} UTC</time>{{if .Trans.UpdatedByName}} · {{.Trans.UpdatedByName}}{{else}} · импорт{{end}}</dd>
+        <dt>Изменено</dt><dd><time datetime="{{isotime .Trans.UpdatedAt}}" data-local>{{.Trans.UpdatedAt}} UTC</time>{{if .Trans.Machine}} · модель{{else if .Trans.UpdatedByName}} · {{.Trans.UpdatedByName}}{{else}} · импорт{{end}}</dd>
         {{end}}
       </dl>
       {{if and .IsAdmin (not .String.Obsolete)}}

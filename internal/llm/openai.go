@@ -114,6 +114,59 @@ func (c *OpenAICompatible) Suggest(ctx context.Context, req Request) (*Result, e
 	return result(variants, model)
 }
 
+// The same for a batch of lines.
+const linesInstruction = `
+
+Reply with that JSON object and nothing else — no explanations, no code fences.`
+
+// TranslateLines translates the lines of req.Batch, with the whole file as
+// context. See file.go.
+func (c *OpenAICompatible) TranslateLines(ctx context.Context, req FileRequest) (*FileResult, error) {
+	file, done, task := filePrompt(req)
+	parts := append(append([]string{file}, done...), task)
+	body := chatRequest{
+		Model: c.model,
+		Messages: []chatMessage{
+			{Role: "system", Content: fileSystemPrompt(req) + linesInstruction},
+			// one message that grows at its end from request to request: what
+			// services that cache prompts by prefix need
+			{Role: "user", Content: strings.Join(parts, "\n\n")},
+		},
+		ResponseFormat: map[string]string{"type": "json_object"},
+	}
+	status, raw, err := c.post(ctx, body)
+	if err == nil && (status == 400 || status == 422) && !tooLong(status, errorMessage(raw)) {
+		// some services do not know response_format; the prompt asks for JSON anyway
+		body.ResponseFormat = nil
+		status, raw, err = c.post(ctx, body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		detail := fmt.Sprintf("HTTP %d: %s", status, errorMessage(raw))
+		if tooLong(status, detail) {
+			return nil, &Error{Kind: KindTooLong, Detail: detail}
+		}
+		return nil, &Error{Kind: kindOfStatus(status), Detail: detail}
+	}
+
+	var resp chatResponse
+	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Choices) == 0 {
+		return nil, &Error{Kind: KindAnswer, Detail: "unexpected response: " + clipBytes(raw, 200)}
+	}
+	choice := resp.Choices[0]
+	if choice.FinishReason == "content_filter" {
+		return nil, &Error{Kind: KindRefused, Detail: "content_filter"}
+	}
+	model := resp.Model
+	if model == "" {
+		model = c.model
+	}
+	// an answer cut off at the model's output limit still has whole lines in it
+	return fileResult(messageText(choice.Message.Content), req, model, choice.FinishReason == "length")
+}
+
 func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -129,17 +182,26 @@ func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []b
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, nil, &Error{Kind: KindUnavailable, Detail: "timed out"}
-		}
-		return 0, nil, &Error{Kind: KindNetwork, Detail: err.Error()}
+		return 0, nil, transportError(err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return 0, nil, &Error{Kind: KindNetwork, Detail: err.Error()}
+		return 0, nil, transportError(err)
 	}
 	return resp.StatusCode, raw, nil
+}
+
+// transportError says why no answer came at all. A request its caller gave
+// up on is not a failure of the service, and is passed on as it is.
+func transportError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &Error{Kind: KindUnavailable, Detail: "timed out"}
+	case errors.Is(err, context.Canceled):
+		return err
+	}
+	return &Error{Kind: KindNetwork, Detail: err.Error()}
 }
 
 // errorMessage pulls the human-readable part out of an error body, which is

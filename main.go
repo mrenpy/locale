@@ -45,6 +45,10 @@ func main() {
 		log.Fatalf("server init: %v", err)
 	}
 
+	// How a whole file is given to the model: lines per request, and about
+	// how many tokens of the file go along as context. Unset keeps the defaults.
+	srv.SetFileTranslation(envInt("LLM_BATCH_LINES", 1, 200), envInt("LLM_CONTEXT_TOKENS", 2000, 2000000))
+
 	// Copies of the database: one a day into <data dir>/backups, the newest
 	// BACKUP_KEEP kept (0 turns them off).
 	keep := 14
@@ -59,6 +63,20 @@ func main() {
 
 	log.Printf("locale listening on %s (db: %s)", addr, dbPath)
 	log.Fatal(http.ListenAndServe(addr, srv.Handler()))
+}
+
+// envInt reads a whole number between lo and hi from the environment; 0 if
+// the variable is not set.
+func envInt(key string, lo, hi int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		log.Fatalf("%s=%q: want a number from %d to %d", key, v, lo, hi)
+	}
+	return n
 }
 
 func envOr(key, def string) string {

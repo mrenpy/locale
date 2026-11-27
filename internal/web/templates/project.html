@@ -30,6 +30,8 @@
 </nav>
 {{end}}
 
+{{if .Job}}{{template "job" .Job}}{{end}}
+
 {{if .Stats.Total}}
 <section class="card progress-card">
   <div class="progress-top">
@@ -86,6 +88,10 @@
       <div class="list-note">
         <span>Игра с этими переводами работает, но в них что-то не как в оригинале: пропал тег или переменная, другой перенос строки, лишний пробел. Часть таких отличий задумана — правьте только настоящие промахи.</span>
       </div>
+      {{else if eq .F.Status "machine"}}
+      <div class="list-note">
+        <span>Эти переводы написала модель, и их ещё никто не проверил. Откройте строку и сохраните, поправьте или одобрите перевод — он станет вашим и уйдёт из этого списка.</span>
+      </div>
       {{end}}
 
       {{if .Rows}}
@@ -116,6 +122,7 @@
         <p>{{if eq .F.Status "untranslated"}}{{if or .F.Q .F.File}}Непереведённых строк по этим фильтрам нет.{{else}}Всё переведено ({{.F.Lang}}).{{end}}
           {{else if eq .F.Status "errors"}}Ошибок разметки нет — можно экспортировать.
           {{else if eq .F.Status "warnings"}}Замечаний нет.
+          {{else if eq .F.Status "machine"}}Непроверенных переводов модели нет.
           {{else}}По этим фильтрам строк нет.{{end}}</p>
         {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
       </div>
@@ -145,6 +152,30 @@
         </details>
         {{end}}
       </div>
+      {{if .TranslateURL}}{{/* admins, with a model connected */}}
+      <details class="fold">
+        <summary>Перевести файл моделью</summary>
+        {{if and .Job .Job.Running}}
+        <p class="hint">Сейчас модель переводит {{.Job.File}}. Следующий файл можно будет отдать ей, когда она закончит.</p>
+        {{else if .Stats.Remaining}}
+        <form method="post" action="{{.TranslateURL}}" class="form" data-confirm-fields
+              data-confirm="Отдать модели файл {file}? Она переведёт в нём все строки без перевода ({{.F.Lang}}). Запросы к модели оплачиваются по тарифу её сервиса.">
+          <select class="input" name="file" aria-label="Файл, который нужно перевести" required>
+            <option value="">Выберите файл…</option>
+            {{range .GameFiles}}{{if .Remaining}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.File}} — без перевода: {{.Remaining}}</option>{{end}}{{end}}
+            {{$engine := false}}{{range .EngineFiles}}{{if .Remaining}}{{$engine = true}}{{end}}{{end}}
+            {{if $engine}}<optgroup label="Встроенные Ren'Py">
+              {{range .EngineFiles}}{{if .Remaining}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.File}} — без перевода: {{.Remaining}}</option>{{end}}{{end}}
+            </optgroup>{{end}}
+          </select>
+          <button class="btn block">Перевести моделью</button>
+        </form>
+        <p class="hint">Модель читает контекст игры, глоссарий и весь файл, а переводит только строки без перевода — готовые не трогает. Идёт по файлу порциями (до {{.BatchLines}} строк за запрос) и сразу записывает результат; то, что ещё никто не проверил, собрано на вкладке «От модели». Сейчас подключена: {{.Model}}.</p>
+        {{else}}
+        <p class="hint">Строк без перевода нет ({{.F.Lang}}).</p>
+        {{end}}
+      </details>
+      {{end}}
       {{if .SourceFiles}}{{/* admins only */}}
       <details class="fold">
         <summary>Удалить файл из проекта</summary>
@@ -257,6 +288,24 @@
     {{end}}
   </aside>
 </div>
+{{end}}
+
+{{/* a run of the model over a file; while it goes on, the page asks for this block anew every few seconds */}}
+{{define "job"}}
+<section id="job" class="card job"{{if .Running}} hx-get="{{.URL}}" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
+  <div class="job-top">
+    <span>{{if .Running}}<i class="spin" aria-hidden="true"></i>Модель переводит <b>{{.File}}</b>
+      {{else if eq .State "done"}}Модель перевела <b>{{.File}}</b>
+      {{else if eq .State "stopped"}}Перевод <b>{{.File}}</b> моделью остановлен
+      {{else}}Перевод <b>{{.File}}</b> моделью прерван{{end}}</span>
+    <span class="muted">{{.Written}} из {{.Total}}{{if .Skipped}} · не получилось: {{.Skipped}}{{end}}{{if and .Left (not .Running)}} · осталось: {{.Left}}{{end}}</span>
+    {{if .StopURL}}<form method="post" action="{{.StopURL}}"><button class="btn small">{{if .Running}}Остановить{{else}}Скрыть{{end}}</button></form>{{end}}
+  </div>
+  <div class="bar thin"><i class="tr" style="width:{{.Pct}}%"></i></div>
+  {{if .Note}}<p class="hint">{{.Note}}</p>{{end}}
+  {{if .Running}}<p class="hint">Переводы записываются по мере готовности. Страницу можно закрыть: работа идёт на сервере{{if .By}}, запустил {{.By}}{{end}}.{{if .Written}} <a href="{{.Review}}">Что уже переведено →</a>{{end}}</p>
+  {{else if .Written}}<p class="hint"><a href="{{.Review}}">Просмотреть переводы модели в этом файле →</a>{{if .Left}} Чтобы перевести остальное, запустите перевод файла ещё раз.{{end}}</p>{{end}}
+</section>
 {{end}}
 
 {{define "fileitem"}}

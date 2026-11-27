@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS characters(
 	// splitRef); say_pre keeps statements that precede the say line inside a
 	// block (voice, …); projects.notes is free-form context for translators;
 	// projects.last_num is how far the project had counted its strings when
-	// some were last deleted (see DeleteFile).
+	// some were last deleted (see DeleteFile); translations.machine marks a
+	// text a model wrote and nobody has checked yet (see machine.go).
 	for _, c := range []struct{ table, name, decl string }{
 		{"strings", "ref_file", "TEXT NOT NULL DEFAULT ''"},
 		{"strings", "ref_line", "INTEGER NOT NULL DEFAULT 0"},
@@ -175,6 +176,7 @@ CREATE TABLE IF NOT EXISTS characters(
 		{"strings", "num", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "notes", "TEXT NOT NULL DEFAULT ''"},
 		{"projects", "last_num", "INTEGER NOT NULL DEFAULT 0"},
+		{"translations", "machine", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err
@@ -765,6 +767,9 @@ type Translation struct {
 	// QA is the stored verdict of the checks in package qa for this text:
 	// 0 clean, 1 warnings, 2 errors. Kept up to date on every write.
 	QA qa.Severity
+	// Machine: the text was written by a model translating a file, and no
+	// person has edited or approved it since.
+	Machine bool
 }
 
 type StringRow struct {
@@ -778,7 +783,7 @@ const (
 	// an empty text always reads as untranslated, whatever the stored status
 	transCols = `COALESCE(t.text,''),
 		CASE WHEN COALESCE(t.text,'') = '' THEN 'untranslated' ELSE t.status END,
-		COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(t.qa,0)`
+		COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(t.qa,0), COALESCE(t.machine,0)`
 
 	// Script order: game files first, then Ren'Py's own interface strings;
 	// within a file by line, so menu choices sit between the dialogue lines
@@ -1063,7 +1068,7 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 		const upsert = `INSERT INTO translations(string_id, language, text, status, qa, updated_at)
 			VALUES(?,?,?,'translated',?,datetime('now'))
 			ON CONFLICT(string_id, language) DO UPDATE SET
-				text = excluded.text, status = excluded.status, qa = excluded.qa,
+				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
 				updated_by = NULL, updated_at = excluded.updated_at`
 		store := func() error {
 			if _, err := tx.Exec(upsert, id, e.Lang, e.Target, qa.Verdict(e.Source, e.Target)); err != nil {
@@ -1104,7 +1109,8 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 
 // SetTranslation stores a translation made by a person — typed in the editor
 // (SourceEdit) or brought back from the history (SourceRestore) — and adds it
-// to the history as a new version.
+// to the history as a new version. Whatever a model wrote there before, the
+// text is a person's now: it has been edited, or read and approved.
 func (d *DB) SetTranslation(stringID int64, lang, text, status string, userID int64, source string) error {
 	if text == "" {
 		status = "untranslated"
@@ -1121,7 +1127,7 @@ func (d *DB) SetTranslation(stringID int64, lang, text, status string, userID in
 	if _, err := tx.Exec(`INSERT INTO translations(string_id, language, text, status, qa, updated_by, updated_at)
 		VALUES(?,?,?,?,?,?,datetime('now'))
 		ON CONFLICT(string_id, language) DO UPDATE SET
-			text = excluded.text, status = excluded.status, qa = excluded.qa,
+			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
 			updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
 		stringID, lang, text, status, qa.Verdict(sourceText, text), userID); err != nil {
 		return err
@@ -1258,6 +1264,7 @@ const (
 	SourceRestore = "restore" // an earlier version brought back
 	SourceInitial = "initial" // already there when history started being kept
 	SourceReplace = "replace" // changed by a search-and-replace over the project
+	SourceMachine = "machine" // written by a model translating a file
 )
 
 // Version is one state a translation has been in. Every change of text or
@@ -1322,7 +1329,7 @@ const StatusObsolete = "obsolete"
 // Filter selects strings of a project for one language.
 type Filter struct {
 	Lang   string
-	Status string // "" | untranslated | translated | approved | obsolete
+	Status string // "" | untranslated | translated | approved | errors | warnings | machine | obsolete
 	Q      string
 	File   string // "" = all files
 }
@@ -1352,6 +1359,8 @@ func (f Filter) from(projectID int64) (string, []any) {
 		q += ` AND t.text != '' AND t.qa = 2`
 	case StatusWarnings:
 		q += ` AND t.text != '' AND t.qa = 1`
+	case StatusMachine:
+		q += ` AND t.text != '' AND t.machine = 1`
 	}
 	if f.Q != "" {
 		q += ` AND (instr(ulower(s.source_text), ?) > 0 OR instr(ulower(COALESCE(t.text,'')), ?) > 0 OR s.renpy_id = ?)`
@@ -1374,7 +1383,7 @@ func (d *DB) stringRows(query string, args ...any) ([]StringRow, error) {
 	var out []StringRow
 	for rows.Next() {
 		var r StringRow
-		dest := append(r.String.scanDest(), &r.Text, &r.Status, &r.UpdatedBy, &r.UpdatedAt, &r.QA)
+		dest := append(r.String.scanDest(), &r.Text, &r.Status, &r.UpdatedBy, &r.UpdatedAt, &r.QA, &r.Machine)
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
@@ -1480,10 +1489,10 @@ func (d *DB) StringByID(id int64) (*String, error) {
 
 func (d *DB) TranslationFor(stringID int64, lang string) (*Translation, error) {
 	var t Translation
-	err := d.QueryRow(`SELECT t.text, t.status, COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(u.username,'')
+	err := d.QueryRow(`SELECT t.text, t.status, COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(u.username,''), t.machine
 		FROM translations t LEFT JOIN users u ON u.id = t.updated_by
 		WHERE t.string_id = ? AND t.language = ?`, stringID, lang).
-		Scan(&t.Text, &t.Status, &t.UpdatedBy, &t.UpdatedAt, &t.UpdatedByName)
+		Scan(&t.Text, &t.Status, &t.UpdatedBy, &t.UpdatedAt, &t.UpdatedByName, &t.Machine)
 	if err == sql.ErrNoRows {
 		return &Translation{Status: "untranslated"}, nil
 	}
