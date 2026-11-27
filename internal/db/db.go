@@ -169,6 +169,8 @@ CREATE TABLE IF NOT EXISTS characters(
 		{"strings", "say_pre", "TEXT NOT NULL DEFAULT ''"},
 		{"strings", "obsolete", "INTEGER NOT NULL DEFAULT 0"},
 		{"translations", "qa", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "slug", "TEXT NOT NULL DEFAULT ''"},
+		{"strings", "num", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "notes", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
@@ -195,6 +197,23 @@ SELECT t.string_id, t.language, t.text, t.status, t.updated_by, 'initial', COALE
 FROM translations t
 WHERE t.text != '' AND NOT EXISTS (
   SELECT 1 FROM translation_history h WHERE h.string_id = t.string_id AND h.language = t.language);
+`)
+	if err != nil {
+		return err
+	}
+
+	// What addresses are made of (see slug.go): a name for every project and a
+	// number for every string within its project. Both are filled in for data
+	// that predates them before the indexes that keep them unique exist.
+	if err := d.fillSlugs(); err != nil {
+		return err
+	}
+	if err := d.fillNumbers(); err != nil {
+		return err
+	}
+	_, err = d.Exec(`
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug COLLATE NOCASE);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_strings_num ON strings(project_id, num);
 `)
 	return err
 }
@@ -283,7 +302,7 @@ func (d *DB) SetPassword(id int64, hash string) error {
 
 // UserProjects returns projects a user is a member of.
 func (d *DB) UserProjects(userID int64) ([]Project, error) {
-	return d.projects(`SELECT p.id, p.name, p.created_at, 1, m.role
+	return d.projects(`SELECT p.id, p.name, p.slug, p.created_at, 1, m.role
 		FROM projects p JOIN project_members m ON m.project_id = p.id
 		WHERE m.user_id = ? ORDER BY p.name`, userID)
 }
@@ -340,24 +359,39 @@ func (d *DB) DeleteExpiredSessions() {
 type Project struct {
 	ID         int64
 	Name       string
+	Slug       string // the project's name in addresses; see slug.go
 	CreatedAt  string
 	Member     bool
 	MemberRole string
-	Notes      string // context for translators; only loaded by ProjectByID
+	Notes      string // context for translators; only loaded by ProjectByID and ProjectBySlug
 }
 
+// CreateProject creates a project and gives it the slug it will keep.
 func (d *DB) CreateProject(name string) (int64, error) {
-	res, err := d.Exec(`INSERT INTO projects(name) VALUES(?)`, name)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	defer tx.Rollback()
+	slug, err := freeSlug(tx, Slugify(name))
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`INSERT INTO projects(name, slug) VALUES(?, ?)`, name, slug)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 func (d *DB) ProjectByID(id int64) (*Project, error) {
 	var p Project
-	err := d.QueryRow(`SELECT id, name, created_at, notes FROM projects WHERE id = ?`, id).
-		Scan(&p.ID, &p.Name, &p.CreatedAt, &p.Notes)
+	err := d.QueryRow(`SELECT id, name, slug, created_at, notes FROM projects WHERE id = ?`, id).
+		Scan(&p.ID, &p.Name, &p.Slug, &p.CreatedAt, &p.Notes)
 	return &p, err
 }
 
@@ -498,12 +532,12 @@ func (d *DB) Speakers(projectID int64) ([]Speaker, error) {
 
 func (d *DB) ListProjects(userID int64, isAdmin bool) ([]Project, error) {
 	if isAdmin {
-		return d.projects(`SELECT p.id, p.name, p.created_at,
+		return d.projects(`SELECT p.id, p.name, p.slug, p.created_at,
 			m.user_id IS NOT NULL, COALESCE(m.role,'')
 			FROM projects p LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
 			ORDER BY p.id`, userID)
 	}
-	return d.projects(`SELECT p.id, p.name, p.created_at, 1, m.role
+	return d.projects(`SELECT p.id, p.name, p.slug, p.created_at, 1, m.role
 		FROM projects p JOIN project_members m ON m.project_id = p.id
 		WHERE m.user_id = ? ORDER BY p.id`, userID)
 }
@@ -517,7 +551,7 @@ func (d *DB) projects(query string, args ...any) ([]Project, error) {
 	var out []Project
 	for rows.Next() {
 		var p Project
-		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.Member, &p.MemberRole); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Slug, &p.CreatedAt, &p.Member, &p.MemberRole); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -706,6 +740,9 @@ type String struct {
 	// Obsolete: the game no longer has this string (see SyncSources). It is
 	// kept with its translations, but left out of lists, progress and export.
 	Obsolete bool
+	// Num is the string's number within its project: what addresses use
+	// (/Game/russian/37). Given once, on import, and never changed.
+	Num int
 }
 
 // ShortRef is the source location without directories, e.g. "script.rpy:19".
@@ -734,7 +771,7 @@ type StringRow struct {
 
 const (
 	stringCols = `s.id, s.project_id, s.kind, s.renpy_id, s.source_text, s.speaker, s.say_flags, s.say_pre,
-		s.source_ref, s.ref_file, s.ref_line, s.ref_rank, s.seq, s.obsolete`
+		s.source_ref, s.ref_file, s.ref_line, s.ref_rank, s.seq, s.obsolete, s.num`
 	// an empty text always reads as untranslated, whatever the stored status
 	transCols = `COALESCE(t.text,''),
 		CASE WHEN COALESCE(t.text,'') = '' THEN 'untranslated' ELSE t.status END,
@@ -750,7 +787,7 @@ const (
 
 func (s *String) scanDest() []any {
 	return []any{&s.ID, &s.ProjectID, &s.Kind, &s.RenpyID, &s.SourceText, &s.Speaker, &s.SayFlags, &s.Pre,
-		&s.SourceRef, &s.RefFile, &s.RefLine, &s.RefRank, &s.Seq, &s.Obsolete}
+		&s.SourceRef, &s.RefFile, &s.RefLine, &s.RefRank, &s.Seq, &s.Obsolete, &s.Num}
 }
 
 func (s *String) key() []any { return []any{s.RefRank, s.RefFile, s.RefLine, s.ID} }
@@ -826,8 +863,9 @@ func upsertString(tx *sql.Tx, projectID int64, e rpy.Entry) (id int64, isNew, wa
 		}
 		return id, false, wasObsolete, err
 	case sql.ErrNoRows:
-		r, err := tx.Exec(`INSERT INTO strings(project_id, kind, renpy_id, source_text, speaker, say_flags, say_pre, source_ref, ref_file, ref_line, ref_rank, seq)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq)
+		r, err := tx.Exec(`INSERT INTO strings(project_id, kind, renpy_id, source_text, speaker, say_flags, say_pre, source_ref, ref_file, ref_line, ref_rank, seq, num)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?, (SELECT COALESCE(MAX(num), 0) + 1 FROM strings WHERE project_id = ?))`,
+			projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, projectID)
 		if err != nil {
 			return 0, false, false, err
 		}
@@ -1353,11 +1391,11 @@ func (d *DB) ListStrings(projectID int64, f Filter, page, perPage int) ([]String
 
 // Nav describes where a string sits within a filtered list.
 type Nav struct {
-	PrevID int64 // 0 if none
-	NextID int64 // 0 if none
-	Pos    int   // number of matching strings before this one
-	Total  int   // number of matching strings
-	In     bool  // the string itself matches the filter
+	Prev  int  // number of the matching string before this one, 0 if none
+	Next  int  // number of the one after, 0 if none
+	Pos   int  // number of matching strings before this one
+	Total int  // number of matching strings
+	In    bool // the string itself matches the filter
 }
 
 // Navigate locates s within the strings matching f. The string does not have
@@ -1373,36 +1411,36 @@ func (d *DB) Navigate(s *String, f Filter) (Nav, error) {
 	if err != nil {
 		return n, err
 	}
-	err = d.QueryRow(`SELECT s.id`+from+` AND `+stringKey+` < (?,?,?,?)
-		ORDER BY `+stringOrderDesc+` LIMIT 1`, append(args, s.key()...)...).Scan(&n.PrevID)
+	err = d.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` < (?,?,?,?)
+		ORDER BY `+stringOrderDesc+` LIMIT 1`, append(args, s.key()...)...).Scan(&n.Prev)
 	if err != nil && err != sql.ErrNoRows {
 		return n, err
 	}
-	n.NextID, err = d.NextMatch(s, f)
+	n.Next, err = d.NextMatch(s, f)
 	return n, err
 }
 
-// NextMatch returns the id of the first string after s that matches f, or 0.
-func (d *DB) NextMatch(s *String, f Filter) (int64, error) {
+// NextMatch returns the number of the first string after s that matches f, or 0.
+func (d *DB) NextMatch(s *String, f Filter) (int, error) {
 	from, args := f.from(s.ProjectID)
-	var id int64
-	err := d.QueryRow(`SELECT s.id`+from+` AND `+stringKey+` > (?,?,?,?)
-		ORDER BY `+stringOrder+` LIMIT 1`, append(args, s.key()...)...).Scan(&id)
+	var num int
+	err := d.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` > (?,?,?,?)
+		ORDER BY `+stringOrder+` LIMIT 1`, append(args, s.key()...)...).Scan(&num)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
-	return id, err
+	return num, err
 }
 
-// FirstMatch returns the id of the first string matching f, or 0.
-func (d *DB) FirstMatch(projectID int64, f Filter) (int64, error) {
+// FirstMatch returns the number of the first string matching f, or 0.
+func (d *DB) FirstMatch(projectID int64, f Filter) (int, error) {
 	from, args := f.from(projectID)
-	var id int64
-	err := d.QueryRow(`SELECT s.id`+from+` ORDER BY `+stringOrder+` LIMIT 1`, args...).Scan(&id)
+	var num int
+	err := d.QueryRow(`SELECT s.num`+from+` ORDER BY `+stringOrder+` LIMIT 1`, args...).Scan(&num)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
-	return id, err
+	return num, err
 }
 
 // Context returns up to n strings before and after s in the same file, with
@@ -1456,8 +1494,10 @@ type Suggestion struct {
 	Text        string
 	Count       int    // how many strings use this translation
 	SameProject bool   // at least one of them is in the current project
-	Project     string // project of the first occurrence
+	Project     string // project of the first occurrence, and where to find it there:
 	ProjectID   int64
+	Slug        string
+	Num         int
 	StringID    int64
 }
 
@@ -1468,7 +1508,7 @@ func (d *DB) FindSuggestions(s *String, lang string, limit int) ([]Suggestion, e
 	if lang == "" || s.SourceText == "" {
 		return nil, nil
 	}
-	rows, err := d.Query(`SELECT t.text, s.id, s.project_id, p.name
+	rows, err := d.Query(`SELECT t.text, s.id, s.project_id, p.name, p.slug, s.num
 		FROM strings s
 		JOIN projects p ON p.id = s.project_id
 		JOIN translations t ON t.string_id = s.id AND t.language = ?
@@ -1482,7 +1522,7 @@ func (d *DB) FindSuggestions(s *String, lang string, limit int) ([]Suggestion, e
 	byText := map[string]*Suggestion{}
 	for rows.Next() {
 		var sg Suggestion
-		if err := rows.Scan(&sg.Text, &sg.StringID, &sg.ProjectID, &sg.Project); err != nil {
+		if err := rows.Scan(&sg.Text, &sg.StringID, &sg.ProjectID, &sg.Project, &sg.Slug, &sg.Num); err != nil {
 			return nil, err
 		}
 		same := sg.ProjectID == s.ProjectID

@@ -65,8 +65,8 @@ func newApp(t *testing.T, suggester llm.Suggester) *app {
 	a := &app{t: t, url: ts.URL, client: &http.Client{Jar: jar}, db: database, dataDir: dataDir}
 
 	a.post("/register", url.Values{"username": {"ann"}, "password": {"test-pass"}})
-	a.post("/projects/new", url.Values{"name": {"Game"}})
-	a.upload(a.client, "/projects/1/import", map[string]string{"script.rpy": sampleTL})
+	a.post("/new", url.Values{"name": {"Game"}})
+	a.upload(a.client, "/Game/import", map[string]string{"script.rpy": sampleTL})
 	return a
 }
 
@@ -134,18 +134,18 @@ func TestSuggestInEditor(t *testing.T) {
 	suggester := llm.New("", "", option.WithBaseURL(api.URL), option.WithAPIKey("test-key"), option.WithMaxRetries(0))
 
 	a := newApp(t, suggester)
-	a.post("/projects/1/context", url.Values{
+	a.post("/Game/context", url.Values{
 		"about": {"Все на «ты»."},
 		"code":  {"m", "s"}, "name": {"Мэри", "Сильви"}, "note": {"главная героиня", ""},
 	})
 
 	// string 2 is `m "Hey... {i}Umm{/i}..."`
-	page := a.get("/projects/1/strings/2?lang=russian")
+	page := a.get("/Game/russian/2")
 	if !strings.Contains(page, "Предложить перевод") || strings.Contains(page, `class="card sugg"`) {
 		t.Fatalf("editor must offer to ask the model and show no variants yet")
 	}
 
-	block := a.post("/projects/1/strings/2/suggest?lang=russian", url.Values{"text": {"Эй…\r\n"}})
+	block := a.post("/Game/russian/2/suggest", url.Values{"text": {"Эй…\r\n"}})
 	for _, want := range []string{`id="mt"`, "Эй… {i}Эмм{/i}…", "разговорнее", "Спросить ещё раз", "claude-opus-5-5"} {
 		if !strings.Contains(block, want) {
 			t.Errorf("answer lacks %q:\n%s", want, block)
@@ -174,7 +174,7 @@ func TestSuggestInEditor(t *testing.T) {
 	}
 
 	// the answer is kept: opening the string again shows it without a new request
-	page = a.get("/projects/1/strings/2?lang=russian")
+	page = a.get("/Game/russian/2")
 	if !strings.Contains(page, "Слушай… {i}Ну{/i}…") || calls != 1 {
 		t.Errorf("stored answer not shown, or the model was asked again (calls=%d)", calls)
 	}
@@ -204,9 +204,9 @@ func TestSuggestWithAnotherProvider(t *testing.T) {
 	defer api.Close()
 
 	a := newApp(t, llm.NewOpenAICompatible(api.URL+"/v1", "test-key", "other-model"))
-	a.post("/projects/1/context", url.Values{"about": {""}, "code": {"m"}, "name": {"Мэри"}, "note": {""}})
+	a.post("/Game/context", url.Values{"about": {""}, "code": {"m"}, "name": {"Мэри"}, "note": {""}})
 
-	block := a.post("/projects/1/strings/2/suggest?lang=russian", nil)
+	block := a.post("/Game/russian/2/suggest", nil)
 	for _, want := range []string{"Эй… {i}Эмм{/i}…", "other-model", "Спросить ещё раз"} {
 		if !strings.Contains(block, want) {
 			t.Errorf("answer lacks %q:\n%s", want, block)
@@ -222,11 +222,11 @@ func TestSuggestWithAnotherProvider(t *testing.T) {
 func TestSuggestOffAndFailing(t *testing.T) {
 	// no credentials: admins get a hint, nobody gets a button
 	a := newApp(t, nil)
-	page := a.get("/projects/1/strings/2?lang=russian")
+	page := a.get("/Game/russian/2")
 	if strings.Contains(page, "Предложить перевод") || !strings.Contains(page, "ANTHROPIC_API_KEY") {
 		t.Errorf("without a client the editor must only explain how to turn suggestions on")
 	}
-	if block := a.post("/projects/1/strings/2/suggest?lang=russian", nil); !strings.Contains(block, "выключены") {
+	if block := a.post("/Game/russian/2/suggest", nil); !strings.Contains(block, "выключены") {
 		t.Errorf("suggest without a client: %s", block)
 	}
 
@@ -238,7 +238,7 @@ func TestSuggestOffAndFailing(t *testing.T) {
 	}))
 	defer api.Close()
 	b := newApp(t, llm.New("", "", option.WithBaseURL(api.URL), option.WithAPIKey("bad"), option.WithMaxRetries(0)))
-	block := b.post("/projects/1/strings/2/suggest?lang=russian", nil)
+	block := b.post("/Game/russian/2/suggest", nil)
 	if !strings.Contains(block, "API не принял ключ") || strings.Contains(block, `class="card sugg"`) {
 		t.Errorf("failed request: %s", block)
 	}

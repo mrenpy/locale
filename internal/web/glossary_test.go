@@ -26,7 +26,7 @@ func TestGlossaryInEditorAndModel(t *testing.T) {
 	a := newApp(t, llm.NewOpenAICompatible(api.URL, "", "m"))
 
 	// the context page saves notes, characters and the glossary of its language together
-	a.post("/projects/1/context?lang=russian", url.Values{
+	a.post("/Game/context?lang=russian", url.Values{
 		"about":         {"Все на «ты»."},
 		"code":          {"m"},
 		"name":          {"Мэри"},
@@ -42,7 +42,7 @@ func TestGlossaryInEditorAndModel(t *testing.T) {
 	if p, _ := a.db.ProjectByID(1); p.Notes != "Все на «ты»." {
 		t.Errorf("notes were not saved with the glossary: %q", p.Notes)
 	}
-	page := a.get("/projects/1/context?lang=russian")
+	page := a.get("/Game/context?lang=russian")
 	for _, want := range []string{`value="class"`, `value="занятия"`, `value="мн. число"`, "Глоссарий · russian"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("context page lacks %q", want)
@@ -50,17 +50,17 @@ func TestGlossaryInEditorAndModel(t *testing.T) {
 	}
 
 	// string 1 is `s "Hi there! How was class?"`: its term is offered next to the source
-	editor := a.get("/projects/1/strings/1?lang=russian")
+	editor := a.get("/Game/russian/1")
 	if !strings.Contains(editor, `data-insert="занятия"`) || strings.Contains(editor, `data-insert="нигде"`) {
 		t.Errorf("editor shows the wrong terms")
 	}
 	// string 3 is "Silence.": nothing from the glossary
-	if strings.Contains(a.get("/projects/1/strings/3?lang=russian"), `id="gloss"`) {
+	if strings.Contains(a.get("/Game/russian/3"), `id="gloss"`) {
 		t.Errorf("glossary block shown for a line without terms")
 	}
 
 	// the model is told the terms of the line it translates, and only those
-	a.post("/projects/1/strings/2/suggest?lang=russian", nil)
+	a.post("/Game/russian/2/suggest", nil)
 	user := asked["messages"].([]any)[1].(map[string]any)["content"].(string)
 	if !strings.Contains(user, "<glossary>\nUmm — Эмм\n</glossary>") || strings.Contains(user, "занятия (мн. число)") {
 		t.Errorf("glossary in the request to the model:\n%s", user)
@@ -69,15 +69,15 @@ func TestGlossaryInEditorAndModel(t *testing.T) {
 
 func TestSearchAndReplace(t *testing.T) {
 	a := newApp(t, nil)
-	const form = "/projects/1/replace"
+	const form = "/Game/russian/replace"
 
 	// the list links to it for admins
-	if !strings.Contains(a.get("/projects/1?lang=russian"), "найти и заменить") {
+	if !strings.Contains(a.get("/Game/russian"), "найти и заменить") {
 		t.Errorf("no link to search and replace on the project page")
 	}
 
 	// preview: shows the change, changes nothing
-	preview := a.get(form + "?lang=russian&find=" + url.QueryEscape("занятия") + "&replace=" + url.QueryEscape("уроки"))
+	preview := a.get(form + "?find=" + url.QueryEscape("занятия") + "&replace=" + url.QueryEscape("уроки"))
 	for _, want := range []string{
 		"Найдено 1 вхождение в 1 переводе",
 		`<mark class="old">занятия</mark>`,
@@ -91,7 +91,7 @@ func TestSearchAndReplace(t *testing.T) {
 	if tr, _ := a.db.TranslationFor(1, "russian"); tr.Text != "Привет! Как прошли занятия?" {
 		t.Fatalf("the preview changed the translation: %q", tr.Text)
 	}
-	if nothing := a.get(form + "?lang=russian&find=" + url.QueryEscape("такого нет")); !strings.Contains(nothing, "Совпадений нет") {
+	if nothing := a.get(form + "?find=" + url.QueryEscape("такого нет")); !strings.Contains(nothing, "Совпадений нет") {
 		t.Errorf("no message for a search without matches")
 	}
 
@@ -103,7 +103,7 @@ func TestSearchAndReplace(t *testing.T) {
 	if tr, _ := a.db.TranslationFor(1, "russian"); tr.Text != "Привет! Как прошли уроки?" {
 		t.Errorf("after replace: %q", tr.Text)
 	}
-	if editor := a.get("/projects/1/strings/1?lang=russian"); !strings.Contains(editor, "поиск и замена") || !strings.Contains(editor, "Привет! Как прошли занятия?") {
+	if editor := a.get("/Game/russian/1"); !strings.Contains(editor, "поиск и замена") || !strings.Contains(editor, "Привет! Как прошли занятия?") {
 		t.Errorf("the replace is not in the history of the string")
 	}
 	vs, _ := a.db.History(1, "russian", 10)
@@ -118,7 +118,7 @@ func TestSearchAndReplace(t *testing.T) {
 	resp.Body.Close()
 	a.db.SetUserRole(2, "translator")
 	a.db.AddMember(1, 2)
-	resp, _ = bob.Get(a.url + form + "?lang=russian")
+	resp, _ = bob.Get(a.url + form)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("translator opened search and replace: HTTP %d", resp.StatusCode)
@@ -128,7 +128,7 @@ func TestSearchAndReplace(t *testing.T) {
 	if tr, _ := a.db.TranslationFor(1, "russian"); resp.StatusCode != http.StatusForbidden || tr.Text != "Привет! Как прошли уроки?" {
 		t.Errorf("translator ran a replace: HTTP %d, text %q", resp.StatusCode, tr.Text)
 	}
-	resp, _ = bob.Get(a.url + "/projects/1?lang=russian")
+	resp, _ = bob.Get(a.url + "/Game/russian")
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if strings.Contains(string(body), "найти и заменить") {

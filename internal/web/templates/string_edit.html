@@ -2,6 +2,7 @@
 <div class="ed-head">
   <a class="back" href="{{.BackURL}}" data-key="back">← {{.Project.Name}}</a>
   <span class="ed-pos">
+    <span title="Номер строки в проекте — он же стоит в адресе страницы">№ {{.String.Num}}</span> ·
     {{if .Nav.In}}{{.Pos}} из {{.Nav.Total}}{{else}}в списке: {{.Nav.Total}}{{end}}{{if .FilterDesc}} · {{.FilterDesc}}{{end}}
   </span>
   <div class="head-actions">

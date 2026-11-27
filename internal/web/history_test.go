@@ -15,9 +15,9 @@ import (
 
 func TestHistoryAndRestore(t *testing.T) {
 	a := newApp(t, nil)
-	const editor = "/projects/1/strings/2?lang=russian"
+	const editor = "/Game/russian/2"
 	save := func(text string) {
-		a.post("/projects/1/strings/2/save?lang=russian", url.Values{"text": {text}, "action": {"save"}})
+		a.post("/Game/russian/2/save", url.Values{"text": {text}, "action": {"save"}})
 	}
 
 	// a string nobody has translated has no history to show
@@ -45,7 +45,7 @@ func TestHistoryAndRestore(t *testing.T) {
 	first := strconv.FormatInt(versions[1].ID, 10)
 
 	// bring the first one back: it becomes current, the second stays in the history
-	a.post("/projects/1/strings/2/restore?lang=russian", url.Values{"version": {first}})
+	a.post("/Game/russian/2/restore", url.Values{"version": {first}})
 	if tr, _ := a.db.TranslationFor(2, "russian"); tr.Text != "Первый вариант" || tr.Status != "translated" {
 		t.Errorf("after restore: %+v", tr)
 	}
@@ -58,9 +58,9 @@ func TestHistoryAndRestore(t *testing.T) {
 	}
 
 	// a version of another string cannot be applied to this one
-	a.post("/projects/1/strings/1/save?lang=russian", url.Values{"text": {"Чужая строка"}, "action": {"save"}})
+	a.post("/Game/russian/1/save", url.Values{"text": {"Чужая строка"}, "action": {"save"}})
 	other, _ := a.db.History(1, "russian", 10)
-	resp, err := a.client.PostForm(a.url+"/projects/1/strings/2/restore?lang=russian",
+	resp, err := a.client.PostForm(a.url+"/Game/russian/2/restore",
 		url.Values{"version": {strconv.FormatInt(other[0].ID, 10)}})
 	if err != nil {
 		t.Fatal(err)

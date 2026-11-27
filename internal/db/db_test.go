@@ -99,21 +99,21 @@ func TestImportAndNavigate(t *testing.T) {
 	// navigation inside the "untranslated" filter
 	uf := Filter{Lang: "russian", Status: "untranslated"}
 	first, _ := d.FirstMatch(pid, uf)
-	if first != rows[1].ID {
-		t.Fatalf("first untranslated = %d, want %d", first, rows[1].ID)
+	if first != rows[1].Num {
+		t.Fatalf("first untranslated = %d, want %d", first, rows[1].Num)
 	}
-	s, _ := d.StringByID(first)
+	s, _ := d.StringByNum(pid, first)
 	nav, err := d.Navigate(s, uf)
-	if err != nil || nav.Total != 2 || nav.Pos != 0 || !nav.In || nav.PrevID != 0 || nav.NextID != rows[3].ID {
+	if err != nil || nav.Total != 2 || nav.Pos != 0 || !nav.In || nav.Prev != 0 || nav.Next != rows[3].Num {
 		t.Errorf("nav: %+v err=%v", nav, err)
 	}
 
 	// translating it takes it out of the filter, but next still works from its place
-	if err := d.SetTranslation(first, "russian", "Заглушка.", "translated", uid, SourceEdit); err != nil {
+	if err := d.SetTranslation(s.ID, "russian", "Заглушка.", "translated", uid, SourceEdit); err != nil {
 		t.Fatal(err)
 	}
 	nav, _ = d.Navigate(s, uf)
-	if nav.Total != 1 || nav.In || nav.NextID != rows[3].ID {
+	if nav.Total != 1 || nav.In || nav.Next != rows[3].Num {
 		t.Errorf("nav after save: %+v", nav)
 	}
 
@@ -399,7 +399,7 @@ func TestSyncSources(t *testing.T) {
 
 	// navigation and context skip them
 	fresh, _ := d.StringByID(rows[0].ID)
-	if nav, _ := d.Navigate(fresh, f); nav.Total != 5 || nav.NextID != rows[1].ID {
+	if nav, _ := d.Navigate(fresh, f); nav.Total != 5 || nav.Next != rows[1].Num {
 		t.Errorf("nav: %+v", nav)
 	}
 	if _, after, _ := d.Context(fresh, "russian", 5); len(after) != 3 {
@@ -719,5 +719,24 @@ func TestMigrateCopyOfRealDB(t *testing.T) {
 			}
 			t.Logf("project %d %s: %d files, %+v", id, l, len(files), stats)
 		}
+	}
+
+	// what addresses are made of: every project has a name of its own, and
+	// its strings are numbered 1…n without gaps or repeats
+	for _, id := range ids {
+		p, err := d.ProjectByID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again, err := d.ProjectBySlug(p.Slug); p.Slug == "" || err != nil || again.ID != id {
+			t.Errorf("project %d (%q): slug %q does not lead back to it", id, p.Name, p.Slug)
+		}
+		var n, distinct, lo, hi int
+		d.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT num), COALESCE(MIN(num),0), COALESCE(MAX(num),0)
+			FROM strings WHERE project_id = ?`, id).Scan(&n, &distinct, &lo, &hi)
+		if n > 0 && (distinct != n || lo != 1 || hi != n) {
+			t.Errorf("project %d: %d strings numbered %d…%d, %d distinct", id, n, lo, hi, distinct)
+		}
+		t.Logf("project %d %q: /%s, strings 1…%d", id, p.Name, p.Slug, hi)
 	}
 }

@@ -31,7 +31,7 @@ func TestExportArchiveMatchesTLFolder(t *testing.T) {
 		t.Skip("no sample files")
 	}
 	a := newApp(t, nil)
-	a.post("/projects/new", url.Values{"name": {"The Question"}})
+	a.post("/new", url.Values{"name": {"The Question"}})
 
 	original := map[string]map[string]bool{} // file -> keys it holds
 	upload := map[string]string{}
@@ -48,9 +48,9 @@ func TestExportArchiveMatchesTLFolder(t *testing.T) {
 			original[name][key(e)] = true
 		}
 	}
-	a.upload(a.client, "/projects/2/import", upload)
+	a.upload(a.client, "/The_Question/import", upload)
 
-	resp, err := a.client.Get(a.url + "/projects/2/export?lang=russian&format=zip")
+	resp, err := a.client.Get(a.url + "/The_Question/russian/export?format=zip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestExportArchiveMatchesTLFolder(t *testing.T) {
 	}
 
 	// nothing is lost against the single-file export
-	single, _ := rpy.Parse("one.rpy", []byte(a.get("/projects/2/export?lang=russian")))
+	single, _ := rpy.Parse("one.rpy", []byte(a.get("/The_Question/russian/export")))
 	if total != len(single) || total == 0 {
 		t.Errorf("archive holds %d translations, the single file %d", total, len(single))
 	}
@@ -123,8 +123,8 @@ func TestExportArchiveMatchesTLFolder(t *testing.T) {
 // outside the folder it is unpacked into.
 func TestExportArchiveKeepsInsideFolder(t *testing.T) {
 	a := newApp(t, nil)
-	a.post("/projects/new", url.Values{"name": {"Evil"}})
-	a.upload(a.client, "/projects/2/import", map[string]string{"x.rpy": `# game/../../../outside.rpy:1
+	a.post("/new", url.Values{"name": {"Evil"}})
+	a.upload(a.client, "/Evil/import", map[string]string{"x.rpy": `# game/../../../outside.rpy:1
 translate russian a_1:
 
     # "Hello."
@@ -136,7 +136,7 @@ translate russian strings:
     old "Back"
     new "Назад"
 `})
-	resp, err := a.client.Get(a.url + "/projects/2/export?lang=russian&format=zip")
+	resp, err := a.client.Get(a.url + "/Evil/russian/export?format=zip")
 	if err != nil {
 		t.Fatal(err)
 	}

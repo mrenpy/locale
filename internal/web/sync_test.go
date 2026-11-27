@@ -42,18 +42,18 @@ func TestSyncWithUpdatedGame(t *testing.T) {
 	a := newApp(t, llm.NewOpenAICompatible(api.URL, "", "m"))
 
 	// a set with a file that cannot be read changes nothing
-	_, page := a.upload(a.client, "/projects/1/sync", map[string]string{"script.rpy": freshSet, "notes.txt": "hello"})
+	_, page := a.upload(a.client, "/Game/sync", map[string]string{"script.rpy": freshSet, "notes.txt": "hello"})
 	if n, _ := a.db.ObsoleteCount(1, ""); !strings.Contains(page, "Сверка не выполнена") || n != 0 {
 		t.Fatalf("a broken set was applied (%d obsolete):\n%s", n, flashOf(page))
 	}
 
-	_, page = a.upload(a.client, "/projects/1/sync", map[string]string{"script.rpy": freshSet})
+	_, page = a.upload(a.client, "/Game/sync", map[string]string{"script.rpy": freshSet})
 	if msg := flashOf(page); !strings.Contains(msg, "в наборе 2 строки") || !strings.Contains(msg, "Новых: 1, устарело: 2") {
 		t.Fatalf("sync result: %q", msg)
 	}
 
 	// the project: no "fresh" language, dead lines out of the list, in a tab of their own
-	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, ",") != "russian" || strings.Contains(page, "lang=fresh") {
+	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, ",") != "russian" || strings.Contains(page, "/Game/fresh") {
 		t.Errorf("the set's language leaked into the project: %v", langs)
 	}
 	if strings.Contains(page, "Umm") || !strings.Contains(page, "How was your class?") {
@@ -62,41 +62,41 @@ func TestSyncWithUpdatedGame(t *testing.T) {
 	if !strings.Contains(page, "Устаревшие") {
 		t.Errorf("no tab for obsolete strings")
 	}
-	gone := a.get("/projects/1?lang=russian&status=obsolete")
+	gone := a.get("/Game/russian?status=obsolete")
 	if !strings.Contains(gone, "Umm") || !strings.Contains(gone, "How was class?") {
 		t.Errorf("obsolete tab lacks the dead lines")
 	}
 
 	// the export has only what the game has
-	export := a.get("/projects/1/export?lang=russian")
+	export := a.get("/Game/russian/export")
 	if strings.Contains(export, "translate russian start_a:") {
 		t.Errorf("an obsolete line is exported:\n%s", export)
 	}
 
 	// the reworded line (string 4) is offered the translation of its old wording…
-	editor := a.get("/projects/1/strings/4?lang=russian")
+	editor := a.get("/Game/russian/4")
 	for _, want := range []string{"Прежняя формулировка", "Привет! Как прошли занятия?", "How was class?", "совпадение"} {
 		if !strings.Contains(editor, want) {
 			t.Errorf("editor of the reworded line lacks %q", want)
 		}
 	}
 	// …and so is the model
-	a.post("/projects/1/strings/4/suggest?lang=russian", nil)
+	a.post("/Game/russian/4/suggest", nil)
 	user := asked["messages"].([]any)[1].(map[string]any)["content"].(string)
 	if !strings.Contains(user, "<earlier_wording>\nHi there! How was class?\n    translated as: Привет! Как прошли занятия?\n</earlier_wording>") {
 		t.Errorf("the model was not shown the earlier wording:\n%s", user)
 	}
 
 	// an obsolete line says so, and an admin can bring it back or bury it by hand
-	old := a.get("/projects/1/strings/1?lang=russian")
+	old := a.get("/Game/russian/1")
 	if !strings.Contains(old, "больше нет в игре") || !strings.Contains(old, "Вернуть в работу") {
 		t.Errorf("the obsolete line does not say it is obsolete")
 	}
-	a.post("/projects/1/strings/2/obsolete?lang=russian", url.Values{"value": {"0"}})
+	a.post("/Game/russian/2/obsolete", url.Values{"value": {"0"}})
 	if s, _ := a.db.StringByID(2); s.Obsolete {
 		t.Errorf("string 2 was not brought back")
 	}
-	a.post("/projects/1/strings/2/obsolete?lang=russian", url.Values{"value": {"1"}})
+	a.post("/Game/russian/2/obsolete", url.Values{"value": {"1"}})
 	if s, _ := a.db.StringByID(2); !s.Obsolete {
 		t.Errorf("string 2 was not marked obsolete")
 	}
@@ -108,12 +108,12 @@ func TestSyncWithUpdatedGame(t *testing.T) {
 	resp.Body.Close()
 	a.db.SetUserRole(2, "translator")
 	a.db.AddMember(1, 2)
-	resp, _ = bob.PostForm(a.url+"/projects/1/strings/2/obsolete?lang=russian", url.Values{"value": {"0"}})
+	resp, _ = bob.PostForm(a.url+"/Game/russian/2/obsolete", url.Values{"value": {"0"}})
 	resp.Body.Close()
 	if s, _ := a.db.StringByID(2); resp.StatusCode != http.StatusForbidden || !s.Obsolete {
 		t.Errorf("a translator changed the mark: HTTP %d", resp.StatusCode)
 	}
-	if code, _ := a.upload(bob, "/projects/1/sync", map[string]string{"script.rpy": sampleTL}); code != http.StatusForbidden {
+	if code, _ := a.upload(bob, "/Game/sync", map[string]string{"script.rpy": sampleTL}); code != http.StatusForbidden {
 		t.Errorf("a translator ran a sync: HTTP %d", code)
 	}
 	if n, _ := a.db.ObsoleteCount(1, ""); n != 2 {

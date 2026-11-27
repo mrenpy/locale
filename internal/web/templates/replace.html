@@ -10,17 +10,17 @@
 {{if not .Lang}}
 <div class="card empty-state"><p>В проекте пока нет языков.</p></div>
 {{else}}
-<form method="get" action="/projects/{{.Project.ID}}/replace" class="card card-pad replace-form">
-  <label class="field">Найти в переводах
+{{if gt (len .LangTabs) 1}}
+<nav class="lang-tabs" aria-label="Язык">
+  {{range .LangTabs}}<a class="lang-tab{{if .Cur}} cur{{end}}" href="{{.URL}}">{{.Label}}</a>{{end}}
+</nav>
+{{end}}
+<form method="get" action="{{.ReplaceURL}}" class="card card-pad replace-form">
+  <label class="field">Найти в переводах ({{.Lang}})
     <input class="input" name="find" value="{{.O.Find}}" required autofocus autocomplete="off">
   </label>
   <label class="field">Заменить на
     <input class="input" name="replace" value="{{.O.Replace}}" autocomplete="off">
-  </label>
-  <label class="field">Язык
-    <select class="input" name="lang">
-      {{range .Langs}}<option value="{{.}}" {{if eq . $.Lang}}selected{{end}}>{{.}}</option>{{end}}
-    </select>
   </label>
   <label class="field">Файл
     <select class="input" name="file">
@@ -40,9 +40,8 @@
 <section class="card">
   <div class="list-note">
     <span>Найдено {{plural .Occurrences "вхождение" "вхождения" "вхождений"}} в {{plural .Total "переводе" "переводах" "переводах"}}.{{if gt .Total (len .Hits)}} Ниже первые {{len .Hits}}; заменено будет во всех.{{end}}</span>
-    <form method="post" action="/projects/{{.Project.ID}}/replace"
-          data-confirm="Заменить «{{.O.Find}}» на «{{.O.Replace}}» в {{plural .Total "переводе" "переводах" "переводах"}}?">
-      <input type="hidden" name="lang" value="{{.Lang}}">
+    <form method="post" action="{{.ReplaceURL}}"
+          data-confirm="Заменить «{{.O.Find}}» на «{{.O.Replace}}» в {{plural .Total "переводе" "переводах" "переводах"}} ({{.Lang}})?">
       <input type="hidden" name="find" value="{{.O.Find}}">
       <input type="hidden" name="replace" value="{{.O.Replace}}">
       <input type="hidden" name="file" value="{{.O.File}}">

@@ -29,7 +29,7 @@
         </td>
         <td>
           {{if eq .Role "admin"}}<span class="muted small">все проекты</span>
-          {{else if .Projects}}<div class="chips">{{range .Projects}}<a href="/projects/{{.ID}}">{{.Name}}</a>{{end}}</div>
+          {{else if .Projects}}<div class="chips">{{range .Projects}}<a href="/{{.Slug}}">{{.Name}}</a>{{end}}</div>
           {{else}}<span class="faint small">нет</span>{{end}}
         </td>
         <td class="muted small nowrap"><time datetime="{{isotime .CreatedAt}}" data-local="date">{{.CreatedAt}}</time></td>

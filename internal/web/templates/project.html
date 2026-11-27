@@ -49,15 +49,14 @@
 <div class="layout">
   <section class="card">
     {{if .Stats.Total}}
-    <form class="toolbar" method="get" action="/projects/{{.Project.ID}}">
-      <input type="hidden" name="lang" value="{{.F.Lang}}">
+    <form class="toolbar" method="get" action="{{.ListURL}}">
       {{if .F.Status}}<input type="hidden" name="status" value="{{.F.Status}}">{{end}}
       <label class="search">
         <span class="sr">Поиск</span>
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
         {{/* results update while typing; Enter still submits the form normally */}}
         <input class="input" type="search" name="q" value="{{.F.Q}}" placeholder="Поиск по оригиналу, переводу или id блока…" autocomplete="off"
-               hx-get="/projects/{{.Project.ID}}" hx-include="closest form" hx-trigger="input changed delay:300ms"
+               hx-get="{{.ListURL}}" hx-include="closest form" hx-trigger="input changed delay:300ms"
                hx-target="#list" hx-select="#list" hx-swap="outerHTML" hx-replace-url="true">
       </label>
       <select class="input" name="file" aria-label="Файл" data-autosubmit>
@@ -160,7 +159,7 @@
 
     <section class="card card-pad">
       <h3>Импорт</h3>
-      <form method="post" action="/projects/{{.Project.ID}}/import" enctype="multipart/form-data" class="form">
+      <form method="post" action="/{{.Project.Slug}}/import" enctype="multipart/form-data" class="form">
         <label class="drop" data-drop>
           <input type="file" name="files" accept=".rpy" multiple required>
           <b data-drop-label>Выберите .rpy файлы</b>
@@ -179,7 +178,7 @@
           <li>В лаунчере Ren'Py запустите <b>Generate Translations</b> для языка, которого у игры ещё нет, например <code>fresh</code>.</li>
           <li>Загрузите сюда все файлы из <code>game/tl/fresh/</code>.</li>
         </ol>
-        <form method="post" action="/projects/{{.Project.ID}}/sync" enctype="multipart/form-data" class="form">
+        <form method="post" action="/{{.Project.Slug}}/sync" enctype="multipart/form-data" class="form">
           <label class="drop" data-drop>
             <input type="file" name="files" accept=".rpy" multiple required>
             <b data-drop-label>Выберите свежие .rpy</b>
@@ -200,7 +199,7 @@
         {{range .Members}}
         <li>
           <span class="avatar">{{initial .Username}}</span> {{.Username}}
-          <form method="post" action="/projects/{{$.Project.ID}}/members/remove" data-confirm="Убрать {{.Username}} из проекта?">
+          <form method="post" action="/{{$.Project.Slug}}/members/remove" data-confirm="Убрать {{.Username}} из проекта?">
             <input type="hidden" name="user_id" value="{{.ID}}"><button class="linkbtn">убрать</button>
           </form>
         </li>
@@ -208,7 +207,7 @@
       </ul>
       {{else}}<p class="muted small" style="margin-bottom:10px">Пока никого. Админам проект доступен и так.</p>{{end}}
       {{if .NonMembers}}
-      <form method="post" action="/projects/{{.Project.ID}}/members/add" class="inline-form">
+      <form method="post" action="/{{.Project.Slug}}/members/add" class="inline-form">
         <select class="input" name="user_id" aria-label="Переводчик">
           {{range .NonMembers}}<option value="{{.ID}}">{{.Username}}</option>{{end}}
         </select>
@@ -219,7 +218,7 @@
 
     <section class="card card-pad">
       <h3>Добавить язык</h3>
-      <form method="post" action="/projects/{{.Project.ID}}/languages" class="inline-form">
+      <form method="post" action="/{{.Project.Slug}}/languages" class="inline-form">
         <input class="input" name="code" placeholder="например, russian" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="32" required aria-label="Название языка">
         <button class="btn">Добавить</button>
       </form>
