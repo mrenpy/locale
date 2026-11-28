@@ -1298,6 +1298,7 @@ const (
 	SourceInitial = "initial" // already there when history started being kept
 	SourceReplace = "replace" // changed by a search-and-replace over the project
 	SourceMachine = "machine" // written by a model translating a file
+	SourceAuto    = "auto"    // filled in from what was known already, see autofill.go
 )
 
 // Version is one state a translation has been in. Every change of text or

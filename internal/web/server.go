@@ -492,6 +492,7 @@ func contains(list []string, v string) bool {
 //	/{project}/{lang}/{num}/save …       what the editor posts
 //	/{project}/{lang}/export, /replace   tools of one language
 //	/{project}/{lang}/translate, /stop   the model's run over a file
+//	/{project}/{lang}/autofill           filling in what is known already
 //	/{project}/context, /import …        tools of the project
 //	/{project}/files/delete, /delete     removing a file, or the project
 //
@@ -542,6 +543,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			lang, h = seg[1], pick(s.replacePage, s.replaceApply)
 		case seg[2] == "translate":
 			lang, h = seg[1], pick(s.fileTranslateStatus, s.fileTranslateStart)
+		case seg[2] == "autofill":
+			lang, h = seg[1], pick(nil, s.autoFill)
 		default:
 			lang, num, h = seg[1], seg[2], pick(s.stringEdit, nil)
 		}
@@ -1186,6 +1189,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	var total db.ImportResult
 	var problems []string
 	imported := 0
+	langs := map[string]bool{} // languages the imported files translate into
 	for _, fh := range files {
 		entries, problem := readTL(fh)
 		if problem == "" {
@@ -1202,6 +1206,23 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		total.Add(res)
 		imported++
+		for _, e := range entries {
+			langs[e.Lang] = true
+		}
+	}
+
+	// what needs no translator is filled in at once: lines without words, and
+	// strings this server has translated before (see db.AutoFill)
+	var filled db.AutoFillResult
+	if r.FormValue("autofill") == "1" {
+		for lang := range langs {
+			res, err := s.db.AutoFill(p.ID, lang, s.currentUser(r).ID)
+			if err != nil {
+				log.Printf("autofill %s (%s): %v", p.Slug, lang, err)
+				continue
+			}
+			filled.Add(res)
+		}
 	}
 
 	var parts []string
@@ -1220,6 +1241,9 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 			tr += fmt.Sprintf(", пустых или совпадающих с оригиналом: %d", total.Untranslated)
 		}
 		parts = append(parts, tr+".")
+		if note := autoFillNote(filled); note != "" {
+			parts = append(parts, note)
+		}
 	}
 	if len(problems) > 0 {
 		parts = append(parts, "Пропущено: "+strings.Join(problems, "; ")+".")
@@ -1230,6 +1254,50 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	setFlash(w, kind, strings.Join(parts, " "))
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// autoFillNote says what was filled in without a translator, or nothing.
+func autoFillNote(res db.AutoFillResult) string {
+	if res.Total() == 0 {
+		return ""
+	}
+	var how []string
+	if res.Memory > 0 {
+		how = append(how, fmt.Sprintf("из готовых переводов: %d", res.Memory))
+	}
+	if res.Symbols > 0 {
+		how = append(how, fmt.Sprintf("строк без слов: %d", res.Symbols))
+	}
+	return fmt.Sprintf("Подставлено без переводчика: %d (%s).", res.Total(), strings.Join(how, ", "))
+}
+
+// autoFill fills in, for one language of a project, the translations that are
+// known without a translator. It is what an import does on its own, at hand
+// for a project that was imported before its strings were translated
+// elsewhere.
+func (s *Server) autoFill(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, false)
+	if !ok {
+		return
+	}
+	lang, _, ok := s.language(w, r, p)
+	if !ok {
+		return
+	}
+	if s.backupKeep > 0 {
+		s.backupIfOlder(backupBeforeBulk) // it may write thousands of translations
+	}
+	res, err := s.db.AutoFill(p.ID, lang, s.currentUser(r).ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if note := autoFillNote(res); note != "" {
+		setFlash(w, "ok", note)
+	} else {
+		setFlash(w, "ok", "Подставлять нечего: для строк без перевода нет ни готовых переводов, ни строк без слов.")
+	}
+	http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: lang}, 1), http.StatusSeeOther)
 }
 
 // readTL reads an uploaded translation file. If it cannot be used, it says
@@ -1325,6 +1393,19 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 		}
 		if n := len(res.Untouched); n > 0 {
 			msg += fmt.Sprintf(" Не затронуты файлы, которых нет в наборе: %s.", someOf(res.Untouched, 4))
+		}
+		// the new version's new strings may be ones that are known already
+		if res.New > 0 {
+			var filled db.AutoFillResult
+			langs, _ := s.db.ListLanguages(p.ID)
+			for _, lang := range langs {
+				if one, err := s.db.AutoFill(p.ID, lang, s.currentUser(r).ID); err == nil {
+					filled.Add(one)
+				}
+			}
+			if note := autoFillNote(filled); note != "" {
+				msg += " " + note
+			}
 		}
 		setFlash(w, "ok", msg)
 	}
@@ -2291,6 +2372,11 @@ func versionAuthor(v db.Version) string {
 			return "модель · запустил " + v.User
 		}
 		return "модель"
+	case db.SourceAuto:
+		if v.User != "" {
+			return "автоподстановка · " + v.User
+		}
+		return "автоподстановка"
 	}
 	if v.User != "" {
 		return v.User

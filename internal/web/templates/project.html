@@ -214,9 +214,26 @@
           <span data-drop-hint>или перетащите их сюда</span>
         </label>
         <label class="check"><input type="checkbox" name="overwrite" value="1"><span>Заменять переводы, которые отличаются от файла</span></label>
+        <label class="check"><input type="checkbox" name="autofill" value="1" checked><span>Подставить то, что уже известно: строки без слов и готовые переводы таких же строк</span></label>
         <button class="btn block">Импортировать</button>
       </form>
-      <p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена галочка.</p>
+      <p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена первая галочка.</p>
+
+      {{if and .F.Lang .Stats.Remaining}}
+      <details class="fold">
+        <summary>Подставить известные переводы</summary>
+        <p class="hint">То же, что делает вторая галочка при импорте, — для строк, которые уже в проекте и ещё без перевода ({{.F.Lang}}):</p>
+        <ul class="hint steps">
+          <li>строка без слов (<code>...</code>, <code>!!!</code>, <code>[name]</code>) получает саму себя;</li>
+          <li>строка интерфейса — меню, кнопки, тексты Ren'Py из <code>common.rpy</code> — получает перевод такой же строки из любого проекта на этом сервере;</li>
+          <li>реплика — перевод такой же реплики того же персонажа в этом проекте, если он один.</li>
+        </ul>
+        <form method="post" action="/{{.Project.Slug}}/{{.F.Lang}}/autofill" class="form">
+          <button class="btn block">Подставить</button>
+        </form>
+        <p class="hint">Готовые переводы не меняются. Подставленное получает статус «переведено», в истории строки оно помечено как автоподстановка.</p>
+      </details>
+      {{end}}
 
       {{if .IsAdmin}}
       <details class="fold">

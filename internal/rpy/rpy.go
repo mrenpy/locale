@@ -271,6 +271,9 @@ var reMarkup = regexp.MustCompile(`\{[^{}]*\}|\[[^\[\]]*\]|%\(\w+\)[sdif]|%[sdif
 // interpolations. "...", "[config.version]" or "{w}" have nothing to
 // translate, so a translation equal to such a source is a real one.
 func HasWords(s string) bool {
+	// "[[" and "{{" stand for a literal bracket and brace: what follows them
+	// is text, not a variable or a tag
+	s = strings.NewReplacer("[[", "", "{{", "").Replace(s)
 	for _, r := range reMarkup.ReplaceAllString(s, "") {
 		if unicode.IsLetter(r) {
 			return true
