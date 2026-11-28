@@ -33,17 +33,31 @@
 {{if .Job}}{{template "job" .Job}}{{end}}
 
 {{if .Stats.Total}}
+{{/* How far the language is. One figure leads — ready, the mean of the two measures next to it: translated, approved strings among them, and approved. The bar draws both: its coloured length is what is translated, and the green start of it what is approved. */}}
 <section class="card progress-card">
-  <div class="progress-top">
-    <span class="big">{{.Stats.Pct}}%</span>
-    <span class="muted">переведено · {{.F.Lang}}</span>
+  <div class="progress-head">
+    <div class="ready" title="Среднее двух долей: переведённого и одобренного">
+      <span class="ready-num">{{share .Stats.Ready .Stats.Done}}</span>
+      <span class="ready-text"><b>готово</b> · {{.F.Lang}}<br>{{plural .Stats.Total "строка" "строки" "строк"}}</span>
+    </div>
+    <dl class="parts">
+      <div class="part" title="Строки с переводом, одобренные в том числе">
+        <dt><i class="dot st-translated"></i>Переведено</dt>
+        <dd><b>{{share .Stats.DoneShare .Stats.Done}}</b> <span>{{plural .Stats.Done "строка" "строки" "строк"}}</span></dd>
+      </div>
+      <div class="part" title="Строки, перевод которых проверен и одобрен">
+        <dt><i class="dot st-approved"></i>Одобрено</dt>
+        <dd><b>{{share .Stats.ApprovedShare .Stats.Approved}}</b> <span>{{plural .Stats.Approved "строка" "строки" "строк"}}</span></dd>
+      </div>
+      <div class="part" title="Ещё без перевода">
+        <dt><i class="dot st-rest"></i>Не переведено</dt>
+        <dd><b>{{share .Stats.RemainingShare .Stats.Remaining}}</b> <span>{{plural .Stats.Remaining "строка" "строки" "строк"}}</span></dd>
+      </div>
+    </dl>
   </div>
-  <div class="bar"><i class="appr" style="width:{{.Stats.ApprovedPct}}%"></i><i class="tr" style="width:{{.Stats.TranslatedPct}}%"></i></div>
-  <div class="legend">
-    <span><i class="dot st-approved"></i>Одобрено <b>{{.Stats.Approved}}</b></span>
-    <span><i class="dot st-translated"></i>Переведено <b>{{.Stats.Translated}}</b></span>
-    <span><i class="dot st-untranslated"></i>Не переведено <b>{{.Stats.Remaining}}</b></span>
-    <span>Всего <b>{{.Stats.Total}}</b></span>
+  <div class="bar split" role="img" aria-label="Переведено {{share .Stats.DoneShare .Stats.Done}}, одобрено {{share .Stats.ApprovedShare .Stats.Approved}}">
+    {{if .Stats.Approved}}<i class="appr" style="width:{{.Stats.ApprovedPct}}%" title="Одобрено: {{.Stats.Approved}}"></i>{{end}}
+    {{if .Stats.Translated}}<i class="tr" style="width:{{.Stats.TranslatedPct}}%" title="Переведено, ждёт одобрения: {{.Stats.Translated}}"></i>{{end}}
   </div>
 </section>
 {{end}}

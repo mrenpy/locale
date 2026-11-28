@@ -10,10 +10,11 @@
     <h2>{{.Name}}</h2>
     <p class="sub">{{plural .Strings "строка" "строки" "строк"}}{{if not .Langs}} · языков пока нет{{end}}</p>
     {{range .Langs}}
-    <div class="lang-progress" title="Одобрено: {{.Approved}}, переведено: {{.Translated}}, осталось: {{.Remaining}}">
-      <span>{{.Lang}}</span>
-      <div class="bar"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>
-      <span class="pct">{{.Pct}}%</span>
+    <div class="lang-progress" title="Переведено: {{.Done}} из {{.Total}}, из них одобрено: {{.Approved}}">
+      <span class="lang-name">{{.Lang}}</span>
+      <span class="pct"><b>{{share .Ready .Done}}</b> готово</span>
+      <div class="bar split">{{if .Approved}}<i class="appr" style="width:{{.ApprovedPct}}%"></i>{{end}}{{if .Translated}}<i class="tr" style="width:{{.TranslatedPct}}%"></i>{{end}}</div>
+      <span class="lang-parts"><i class="dot st-translated"></i>переведено {{share .DoneShare .Done}}<i class="dot st-approved"></i>одобрено {{share .ApprovedShare .Approved}}</span>
     </div>
     {{end}}
   </a>

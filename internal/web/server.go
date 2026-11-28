@@ -110,6 +110,14 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		"status": statusLabel,
 		"role":   roleLabel,
 		"plural": plural,
+		// a share of the whole in percent; a few strings out of thousands are
+		// "<1%", not the "0%" that would say there are none
+		"share": func(percent, count int) string {
+			if percent == 0 && count > 0 {
+				return "<1%"
+			}
+			return strconv.Itoa(percent) + "%"
+		},
 		// stored timestamps are UTC "YYYY-MM-DD HH:MM:SS"; app.js shows them in local time
 		"isotime": func(s string) string { return strings.Replace(s, " ", "T", 1) + "Z" },
 		"initial": func(s string) string {
@@ -1053,7 +1061,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	for _, lp := range langProgress {
 		lf := f
 		lf.Lang = lp.Lang
-		langTabs = append(langTabs, link{Label: lp.Lang, URL: projectURL(p.Slug, lf, 1), Cur: lp.Lang == f.Lang, Pct: lp.Pct()})
+		langTabs = append(langTabs, link{Label: lp.Lang, URL: projectURL(p.Slug, lf, 1), Cur: lp.Lang == f.Lang, Pct: lp.Ready()})
 	}
 
 	// "Start translating": the first untranslated string within the file filter

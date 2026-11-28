@@ -629,11 +629,35 @@ type Progress struct {
 func (p Progress) Done() int      { return p.Translated + p.Approved }
 func (p Progress) Remaining() int { return p.Total - p.Done() }
 
-// Pct is the share of strings that have a translation; it only reaches 100
-// when nothing is left.
-func (p Progress) Pct() int { return pct(p.Done(), p.Total) }
+// DoneShare and ApprovedShare are the two measures of a language, in whole
+// percents of all its strings: how many have a translation — approved ones
+// among them — and how many are approved. One does not take from the other:
+// a language can be 100% translated and 10% approved.
+func (p Progress) DoneShare() int     { return pct(p.Done(), p.Total) }
+func (p Progress) ApprovedShare() int { return pct(p.Approved, p.Total) }
 
-// ApprovedPct and TranslatedPct are bar segment widths.
+// Ready is how far the work is as one figure: the mean of the two shares, so
+// translating everything is half of the way and approving it the other half.
+// Like the shares it is rounded down, and reaches 100 only when every string
+// is approved.
+func (p Progress) Ready() int { return pct(p.Done()+p.Approved, 2*p.Total) }
+
+// RemainingShare is the percent of strings without a translation: what
+// DoneShare lacks to 100. A page writes a share of a few strings out of
+// hundreds as "<1%" instead of 0, and then what is left is 99, not everything.
+func (p Progress) RemainingShare() int {
+	if p.Total <= 0 {
+		return 0
+	}
+	if p.Done() > 0 && p.DoneShare() == 0 {
+		return 99
+	}
+	return 100 - p.DoneShare()
+}
+
+// ApprovedPct and TranslatedPct are the widths of the two parts of a bar:
+// what is approved, and after it what is translated and not approved yet.
+// Together they are as long as what DoneShare counts.
 func (p Progress) ApprovedPct() float64   { return width(p.Approved, p.Total) }
 func (p Progress) TranslatedPct() float64 { return width(p.Translated, p.Total) }
 

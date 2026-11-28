@@ -263,8 +263,15 @@ kbd {
 .project-card:hover { text-decoration: none; border-color: var(--border-strong); box-shadow: var(--shadow-lg); }
 .project-card h2 { font-size: 16px; letter-spacing: -.01em; overflow-wrap: anywhere; }
 .project-card .sub { color: var(--text-2); font-size: 12.5px; margin: 2px 0 14px; }
-.lang-progress { display: grid; grid-template-columns: minmax(60px, auto) 1fr 36px; gap: 10px; align-items: center; font-size: 12.5px; margin-top: 8px; }
-.lang-progress .pct { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
+/* a language of a project: its name and how ready it is, a bar of what is translated and approved, the two measures in words */
+.lang-progress { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; align-items: baseline; font-size: 12.5px; margin-top: 14px; }
+.lang-progress .lang-name { font-weight: 600; overflow-wrap: anywhere; }
+.lang-progress .pct { color: var(--text-2); }
+.lang-progress .pct b { color: var(--text); font-size: 14px; }
+.lang-progress .bar { grid-column: 1 / -1; }
+.lang-parts { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; color: var(--text-2); font-size: 12px; }
+.lang-parts .dot { width: 7px; height: 7px; }
+.lang-parts .dot ~ .dot { margin-left: 8px; }
 
 /* ---------- project page ---------- */
 
@@ -277,13 +284,32 @@ kbd {
 .lang-tab.cur { background: var(--ink); border-color: var(--ink); color: var(--ink-text); }
 .lang-tab .pct { font-weight: 500; opacity: .7; font-variant-numeric: tabular-nums; }
 
-.progress-card { padding: 16px 18px; margin-bottom: 20px; }
-.progress-top { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
-.progress-top .big { font-size: 26px; font-weight: 700; letter-spacing: -.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+/* How far a language is. One figure leads — ready, the mean of the two
+   measures next to it: translated, approved strings among them, and
+   approved — then what is left, and a bar of it all: its coloured length is
+   what is translated, the green start of it what is approved. */
+.progress-card { padding: 18px 20px; margin-bottom: 20px; }
+.progress-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 14px 32px; margin-bottom: 14px; }
+.ready { display: flex; align-items: flex-end; gap: 12px; }
+.ready-num { font-size: 48px; font-weight: 700; letter-spacing: -.035em; line-height: .9; }
+.ready-text { color: var(--text-2); font-size: 13px; line-height: 1.45; }
+.ready-text b { color: var(--text); font-weight: 600; }
+.parts { display: flex; flex-wrap: wrap; gap: 10px 32px; margin: 0; }
+.part dt { display: flex; align-items: center; gap: 7px; color: var(--text-2); font-size: 12.5px; }
+.part dd { margin: 3px 0 0; display: flex; align-items: baseline; gap: 7px; }
+.part dd b { font-size: 20px; font-weight: 650; letter-spacing: -.02em; line-height: 1.1; }
+.part dd span { color: var(--text-2); font-size: 12.5px; white-space: nowrap; }
 .progress-card .bar { height: 10px; }
-.legend { display: flex; gap: 6px 20px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; color: var(--text-2); }
-.legend span { display: inline-flex; align-items: center; gap: 7px; }
-.legend b { color: var(--text); font-variant-numeric: tabular-nums; }
+/* on a phone the three numbers stay in one row, each count under its percent */
+@media (max-width: 640px) {
+  .parts { width: 100%; justify-content: space-between; gap: 10px 12px; }
+  .part dd { flex-direction: column; align-items: flex-start; gap: 1px; }
+}
+/* a bar whose parts are drawn only where there is something: a gap between them, every end round */
+.bar.split { gap: 2px; }
+.bar.split i { border-radius: 8px; }
+/* what is left is the empty track of the bar, and its mark looks like it */
+.dot.st-rest { background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--border-strong); }
 
 .toolbar { display: flex; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .search { position: relative; flex: 1 1 220px; }
