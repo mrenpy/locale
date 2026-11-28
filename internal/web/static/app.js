@@ -73,6 +73,30 @@
     if (e.target.matches('[data-autosubmit]') && e.target.form) e.target.form.submit();
   });
 
+  // approving a page of the list: "all on the page" ticks every row, and the
+  // button says how many are ticked
+  function countPicks() {
+    var button = $('[data-pick-count]');
+    if (!button) return;
+    var boxes = $$('input[name=pick]');
+    var on = boxes.filter(function (b) { return b.checked; }).length;
+    button.textContent = button.getAttribute('data-pick-count') + ' (' + on + ')';
+    button.disabled = on === 0;
+    var all = $('[data-pick-all]');
+    if (all) {
+      all.checked = on > 0 && on === boxes.length;
+      all.indeterminate = on > 0 && on < boxes.length;
+    }
+  }
+  document.addEventListener('change', function (e) {
+    if (e.target.matches('[data-pick-all]')) {
+      $$('input[name=pick]').forEach(function (b) { b.checked = e.target.checked; });
+    }
+    if (e.target.matches('[data-pick-all], input[name=pick]')) countPicks();
+  });
+  countPicks();
+  document.addEventListener('htmx:afterSwap', countPicks); // the list is swapped in while searching
+
   // file picker / drop zone: show what was chosen
   $$('[data-drop]').forEach(function (zone) {
     var input = $('input[type=file]', zone);
@@ -186,6 +210,9 @@
 
   // one line under the field; toks become chips that insert themselves on click
   function note(isError, label, toks) {
+    // an approved translation differs from the original on purpose: its
+    // remarks are not repeated until the text is touched again
+    if (!isError && form.hasAttribute('data-approved') && text.value === initial) return;
     var row = document.createElement('div');
     if (isError) row.className = 'err';
     row.appendChild(document.createTextNode(label + ' '));

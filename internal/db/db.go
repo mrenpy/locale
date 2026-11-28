@@ -1274,9 +1274,12 @@ func (d *DB) RecheckAll() error {
 }
 
 // IssueCounts returns how many translations into lang have errors and how
-// many have only warnings, in the project or in one of its files.
+// many have only warnings, in the project or in one of its files. A warning
+// on an approved translation is not counted: whoever approved it has seen
+// that it differs from the original and meant it to. An error is counted
+// whatever the status — the game cannot show the line either way.
 func (d *DB) IssueCounts(projectID int64, lang, file string) (errors, warnings int, err error) {
-	q := `SELECT COALESCE(SUM(t.qa = 2),0), COALESCE(SUM(t.qa = 1),0)
+	q := `SELECT COALESCE(SUM(t.qa = 2),0), COALESCE(SUM(t.qa = 1 AND t.status != 'approved'),0)
 		FROM strings s JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 AND t.text != ''`
 	args := []any{lang, projectID}
@@ -1392,7 +1395,7 @@ func (f Filter) from(projectID int64) (string, []any) {
 	case StatusErrors:
 		q += ` AND t.text != '' AND t.qa = 2`
 	case StatusWarnings:
-		q += ` AND t.text != '' AND t.qa = 1`
+		q += ` AND t.text != '' AND t.qa = 1 AND t.status != 'approved'` // see IssueCounts
 	case StatusMachine:
 		q += ` AND t.text != '' AND t.machine = 1`
 	}

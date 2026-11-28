@@ -320,6 +320,17 @@ kbd {
 .row.st-approved { border-left-color: var(--appr-solid); }
 .row .none { color: var(--text-3); font-style: italic; }
 .row-meta { color: var(--text-3); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* approving a page of the list: a box before every row, a bar above them */
+.bulk { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+.bulk-hint { color: var(--text-2); font-size: 12px; }
+.rows-head.picking { padding-left: 51px; }
+.pick { display: grid; grid-template-columns: 36px minmax(0, 1fr); border-bottom: 1px solid var(--border); }
+.pick:last-child { border-bottom: 0; }
+.pick > .row { border-bottom: 0; }
+.pick:hover { background: var(--surface-2); }
+.pick-box { display: flex; justify-content: center; padding-top: 13px; cursor: pointer; }
+.pick-box input { margin: 0; width: 15px; height: 15px; accent-color: var(--ink); cursor: pointer; }
 .speaker {
   display: inline-block; margin-right: 7px; padding: 0 6px; border-radius: 5px; vertical-align: 1px;
   font: 600 11.5px/1.6 var(--mono); background: var(--surface-3); color: var(--text-2);

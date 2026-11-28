@@ -493,6 +493,7 @@ func contains(list []string, v string) bool {
 //	/{project}/{lang}/export, /replace   tools of one language
 //	/{project}/{lang}/translate, /stop   the model's run over a file
 //	/{project}/{lang}/autofill           filling in what is known already
+//	/{project}/{lang}/approve            approving a page of the list
 //	/{project}/context, /import …        tools of the project
 //	/{project}/files/delete, /delete     removing a file, or the project
 //
@@ -545,6 +546,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			lang, h = seg[1], pick(s.fileTranslateStatus, s.fileTranslateStart)
 		case seg[2] == "autofill":
 			lang, h = seg[1], pick(nil, s.autoFill)
+		case seg[2] == "approve":
+			lang, h = seg[1], pick(nil, s.approveMany)
 		default:
 			lang, num, h = seg[1], seg[2], pick(s.stringEdit, nil)
 		}
@@ -1061,17 +1064,32 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chars, _ := s.db.Characters(p.ID)
+	// Lists of what waits for approval can be approved a page at a time: every
+	// row gets a box, ticked unless the game could not show the translation.
+	approving := (f.Status == "translated" || f.Status == db.StatusMachine) && len(rows) > 0
 	type row struct {
 		db.StringRow
 		URL    string
 		Who    who
 		Issues []qa.Issue // what the checks say, for rows that have something
+		Pick   string     // names the translation as shown here, for approving it; see approveMany
+		PickOn bool
 	}
 	list := make([]row, len(rows))
 	for i, sr := range rows {
 		list[i] = row{StringRow: sr, URL: stringURL(p.Slug, sr.Num, f), Who: describe(chars, sr.Speaker)}
 		if sr.QA != qa.None {
-			list[i].Issues = qa.Check(sr.SourceText, sr.Text)
+			for _, issue := range qa.Check(sr.SourceText, sr.Text) {
+				// on an approved translation only what breaks the game is
+				// still said: the rest was seen and meant
+				if issue.IsError() || sr.Status != "approved" {
+					list[i].Issues = append(list[i].Issues, issue)
+				}
+			}
+		}
+		if approving {
+			list[i].Pick = strconv.Itoa(sr.Num) + "." + db.TextMark(sr.Text)
+			list[i].PickOn = sr.QA != qa.Error
 		}
 	}
 
@@ -1122,6 +1140,14 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 			if f.File != "" {
 				v.Set("file", f.File)
+			}
+			return v
+		}()),
+		"Approving": approving,
+		"ApproveURL": withQuery(toolURL(p.Slug, f.Lang, "approve"), func() url.Values {
+			v := filterValues(f) // to come back to the same list
+			if page > 1 {
+				v.Set("page", strconv.Itoa(page))
 			}
 			return v
 		}()),
@@ -1253,6 +1279,61 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		kind = "err"
 	}
 	setFlash(w, kind, strings.Join(parts, " "))
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// approveMany approves the translations ticked on a page of the list. Each
+// comes as "number.mark" (see db.Pick): what is approved is what the page
+// showed, and a translation that changed meanwhile is left as it is.
+func (s *Server) approveMany(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, false)
+	if !ok {
+		return
+	}
+	lang, langs, ok := s.language(w, r, p)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+		return
+	}
+	q := r.URL.Query()
+	back := projectURL(p.Slug, filterFrom(lang, q, langs), atoiDef(q.Get("page"), 1))
+
+	var picks []db.Pick
+	for _, v := range r.PostForm["pick"] {
+		num, mark, found := strings.Cut(v, ".")
+		n, err := strconv.Atoi(num)
+		if !found || err != nil || n < 1 || mark == "" {
+			s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
+			return
+		}
+		picks = append(picks, db.Pick{Num: n, Mark: mark})
+	}
+	switch {
+	case len(picks) == 0:
+		setFlash(w, "err", "Не отмечено ни одной строки.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	case len(picks) > 10*perPage:
+		s.fail(w, r, http.StatusBadRequest, "Слишком много строк за один раз.")
+		return
+	}
+	approved, changed, err := s.db.ApproveShown(p.ID, lang, picks, s.currentUser(r).ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	msg := "Одобрено: " + plural(approved, "перевод", "перевода", "переводов") + "."
+	if changed > 0 {
+		msg += fmt.Sprintf(" Не одобрено: %d — перевод изменился, пока страница была открыта. Посмотрите его ещё раз.", changed)
+	}
+	kind := "ok"
+	if approved == 0 {
+		kind = "err"
+	}
+	setFlash(w, kind, msg)
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 

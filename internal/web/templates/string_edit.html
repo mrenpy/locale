@@ -54,7 +54,7 @@
         {{end}}
       </div>
 
-      <form method="post" action="{{.SaveURL}}" class="unit-dst" id="editor" data-source="{{.String.SourceText}}">
+      <form method="post" action="{{.SaveURL}}" class="unit-dst" id="editor" data-source="{{.String.SourceText}}"{{if eq .Trans.Status "approved"}} data-approved{{end}}>
         <label class="sr" for="text">Перевод ({{.F.Lang}})</label>
         <textarea id="text" name="text" rows="3" autofocus spellcheck="true" placeholder="Перевод ({{.F.Lang}})…">{{.Trans.Text}}</textarea>
         <div class="under">
