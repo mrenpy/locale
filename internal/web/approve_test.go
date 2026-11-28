@@ -37,8 +37,8 @@ func TestApprovePageOfTheList(t *testing.T) {
 		return tr.Status
 	}
 
-	// only lists of what waits for approval have the boxes
-	for _, path := range []string{"/Game/russian", "/Game/russian?status=untranslated", "/Game/russian?status=approved"} {
+	// the plain list and the list of what has no translation have no boxes
+	for _, path := range []string{"/Game/russian", "/Game/russian?status=untranslated"} {
 		if page := a.get(path); strings.Contains(page, `id="bulk"`) || strings.Contains(page, `name="pick"`) {
 			t.Errorf("%s offers to approve its rows", path)
 		}

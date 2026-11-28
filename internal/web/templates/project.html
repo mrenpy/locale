@@ -95,26 +95,29 @@
       {{end}}
 
       {{if .Rows}}
-      {{if .Approving}}
+      {{if .Picking}}
       {{/* the boxes of the rows below belong to this form by its id */}}
-      <form id="bulk" class="bulk" method="post" action="{{.ApproveURL}}">
-        <label class="check"><input type="checkbox" data-pick-all checked><span>Все на странице</span></label>
-        <button class="btn small approve" data-pick-count="Одобрить отмеченные">Одобрить отмеченные</button>
-        <span class="bulk-hint">Просмотрите страницу и снимите галочки с того, что ещё не готово. Строки с ошибками разметки не отмечены.</span>
+      <form id="bulk" class="bulk" method="post" action="{{if .CanApprove}}{{.ApproveURL}}{{else}}{{.RemoveURL}}{{end}}">
+        <label class="check"><input type="checkbox" data-pick-all{{if .PickAllOn}} checked{{end}}><span>Все на странице</span></label>
+        {{if .CanApprove}}<button class="btn small approve" data-pick-count="Одобрить отмеченные">Одобрить отмеченные</button>{{end}}
+        {{if .RemoveURL}}<button class="btn small danger" formaction="{{.RemoveURL}}" data-pick-count="Удалить переводы отмеченных"
+                data-confirm="Удалить переводы отмеченных строк ({picked})? Строки станут непереведёнными; прежний текст останется в истории каждой.">Удалить переводы отмеченных</button>{{end}}
+        <span class="bulk-hint">{{if .PickAllOn}}Просмотрите страницу и снимите галочки с того, что ещё не готово. Строки с ошибками разметки не отмечены.{{else}}Отметьте строки, с которыми нужно что-то сделать.{{end}}</span>
       </form>
       {{end}}
-      <div class="rows-head{{if .Approving}} picking{{end}}"><span>Оригинал</span><span>Перевод · {{.F.Lang}}</span><span></span></div>
+      <div class="rows-head{{if .Picking}} picking{{end}}"><span>Оригинал</span><span>Перевод · {{.F.Lang}}</span><span></span></div>
       <div class="rows">
         {{range .Rows}}
-        {{if .Pick}}<div class="pick">
-        <label class="pick-box" title="Одобрить вместе с остальными отмеченными"><input type="checkbox" name="pick" value="{{.Pick}}" form="bulk"{{if .PickOn}} checked{{end}}><span class="sr">Одобрить</span></label>{{end}}
+        {{/* while rows are being ticked, each has a cell for its box — empty where there is nothing to do */}}
+        {{if $.Picking}}<div class="pick">
+        {{if .Pick}}<label class="pick-box" title="Отметить строку"><input type="checkbox" name="pick" value="{{.Pick}}" form="bulk"{{if .PickOn}} checked{{end}}><span class="sr">Отметить</span></label>{{else}}<span></span>{{end}}{{end}}
         <a class="row st-{{.Status}}{{if .Obsolete}} obsolete{{end}}" href="{{.URL}}" title="{{if .Obsolete}}этой строки больше нет в игре · {{end}}{{status .Status}}">
           <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{if .SourceText}}{{hl (trunc .SourceText 240)}}{{else}}<span class="none">пусто</span>{{end}}</span>
           <span>{{if .Text}}{{hl (trunc .Text 240)}}{{else}}<span class="none">нет перевода</span>{{end}}
             {{range .Issues}}<span class="issue{{if .IsError}} err{{end}}">{{.Text}}</span>{{end}}</span>
           <span class="row-meta">{{.ShortRef}}</span>
         </a>
-        {{if .Pick}}</div>{{end}}
+        {{if $.Picking}}</div>{{end}}
         {{end}}
       </div>
       <div class="list-foot">

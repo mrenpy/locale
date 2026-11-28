@@ -56,8 +56,11 @@
 
   document.addEventListener('submit', function (e) {
     var form = e.target;
-    var msg = form.getAttribute('data-confirm');
+    // the question is the form's, or that of the button the form was sent with
+    var msg = (e.submitter && e.submitter.getAttribute('data-confirm')) || form.getAttribute('data-confirm');
     if (!msg) return;
+    // {picked}: how many rows of the list are ticked
+    msg = msg.replace('{picked}', $$('input[name=pick]').filter(function (b) { return b.checked; }).length);
     // with data-confirm-fields, {name} in the question stands for what that
     // field of the form holds: the question names the thing chosen
     if (form.hasAttribute('data-confirm-fields')) {
@@ -73,15 +76,17 @@
     if (e.target.matches('[data-autosubmit]') && e.target.form) e.target.form.submit();
   });
 
-  // approving a page of the list: "all on the page" ticks every row, and the
-  // button says how many are ticked
+  // acting on a page of the list: "all on the page" ticks every row, and the
+  // buttons say how many are ticked
   function countPicks() {
-    var button = $('[data-pick-count]');
-    if (!button) return;
+    var buttons = $$('[data-pick-count]');
+    if (!buttons.length) return;
     var boxes = $$('input[name=pick]');
     var on = boxes.filter(function (b) { return b.checked; }).length;
-    button.textContent = button.getAttribute('data-pick-count') + ' (' + on + ')';
-    button.disabled = on === 0;
+    buttons.forEach(function (button) {
+      button.textContent = button.getAttribute('data-pick-count') + ' (' + on + ')';
+      button.disabled = on === 0;
+    });
     var all = $('[data-pick-all]');
     if (all) {
       all.checked = on > 0 && on === boxes.length;

@@ -70,3 +70,43 @@ func (d *DB) ApproveShown(projectID int64, lang string, picks []Pick, userID int
 	}
 	return approved, changed, tx.Commit()
 }
+
+// ClearShown removes the translations into lang that picks name, where the
+// text is still the one that was shown — for taking back a batch that turned
+// out wrong: everything a search for a mistranslated word found, say. It
+// returns how many were removed and how many were not because they had
+// changed. A removed translation is not lost: the string becomes
+// untranslated, and the text stays in its history, signed by userID, to be
+// brought back from there.
+func (d *DB) ClearShown(projectID int64, lang string, picks []Pick, userID int64) (cleared, changed int, err error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	seen := map[int]bool{}
+	for _, p := range picks {
+		if seen[p.Num] {
+			continue
+		}
+		seen[p.Num] = true
+		var id int64
+		var text string
+		err := tx.QueryRow(`SELECT s.id, COALESCE(t.text,'')
+			FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+			WHERE s.project_id = ? AND s.num = ? AND s.obsolete = 0`, lang, projectID, p.Num).Scan(&id, &text)
+		if err != nil || text == "" || TextMark(text) != p.Mark {
+			changed++ // gone, emptied already, or not what was shown
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE translations SET text = '', status = 'untranslated', qa = 0, machine = 0,
+			updated_by = ?, updated_at = datetime('now') WHERE string_id = ? AND language = ?`, userID, id, lang); err != nil {
+			return 0, 0, err
+		}
+		if err := addHistory(tx, id, lang, "", "untranslated", userID, SourceEdit); err != nil {
+			return 0, 0, err
+		}
+		cleared++
+	}
+	return cleared, changed, tx.Commit()
+}
