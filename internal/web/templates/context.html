@@ -11,13 +11,14 @@
   <section class="card card-pad">
     <h3>Заметки для переводчиков</h3>
     <label class="sr" for="about">Заметки для переводчиков</label>
-    <textarea class="textarea" id="about" name="about" rows="6" maxlength="4000" placeholder="О чём игра и в каком она тоне. Кто с кем на «ты», а кто на «вы». Как писать имена и названия. Что не переводить.">{{.Project.Notes}}</textarea>
+    <textarea class="textarea" id="about" name="about" rows="6" maxlength="{{.NotesMax}}" placeholder="О чём игра и в каком она тоне. Кто с кем на «ты», а кто на «вы». Как писать имена и названия. Что не переводить.">{{.Project.Notes}}</textarea>
+    {{if .IsAdmin}}<p class="hint">Здесь — то, что относится к этой игре. Указания модели, общие для всех проектов (типографика, стиль), задаются на странице <a href="/admin/server">«Сервер»</a>.</p>{{end}}
   </section>
 
   <section class="card">
     <div class="card-pad">
       <h3>Персонажи <span class="count">{{len .Speakers}}</span></h3>
-      <p class="muted small">В сценарии перед репликой стоит короткий код — <code>m "Hey..."</code>. Напишите, кто за ним стоит, и переводчик увидит имя вместо кода.</p>
+      <p class="muted small">В сценарии перед репликой стоит короткий код — <code>m "Hey..."</code>. Напишите, кто за ним стоит, и переводчик увидит имя вместо кода. Описание читает и модель: чем точнее сказано, как персонаж говорит и к кому как обращается, тем ближе её перевод. В описании — до {{.NoteMax}} знаков.</p>
     </div>
     {{if .Speakers}}
     <div class="table-wrap">
@@ -31,8 +32,8 @@
               <span class="faint small">{{if .Lines}}{{plural .Lines "реплика" "реплики" "реплик"}}{{else}}нет реплик{{end}}</span>
               <input type="hidden" name="code" value="{{.Code}}">
             </td>
-            <td><input class="input" name="name" value="{{.Name}}" maxlength="80" placeholder="Имя" aria-label="Имя персонажа {{.Code}}"></td>
-            <td><input class="input" name="note" value="{{.Note}}" maxlength="300" placeholder="Пол, роль, манера речи…" aria-label="Кто такой {{.Code}}"></td>
+            <td><input class="input" name="name" value="{{.Name}}" maxlength="{{$.NameMax}}" placeholder="Имя" aria-label="Имя персонажа {{.Code}}"></td>
+            <td><textarea class="note" name="note" rows="2" maxlength="{{$.NoteMax}}" placeholder="Пол, роль, манера речи…" aria-label="Кто такой {{.Code}}">{{.Note}}</textarea></td>
             <td class="muted small sample">{{if .Sample}}{{trunc .Sample 90}}{{end}}</td>
           </tr>
         {{end}}

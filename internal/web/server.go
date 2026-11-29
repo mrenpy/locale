@@ -244,6 +244,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", s.requireAuth(http.HandlerFunc(s.route)))
 	mux.Handle("GET /admin/server", s.requireAuth(http.HandlerFunc(s.adminServer)))
 	mux.Handle("POST /admin/backups", s.requireAuth(http.HandlerFunc(s.backupNow)))
+	mux.Handle("POST /admin/model-rules", s.requireAuth(http.HandlerFunc(s.modelRulesSave)))
 	mux.Handle("GET /admin/backups/{name}", s.requireAuth(http.HandlerFunc(s.backupDownload)))
 	mux.Handle("GET /admin/users", s.requireAuth(http.HandlerFunc(s.adminUsers)))
 	mux.Handle("POST /admin/users/{id}/role", s.requireAuth(http.HandlerFunc(s.setRole)))
@@ -2073,6 +2074,7 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 	req := llm.Request{
 		Lang:      f.Lang,
 		Interface: row.Kind != rpy.KindDialog,
+		Rules:     s.modelRules(),
 		GameNotes: p.Notes,
 		Line:      llm.Line{Speaker: row.Speaker, Text: row.SourceText, Translation: draft},
 	}
@@ -2174,9 +2176,35 @@ func describe(chars map[string]db.Character, speaker string) who {
 	}
 	title := c.Name + " (" + speaker + ")"
 	if c.Note != "" {
-		title += " — " + c.Note
+		// a tooltip is for a glance: of a long description, its beginning
+		note := strings.Join(strings.Fields(c.Note), " ")
+		if r := []rune(note); len(r) > tooltipNoteLen {
+			note = strings.TrimSpace(string(r[:tooltipNoteLen])) + "…"
+		}
+		title += " — " + note
 	}
 	return who{Code: code, Label: c.Name, Named: true, Note: c.Note, Title: title}
+}
+
+// Limits of what is typed on the context page and for the model, in
+// characters. A character's description is as much for the model as for
+// people — who she is, how she talks, whom she calls what — and takes room.
+const (
+	maxGameNotes     = 4000
+	maxCharacterName = 80
+	maxCharacterNote = 2000
+	maxModelRules    = 4000
+	tooltipNoteLen   = 200
+)
+
+// modelRules is what the team asks of a model in every project (the server
+// page sets it).
+func (s *Server) modelRules() string {
+	rules, err := s.db.Setting(db.SettingModelRules)
+	if err != nil {
+		log.Printf("model rules: %v", err)
+	}
+	return rules
 }
 
 // contextURL is the project's context page; lang picks the glossary shown
@@ -2236,6 +2264,9 @@ func (s *Server) contextPage(w http.ResponseWriter, r *http.Request) {
 		"Terms":      terms,
 		"BackURL":    projectURL(p.Slug, db.Filter{Lang: lang}, 1),
 		"ContextURL": contextURL(p.Slug, lang),
+		"NotesMax":   maxGameNotes,
+		"NameMax":    maxCharacterName,
+		"NoteMax":    maxCharacterNote,
 	})
 }
 
@@ -2260,10 +2291,10 @@ func (s *Server) contextSave(w http.ResponseWriter, r *http.Request) {
 		if code == "" || len(code) > 100 {
 			continue
 		}
-		chars = append(chars, db.Character{Code: code, Name: clip(names[i], 80), Note: clip(notes[i], 300)})
+		chars = append(chars, db.Character{Code: code, Name: clip(names[i], maxCharacterName), Note: clip(cleanText(notes[i]), maxCharacterNote)})
 	}
 	about := strings.ReplaceAll(r.PostFormValue("about"), "\r\n", "\n")
-	if err := s.db.SetProjectNotes(p.ID, clip(about, 4000)); err != nil {
+	if err := s.db.SetProjectNotes(p.ID, clip(about, maxGameNotes)); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -2625,7 +2656,29 @@ func (s *Server) adminServer(w http.ResponseWriter, r *http.Request) {
 		"BackupDir": dir,
 		"Keep":      s.backupKeep,
 		"Model":     model,
+		"Rules":     s.modelRules(),
+		"RulesMax":  maxModelRules,
 	})
+}
+
+// modelRulesSave stores what the model is told in every project. Admins
+// only: it changes what every translator's suggestions come out like.
+func (s *Server) modelRulesSave(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	rules := clip(cleanText(r.PostFormValue("rules")), maxModelRules)
+	if err := s.db.SetSetting(db.SettingModelRules, rules); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rules == "" {
+		setFlash(w, "ok", "Общих указаний для модели больше нет.")
+	} else {
+		setFlash(w, "ok", "Указания сохранены. Модель получит их со следующего запроса; перевод файла, который уже идёт, закончится с прежними.")
+	}
+	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
 }
 
 func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {

@@ -43,6 +43,7 @@ type Translated struct {
 // FileRequest asks for translations of some lines of a file.
 type FileRequest struct {
 	Lang       string // target language as Ren'Py names it, e.g. "russian"
+	Rules      string // what the team asks of a model in every project
 	GameNotes  string
 	Characters []Character
 	Glossary   []Term // the whole glossary of the language
@@ -80,6 +81,7 @@ func fileSystemPrompt(req FileRequest) string {
 	b.WriteString(`The text is shown on screen in the game. Most of it is spoken dialogue: a good translation sounds like something this character would say, fits the lines around it, and stays consistent with what is already translated — names, forms of address, recurring terms. Interface strings (menus, buttons, labels) want the short, conventional wording players expect.
 `)
 	b.WriteString(markupRules)
+	writeRules(&b, req.Rules)
 	writeNotes(&b, req.GameNotes)
 	writeCharacters(&b, req.Characters)
 

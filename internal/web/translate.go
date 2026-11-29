@@ -162,7 +162,7 @@ func (s *Server) newFileRun(p *db.Project, lang, file string) (*fileRun, error) 
 		return nil, err
 	}
 	run := &fileRun{
-		base:    llm.FileRequest{Lang: lang, GameNotes: p.Notes, File: file},
+		base:    llm.FileRequest{Lang: lang, Rules: s.modelRules(), GameNotes: p.Notes, File: file},
 		pos:     map[int]int{},
 		ids:     map[int]int64{},
 		current: map[int]string{},

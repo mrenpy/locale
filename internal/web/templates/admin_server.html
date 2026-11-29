@@ -4,6 +4,25 @@
 </div>
 
 <div class="server-grid">
+  <section class="card card-pad">
+    <h3>Подсказки модели</h3>
+    {{if .Model}}
+    <p><span class="badge st-approved">включены</span> <span class="muted small">{{.Model}}</span></p>
+    {{else}}
+    <p><span class="badge">выключены</span></p>
+    <p class="hint">Включаются переменными окружения сервера — см. README, раздел «Подсказки модели».</p>
+    {{end}}
+
+    {{/* what a model is told in every project; the notes of a project are on its context page */}}
+    <form method="post" action="/admin/model-rules" class="rules-form">
+      <label class="field" for="rules">Общие указания для модели</label>
+      <p class="muted small">То, чего вы ждёте от модели в любом проекте: типографика, стиль, чего не делать. Она получает этот текст с каждым запросом — и когда предлагает перевод строки, и когда переводит файл — вместе с заметками об игре. Если заметки игры в чём-то говорят иначе, верх берут они. Пишите как человеку: что делать и, если это не очевидно, зачем.</p>
+      <textarea class="textarea" id="rules" name="rules" rows="8" maxlength="{{.RulesMax}}" placeholder="Например:&#10;Вместо длинного тире ставь дефис с пробелами по бокам.&#10;Кавычки только прямые, без «ёлочек».&#10;Букву ё пиши везде, где она есть.">{{.Rules}}</textarea>
+      <div class="form-foot"><button class="btn primary">Сохранить указания</button></div>
+      {{if not .Model}}<p class="hint">Модель сейчас выключена: указания сохранятся и начнут действовать, когда её включат.</p>{{end}}
+    </form>
+  </section>
+
   <section class="card">
     <div class="card-pad">
       <h3>Резервные копии базы <span class="count">{{len .Backups}}</span></h3>
@@ -36,17 +55,6 @@
     <div class="card-pad">
       <p class="hint">Чтобы вернуться к копии: остановите сервер, положите её на место файла базы и удалите рядом файлы <code>-wal</code> и <code>-shm</code>. В копии есть всё, включая учётные записи, — не передавайте её посторонним.</p>
     </div>
-  </section>
-
-  <section class="card card-pad">
-    <h3>Подсказки модели</h3>
-    {{if .Model}}
-    <p><span class="badge st-approved">включены</span></p>
-    <p class="muted small" style="margin-top:8px">{{.Model}}</p>
-    {{else}}
-    <p><span class="badge">выключены</span></p>
-    <p class="hint">Включаются переменными окружения сервера — см. README, раздел «Подсказки модели».</p>
-    {{end}}
   </section>
 </div>
 {{end}}

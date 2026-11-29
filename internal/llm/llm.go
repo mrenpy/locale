@@ -53,6 +53,7 @@ type Line struct {
 type Request struct {
 	Lang       string // target language as Ren'Py names it, e.g. "russian"
 	Interface  bool   // an interface string (menu, button) rather than dialogue
+	Rules      string // what the team asks of a model in every project
 	GameNotes  string
 	Characters []Character
 	Before     []Line
@@ -198,6 +199,7 @@ func systemPrompt(req Request) string {
 	b.WriteString(`The text is shown on screen in the game. Most of it is spoken dialogue: a good suggestion sounds like something this character would say, fits the lines around it, and stays consistent with what the team has already translated — names, forms of address, recurring terms. Interface strings (menus, buttons, labels) want the short, conventional wording players expect.
 `)
 	b.WriteString(markupRules)
+	writeRules(&b, req.Rules)
 	writeNotes(&b, req.GameNotes)
 	writeCharacters(&b, req.Characters)
 
@@ -221,6 +223,18 @@ Ren'Py markup has to come through unchanged, because the engine reads it:
 - line breaks.
 Keep every one of them, spelled exactly as in the original, placed where it fits the translated sentence. Do not translate what is inside them.
 `
+
+// writeRules adds what the team asks of a model in whatever game it is
+// translating: typography, style, things never to do. The Ren'Py markup
+// stands above it — the engine reads that — and the notes about the game
+// below: they are about this game, the rules about all of them.
+func writeRules(b *strings.Builder, rules string) {
+	if rules = strings.TrimSpace(rules); rules != "" {
+		b.WriteString("\nThe team's standing rules, the same for every game they translate. Follow them in every translation you write. If their notes about this game, below, say otherwise on some point, the notes about the game win. Ren'Py markup stays as described above whatever these rules say:\n<team_rules>\n")
+		b.WriteString(rules)
+		b.WriteString("\n</team_rules>\n")
+	}
+}
 
 func writeNotes(b *strings.Builder, notes string) {
 	if notes = strings.TrimSpace(notes); notes != "" {
@@ -246,7 +260,8 @@ func writeCharacters(b *strings.Builder, all []Character) {
 	for _, c := range chars {
 		b.WriteString(c.Code)
 		b.WriteString(" — ")
-		b.WriteString(strings.Join(nonEmpty(c.Name, c.Note), ". "))
+		// a character a line: a description written in paragraphs is told in one
+		b.WriteString(strings.Join(nonEmpty(c.Name, strings.Join(strings.Fields(c.Note), " ")), ". "))
 		b.WriteString("\n")
 	}
 	b.WriteString("</characters>\n")
