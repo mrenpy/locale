@@ -1,0 +1,72 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="/">Проекты</a> / <a href="{{.BackURL}}">{{.Project.Name}}</a> /</div>
+    <h1>Вложения</h1>
+    <p class="muted">Файлы, которые идут в игру вместе с переводом и не состоят из строк: скрипты-патчи, картинки, шрифты. «Полный архив» в экспорте кладёт их на свои места рядом с файлами перевода.</p>
+  </div>
+</div>
+
+<div class="attach">
+  {{if .IsAdmin}}
+  <section class="card card-pad">
+    <h3>Добавить файлы</h3>
+    <form method="post" action="{{.URL}}" enctype="multipart/form-data" class="attach-form">
+      <label class="field">Куда
+        <select class="input" name="scope">
+          <option value="">Проект — в game/</option>
+          {{range .Langs}}<option value="{{.}}"{{if eq . $.Scope}} selected{{end}}>Язык {{.}} — в game/tl/{{.}}/</option>{{end}}
+        </select>
+      </label>
+      <label class="field">Папка <small>внутри неё, если нужна</small>
+        <input class="input" name="dir" placeholder="gui/flags" maxlength="200" autocomplete="off">
+      </label>
+      <label class="field">Файлы
+        <input type="file" name="files" multiple>
+      </label>
+      <label class="field">или папка целиком <small>со всем, что в ней</small>
+        <input type="file" name="folder" webkitdirectory multiple>
+      </label>
+      <div class="form-foot"><button class="btn primary">Загрузить</button></div>
+    </form>
+    <p class="hint">Файл проекта нужен игре при любом языке — патч, флажки переключателя языка. Файл языка лежит в его папке: скрипт только для этого перевода или картинка с переведённой надписью — Ren'Py сам возьмёт <code>game/tl/{{if .Scope}}{{.Scope}}{{else}}язык{{end}}/gui/menu.png</code> вместо <code>game/gui/menu.png</code>. Файл, положенный на место прежнего, заменяет его. Файлы с переводом строк сюда не нужны: их locale собирает сам. До {{.MaxFile}} на файл, {{.MaxProject}} на проект.</p>
+  </section>
+  {{end}}
+
+  {{range .Groups}}
+  <section class="card" id="{{if .Lang}}l-{{.Lang}}{{else}}project{{end}}">
+    <div class="card-pad attach-head">
+      <div>
+        <h3>{{.Title}} <span class="count">{{len .Files}}</span></h3>
+        <p class="muted small">Лежат в <code>{{.Dir}}</code>{{if not .Lang}} и нужны при любом языке{{end}}.</p>
+      </div>
+      {{if and .Export .Files}}<a class="btn small" href="{{.Export}}" title="Перевод на {{.Lang}}, файлы языка и файлы проекта — одной папкой game">Полный архив · {{.Lang}}</a>{{end}}
+    </div>
+    {{if .Files}}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Файл</th><th>Размер</th><th>Добавлен</th><th></th></tr></thead>
+        <tbody>
+        {{range .Files}}
+          <tr>
+            <td class="mono attach-path">{{if .Lost}}{{.Path}}{{else}}<a href="{{.URL}}" title="Скачать {{.GamePath}}">{{.Path}}</a>{{end}}
+              {{if .Lost}}<span class="badge st-untranslated" title="Содержимого нет на сервере: загрузите файл заново">потерян</span>{{end}}
+              {{if .Shadowed}}<span class="badge" title="Файл с таким именем locale собирает из переводов строк. В архив пойдёт он, а не это вложение">не попадёт в архив</span>{{end}}
+            </td>
+            <td class="muted small nowrap">{{.Size}}</td>
+            <td class="muted small nowrap">{{if .By}}{{.By}} · {{end}}<time datetime="{{isotime .At}}" data-local>{{.At}} UTC</time></td>
+            <td class="right">{{if $.IsAdmin}}<form method="post" action="{{$.DeleteURL}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn small danger" data-confirm="Удалить {{.GamePath}} из вложений?">Удалить</button></form>{{end}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state small-empty"><p>{{if .Lang}}У языка {{.Lang}} своих файлов нет.{{else}}Файлов проекта пока нет.{{end}}</p></div>
+    {{end}}
+  </section>
+  {{end}}
+
+  {{if .Count}}<p class="hint">Всего: {{plural .Count "файл" "файла" "файлов"}}, {{.Total}}. Содержимое вложений хранится в папке <code>files</code> рядом с базой и в копии базы не входит: сохраняйте эту папку вместе с ними.</p>{{end}}
+</div>
+{{end}}

@@ -505,6 +505,7 @@ func contains(list []string, v string) bool {
 //	/{project}/{lang}/approve, /clear    acting on the ticked rows of the list
 //	/{project}/context, /import …        tools of the project
 //	/{project}/files/delete, /delete     removing a file, or the project
+//	/{project}/attachments, /{id}        files that go into the game with a translation
 //
 // The mux cannot hold these as patterns: /{project}/{lang} and /static/ each
 // match paths the other does not, which it refuses to register.
@@ -536,11 +537,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			h = pick(nil, s.addLanguage)
 		case "delete":
 			h = pick(nil, s.deleteProject)
+		case "attachments":
+			h = pick(s.attachPage, s.attachUpload)
 		default:
 			lang, h = seg[1], pick(s.projectPage, nil)
 		}
 	case 3:
 		switch {
+		case seg[1] == "attachments" && seg[2] == "delete":
+			h = pick(nil, s.attachDelete)
+		case seg[1] == "attachments":
+			num, h = seg[2], pick(s.attachDownload, nil)
 		case seg[1] == "members" && seg[2] == "add":
 			h = pick(nil, s.addMember)
 		case seg[1] == "members" && seg[2] == "remove":
@@ -1187,6 +1194,13 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		"Named":    named,
 		// the model's run over a file of this language, if there is or was one
 		"Job": s.jobView(p, f.Lang, s.isAdmin(u)),
+		// files that go into the game with the translation: all of them, and
+		// those the full archive of this language would hold
+		"AttachURL": attachURL(p.Slug, f.Lang),
+	}
+	if attached, err := s.db.Attachments(p.ID); err == nil {
+		data["Attachments"] = len(attached)
+		data["Attached"] = len(attachmentsFor(attached, f.Lang))
 	}
 	if s.isAdmin(u) && s.llm != nil && f.Lang != "" {
 		// giving a file to the model
@@ -1629,7 +1643,33 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 		byFile[file] = append(byFile[file], e)
 	}
 
-	if r.URL.Query().Get("format") != "zip" {
+	format := r.URL.Query().Get("format")
+	if format == "full" {
+		// the translation with the files that go into the game along with it
+		// (see attach.go), laid out from the folder that holds game/
+		all, err := s.db.Attachments(p.ID)
+		if err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		files := attachmentsFor(all, lang)
+		for _, a := range files {
+			if !s.blobKept(a.Hash) {
+				// better said now than found out from an archive that lacks a file
+				setFlash(w, "err", "Архив не собран: содержимое вложения "+a.GamePath()+" на сервере не найдено. Загрузите этот файл заново.")
+				http.Redirect(w, r, attachURL(p.Slug, lang), http.StatusSeeOther)
+				return
+			}
+		}
+		name := strings.TrimSuffix(rpy.FileName(p.Name, lang), ".rpy") + "_full.zip"
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+		if err := s.writeFullArchive(w, byFile, lang, files); err != nil {
+			log.Printf("export %s (%s): %v", p.Slug, lang, err)
+		}
+		return
+	}
+	if format != "zip" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rpy.FileName(p.Name, lang)))
 		_, _ = io.WriteString(w, rpy.Export(entries, lang))
@@ -1647,8 +1687,9 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(archive)
 }
 
-// exportLinks are the two ways to download a language: as an archive laid
-// out like game/tl/, or as one combined .rpy file.
+// exportLinks are the ways to download a language: as an archive laid out
+// like game/tl/, as one combined .rpy file, or — with the project's
+// attachments — as an archive laid out like the folder of the game.
 func exportLinks(slug, lang, force string) map[string]string {
 	if lang == "" {
 		return nil // nothing to export until the project has a language
@@ -1660,7 +1701,9 @@ func exportLinks(slug, lang, force string) map[string]string {
 	}
 	file := withQuery(base, v)
 	v.Set("format", "zip")
-	return map[string]string{"Zip": withQuery(base, v), "File": file}
+	zip := withQuery(base, v)
+	v.Set("format", "full")
+	return map[string]string{"Zip": zip, "File": file, "Full": withQuery(base, v)}
 }
 
 // tlArchive packs translations the way game/tl/ holds them: a folder named
@@ -1673,32 +1716,39 @@ func exportLinks(slug, lang, force string) map[string]string {
 // Each file has its dialogue first, then one strings block, as Ren'Py
 // writes them.
 func tlArchive(byFile map[string][]rpy.Entry, lang string) ([]byte, error) {
-	names := make([]string, 0, len(byFile))
-	for name := range byFile {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	now := time.Now()
-	for _, name := range names {
-		entries := byFile[name]
-		sort.SliceStable(entries, func(i, j int) bool {
-			return entries[i].Kind == rpy.KindDialog && entries[j].Kind != rpy.KindDialog
-		})
-		f, err := zw.CreateHeader(&zip.FileHeader{Name: lang + "/" + name, Method: zip.Deflate, Modified: now})
-		if err != nil {
-			return nil, err
-		}
-		if _, err := io.WriteString(f, rpy.Export(entries, lang)); err != nil {
-			return nil, err
-		}
+	if err := writeTL(zw, lang+"/", byFile, lang, time.Now()); err != nil {
+		return nil, err
 	}
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// writeTL writes the translation files of a language into an archive, each
+// under dir.
+func writeTL(zw *zip.Writer, dir string, byFile map[string][]rpy.Entry, lang string, now time.Time) error {
+	names := make([]string, 0, len(byFile))
+	for name := range byFile {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		entries := byFile[name]
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].Kind == rpy.KindDialog && entries[j].Kind != rpy.KindDialog
+		})
+		f, err := zw.CreateHeader(&zip.FileHeader{Name: dir + name, Method: zip.Deflate, Modified: now})
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(f, rpy.Export(entries, lang)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) addLanguage(w http.ResponseWriter, r *http.Request) {
@@ -1835,9 +1885,14 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.stopFileJobs(p.ID, "")
+	// the contents of its attachments are on disk, and go once nothing else has them
+	contents, _ := s.db.AttachmentHashes(p.ID)
 	if err := s.db.DeleteProject(p.ID); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for _, hash := range contents {
+		s.dropBlob(hash)
 	}
 	setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
 	http.Redirect(w, r, "/", http.StatusSeeOther)

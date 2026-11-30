@@ -569,6 +569,20 @@ mark.new { background: var(--appr-bg); color: var(--appr); border-radius: 3px; p
   field-sizing: content;
 }
 .context-form { display: grid; gap: 16px; max-width: 1040px; }
+
+/* ---------- attachments ---------- */
+
+.attach { display: grid; gap: 16px; max-width: 1040px; }
+/* where the files go, then the files themselves: two fields a row while there is room */
+.attach-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; align-items: end; }
+.attach-form .form-foot { grid-column: 1 / -1; }
+.attach-form input[type=file] { font-weight: 400; font-size: 13px; max-width: 100%; }
+@media (max-width: 720px) { .attach-form { grid-template-columns: minmax(0, 1fr); } }
+.attach-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.attach-head h3 { margin-bottom: 6px; }
+.attach-path { overflow-wrap: anywhere; }
+.attach-path .badge { margin-left: 6px; }
+.empty-state.small-empty { padding: 22px 24px; border-top: 1px solid var(--border); }
 /* a row is as tall as its description, so the cells hang from the top;
    text is pushed down to the line the fields write on */
 .chars td { vertical-align: top; }

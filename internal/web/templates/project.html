@@ -9,6 +9,12 @@
     <details class="menu">
       <summary class="btn">Экспорт</summary>
       <div class="menu-list">
+        {{if .Attached}}
+        <a href="{{.Export.Full}}">
+          <b>Полный архив</b>
+          <span>.zip с папкой <code>game</code>: перевод и {{plural .Attached "вложение" "вложения" "вложений"}}. Распакуйте в папку игры с заменой файлов</span>
+        </a>
+        {{end}}
         <a href="{{.Export.Zip}}">
           <b>Архив по файлам игры</b>
           <span>.zip с папкой <code>{{.F.Lang}}</code>: распакуйте в <code>game/tl/</code> с заменой файлов</span>
@@ -96,7 +102,8 @@
       <div class="list-note err">
         <span>Эти переводы Ren'Py, скорее всего, не сможет показать: игра остановится с ошибкой или выведет строку испорченной. Что исправить, написано под каждым.</span>
         {{if .Problems}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>
-        <a class="small" href="{{.ForceExport.File}}">одним файлом</a>{{end}}
+        <a class="small" href="{{.ForceExport.File}}">одним файлом</a>
+        {{if .Attached}}<a class="small" href="{{.ForceExport.Full}}">полным архивом</a>{{end}}{{end}}
       </div>
       {{else if eq .F.Status "warnings"}}
       <div class="list-note">
@@ -230,6 +237,14 @@
       {{if .Project.Notes}}<p class="about clamp">{{.Project.Notes}}</p>{{end}}
       <p class="muted small">{{if .Speakers}}Персонажей подписано: {{.Named}} из {{.Speakers}}.{{else if not .Project.Notes}}Заметки об игре и персонажах для переводчиков.{{end}}</p>
       <a class="btn block" href="{{.ContextURL}}">{{if or .Named .Project.Notes}}Открыть контекст{{else}}Заполнить контекст{{end}}</a>
+    </section>
+    {{end}}
+
+    {{if or .Attachments .IsAdmin}}
+    <section class="card card-pad">
+      <h3>Вложения{{if .Attachments}} <span class="count">{{.Attachments}}</span>{{end}}</h3>
+      <p class="muted small">Скрипты и картинки, которые идут в игру вместе с переводом. Попадают в «Полный архив» экспорта.</p>
+      <a class="btn block" href="{{.AttachURL}}">{{if .Attachments}}Открыть вложения{{else}}Добавить вложения{{end}}</a>
     </section>
     {{end}}
 

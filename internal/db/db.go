@@ -154,6 +154,19 @@ CREATE TABLE IF NOT EXISTS characters(
   note TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(project_id, code)
 );
+CREATE TABLE IF NOT EXISTS attachments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  language TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL,
+  path_key TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  added_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  added_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(project_id, language, path_key)
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(hash);
 `); err != nil {
 		return err
 	}
