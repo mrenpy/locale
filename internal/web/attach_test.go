@@ -324,3 +324,159 @@ func TestAttachmentRules(t *testing.T) {
 }
 
 func second(_ int, page string) string { return page }
+
+// A browser that sends the files of a folder under their bare names is
+// helped by the page, which sends the paths in a field of their own.
+func TestFolderPathsSentApart(t *testing.T) {
+	a := newApp(t, nil)
+	send := func(files []string, paths string) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		mw.WriteField("dir", "gui")
+		for _, name := range files {
+			part, _ := mw.CreateFormFile("folder", name)
+			io.WriteString(part, "PNG-"+name)
+		}
+		mw.WriteField("folder_paths", paths)
+		mw.Close()
+		resp, err := a.client.Post(a.url+"/Game/attachments", mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	places := func() string {
+		var out []string
+		for place := range a.attached() {
+			out = append(out, place)
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+
+	send([]string{"ru.png", "en.png"}, `["flags/ru.png","flags\\small\\en.png"]`)
+	if got := places(); got != "game/gui/flags/ru.png game/gui/flags/small/en.png" {
+		t.Errorf("paths sent apart: %s", got)
+	}
+	// a path that speaks of another file, or a list of another length, is not believed
+	send([]string{"a.png", "b.png"}, `["flags/other.png","flags/b.png"]`)
+	send([]string{"c.png"}, `["flags/c.png","flags/d.png"]`)
+	if got := places(); got != "game/gui/a.png game/gui/c.png game/gui/flags/b.png game/gui/flags/ru.png game/gui/flags/small/en.png" {
+		t.Errorf("paths that do not fit the files: %s", got)
+	}
+}
+
+// importFolder posts the import form with a folder picked whole: each file
+// comes with its path inside the folder, the folder's own name first.
+func (a *app) importFolder(c *http.Client, folder map[string]string) string {
+	a.t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("autofill", "1")
+	for name, content := range folder {
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "folder", "filename": name}))
+		h.Set("Content-Type", "application/octet-stream")
+		part, _ := mw.CreatePart(h)
+		io.WriteString(part, content)
+	}
+	mw.Close()
+	resp, err := c.Post(a.url+"/Game/import", mw.FormDataContentType(), &body)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	page, _ := io.ReadAll(resp.Body)
+	return flashOf(string(page))
+}
+
+// The tl folder of a game, picked whole: what is a translation of strings
+// becomes strings, the rest of a language's folder its attachments, and the
+// game's own language, None, is left alone.
+func TestImportWholeTLFolder(t *testing.T) {
+	a := newApp(t, nil)
+	german := strings.ReplaceAll(sampleTL, "translate russian", "translate german")
+	msg := a.importFolder(a.client, map[string]string{
+		"tl/russian/script.rpy":        sampleTL, // the strings the project has already
+		"tl/russian/ending.rpy":        endingTL, // a file new to it
+		"tl/russian/zz_hook.rpy":       patchRPY, // a script that translates no strings
+		"tl/russian/gui/main_menu.png": "PNG-menu",
+		"tl/russian/script.rpyc":       "compiled",
+		"tl/russian/gui/Thumbs.db":     "x",
+		"tl/None/common.rpym":          "translate None strings:\n\n    old \"a\"\n    new \"b\"\n",
+		"tl/None/fonts/x.ttf":          "font",
+		"tl/readme.txt":                "about the translation",
+		"tl/german/script.rpy":         german, // another language of the game
+		"tl/german/gui/main_menu.png":  "PNG-menu-de",
+		"tl/french/gui/x.png":          "x", // a folder with no translation in it
+		"tl/russian/wrong.rpy":         "translate german strings:\n\n    old \"Wrong\"\n    new \"Falsch\"\n",
+		"tl/russian/mixed.rpy":         "translate russian strings:\n\n    old \"Mixed\"\n    new \"Смешано\"\n\ntranslate russian python:\n    gui.x = 1\n",
+	})
+	for _, want := range []string{
+		"Импорт: 4 файла", "Вложения языков: добавлено 3.",
+		"папка None (2 файла)", "служебные и скомпилированные (.rpyc): 2", "файлы вне папок языков: 1",
+		"tl/french/gui/x.png — в проекте нет языка «french»",
+		"tl/russian/wrong.rpy — лежит в папке языка «russian», а переводит на «german»",
+		"В mixed.rpy рядом с переводом строк есть блоки python или style",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the message lacks %q:\n%s", want, msg)
+		}
+	}
+	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, " ") != "german russian" && strings.Join(langs, " ") != "russian german" {
+		t.Errorf("languages: %v", langs)
+	}
+	have := a.attached()
+	var got []string
+	for place := range have {
+		got = append(got, place)
+	}
+	sort.Strings(got)
+	if strings.Join(got, " ") != "game/tl/german/gui/main_menu.png game/tl/russian/gui/main_menu.png game/tl/russian/zz_hook.rpy" {
+		t.Fatalf("attached: %v", got)
+	}
+	if f := have["game/tl/russian/zz_hook.rpy"]; f.Lang != "russian" || f.Path != "zz_hook.rpy" || !a.kept(patchRPY) {
+		t.Errorf("the hook as kept: %+v", f)
+	}
+	// the strings of the new file are in, translated
+	if list := a.get("/Game/russian?file=ending.rpy"); !strings.Contains(list, "Goodbye.") || !strings.Contains(list, "Пока.") {
+		t.Errorf("the new file's strings are not in the project")
+	}
+
+	// and out it comes as it went in: the language's folder, strings and files, and no other language's
+	files, _ := a.archive("/Game/russian/export?format=full")
+	for _, name := range []string{"game/tl/russian/script.rpy", "game/tl/russian/ending.rpy", "game/tl/russian/zz_hook.rpy", "game/tl/russian/gui/main_menu.png"} {
+		if _, ok := files[name]; !ok {
+			t.Errorf("the full archive lacks %s: %s", name, names(files))
+		}
+	}
+	if all := names(files); strings.Contains(all, "german") || strings.Contains(all, "None") || strings.Contains(all, "rpyc") {
+		t.Errorf("the full archive holds: %s", all)
+	}
+	if files["game/tl/russian/zz_hook.rpy"] != patchRPY || files["game/tl/russian/gui/main_menu.png"] != "PNG-menu" {
+		t.Errorf("a language's files came out of the archive changed")
+	}
+
+	// the same folder again adds nothing twice
+	msg = a.importFolder(a.client, map[string]string{"tl/russian/zz_hook.rpy": patchRPY, "tl/russian/gui/main_menu.png": "PNG-menu-2"})
+	if !strings.Contains(msg, "Вложения языков: добавлено 0, заменено 1, уже были такими же: 1.") || len(a.attached()) != 3 {
+		t.Errorf("the folder again: %q, %d files", msg, len(a.attached()))
+	}
+	// the folder of one language will do as well
+	a.importFolder(a.client, map[string]string{"russian/gui/extra.png": "x"})
+	if _, ok := a.attached()["game/tl/russian/gui/extra.png"]; !ok {
+		t.Errorf("a language's folder picked alone: %v", a.attached())
+	}
+	// the folder of the game will not
+	msg = a.importFolder(a.client, map[string]string{"game/tl/russian/gui/more.png": "x", "game/images/bg.png": "x"})
+	if !strings.Contains(msg, "Папка game целиком не принимается") || len(a.attached()) != 4 {
+		t.Errorf("the game's folder: %q, %d files", msg, len(a.attached()))
+	}
+
+	// a translator's folder gives its strings; the files are an admin's to add
+	msg = a.importFolder(a.translator(), map[string]string{"tl/russian/ending.rpy": endingTL, "tl/russian/gui/bob.png": "x", "tl/russian/zz_bob.rpy": patchRPY})
+	if !strings.Contains(msg, "Импорт: 1 файл") || !strings.Contains(msg, "в папке 2: вложения добавляет только админ") || len(a.attached()) != 4 {
+		t.Errorf("a translator's folder: %q, %d files", msg, len(a.attached()))
+	}
+}

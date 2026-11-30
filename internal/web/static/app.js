@@ -122,6 +122,25 @@
     });
   });
 
+  // A folder picked whole. Browsers do not agree on whether a file's path
+  // inside the folder goes along with the file, so the paths are sent in a
+  // field of their own, in the order of the files.
+  document.addEventListener('submit', function (e) {
+    $$('input[type=file][webkitdirectory]', e.target).forEach(function (input) {
+      var name = input.name + '_paths';
+      var field = $('input[type=hidden][name="' + name + '"]', e.target);
+      if (!field) {
+        field = document.createElement('input');
+        field.type = 'hidden';
+        field.name = name;
+        e.target.appendChild(field);
+      }
+      field.value = JSON.stringify(Array.prototype.map.call(input.files, function (f) {
+        return f.webkitRelativePath || f.name;
+      }));
+    });
+  });
+
   // "/" focuses the search box on list pages
   document.addEventListener('keydown', function (e) {
     if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;

@@ -396,6 +396,9 @@ kbd {
 .drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
 .drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .drop b { display: block; color: var(--text); margin-bottom: 2px; }
+/* the other way to bring files in: a folder picked whole */
+.pick-folder { display: grid; gap: 5px; font-size: 13px; color: var(--text-2); }
+.pick-folder input { font-size: 12px; max-width: 100%; }
 
 .members { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 2px; }
 .members li { display: flex; align-items: center; gap: 8px; padding: 4px 0; }

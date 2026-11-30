@@ -1239,47 +1239,146 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := "/" + p.Slug
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	// a tl folder picked whole brings pictures and fonts along, hence the room
+	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
+		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(attachMaxRequest)+" за раз) или форма повреждена.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
-	files := r.MultipartForm.File["files"]
-	if len(files) == 0 {
-		setFlash(w, "err", "Сначала выберите один или несколько .rpy файлов.")
+	files, folder := r.MultipartForm.File["files"], r.MultipartForm.File["folder"]
+	if len(files)+len(folder) == 0 {
+		setFlash(w, "err", "Сначала выберите .rpy файлы или папку tl.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
+	}
+	inFolder := folderNames(r.MultipartForm, "folder")
+	for _, name := range inFolder {
+		// the folder of the whole game has thousands of files that are not the
+		// translation's, and nothing here could tell which of them are
+		if first, _, _ := strings.Cut(strings.ReplaceAll(name, `\`, "/"), "/"); strings.EqualFold(first, "game") {
+			setFlash(w, "err", "Папка game целиком не принимается: выберите папку tl внутри неё или папку одного языка в tl.")
+			http.Redirect(w, r, back, http.StatusSeeOther)
+			return
+		}
 	}
 	overwrite := r.FormValue("overwrite") == "1"
 	if overwrite && s.backupKeep > 0 {
 		// replacing translations in bulk: keep a way back to the state before it
 		s.backupIfOlder(backupBeforeBulk)
 	}
+	user := s.currentUser(r)
 
 	var total db.ImportResult
 	var problems []string
 	imported := 0
 	langs := map[string]bool{} // languages the imported files translate into
-	for _, fh := range files {
-		entries, problem := readTL(fh)
-		if problem == "" {
-			problem = reservedLanguage(fh.Filename, entries)
-		}
-		if problem != "" {
+	take := func(name string, entries []rpy.Entry) {
+		if problem := reservedLanguage(name, entries); problem != "" {
 			problems = append(problems, problem)
-			continue
+			return
 		}
-		res, err := s.db.ImportEntries(p.ID, entries, overwrite, s.currentUser(r).ID)
+		res, err := s.db.ImportEntries(p.ID, entries, overwrite, user.ID)
 		if err != nil {
-			problems = append(problems, fh.Filename+": "+err.Error())
-			continue
+			problems = append(problems, name+": "+err.Error())
+			return
 		}
 		total.Add(res)
 		imported++
 		for _, e := range entries {
 			langs[e.Lang] = true
+		}
+	}
+	for _, fh := range files {
+		entries, problem := readTL(fh)
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		take(fh.Filename, entries)
+	}
+
+	// A tl folder picked whole: every language in it but None, which is the
+	// game's own. Files of translated strings are imported like those picked
+	// one by one; the rest — a language's scripts, pictures, fonts — is what
+	// attachments are (see attach.go), and goes there at the place it has.
+	type extra struct {
+		fh                *multipart.FileHeader
+		name, lang, place string
+		data              []byte
+	}
+	var extras []extra
+	var mixed []string
+	none, junk, stray := 0, 0, 0
+	for i, fh := range folder {
+		name := inFolder[i]
+		lang, place, ok := tlPlace(name)
+		switch {
+		case !ok:
+			stray++
+			continue
+		case strings.EqualFold(lang, "None"):
+			none++
+			continue
+		case leftover(name):
+			junk++
+			continue
+		}
+		if !reLangCode.MatchString(lang) {
+			problems = append(problems, name+" — «"+lang+"» не похоже на папку языка")
+			continue
+		}
+		var data []byte
+		if isScript(place) {
+			var problem string
+			if data, problem = readUpload(fh); problem == "" && !utf8.Valid(data) {
+				problem = "не UTF-8 (файлы Ren'Py должны быть в UTF-8)"
+			}
+			if problem != "" {
+				problems = append(problems, name+" — "+problem)
+				continue
+			}
+			if entries, _ := rpy.Parse(name, data); len(entries) > 0 {
+				other := ""
+				for _, e := range entries {
+					if e.Lang != lang {
+						other = e.Lang
+					}
+				}
+				if other != "" {
+					problems = append(problems, name+" — лежит в папке языка «"+lang+"», а переводит на «"+other+"»")
+					continue
+				}
+				if reCodeBlock.Match(data) {
+					mixed = append(mixed, place)
+				}
+				take(name, entries)
+				continue
+			}
+		}
+		extras = append(extras, extra{fh, name, lang, place, data})
+	}
+	var attached attachCount
+	notAllowed := 0
+	if len(extras) > 0 && !s.isAdmin(user) {
+		notAllowed, extras = len(extras), nil // scripts are code: attachments are an admin's to add
+	}
+	if len(extras) > 0 {
+		known, _ := s.db.ListLanguages(p.ID)
+		generated := s.generatedTL(p.ID)
+		used, _, _ := s.db.AttachmentsSize(p.ID)
+		for _, x := range extras {
+			var problem string
+			place := x.place
+			if !contains(known, x.lang) {
+				problem = "в проекте нет языка «" + x.lang + "»: в его папке не нашлось файлов перевода"
+			} else if place, problem = attachPath(x.lang, "", x.place); problem == "" {
+				problem = s.storeAttachment(p, x.lang, place, x.fh, x.data, generated, &used, user.ID, &attached)
+			}
+			if problem != "" {
+				problems = append(problems, x.name+" — "+problem)
+			}
 		}
 	}
 
@@ -1317,12 +1416,47 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 			parts = append(parts, note)
 		}
 	}
+	if attached.any() {
+		note := fmt.Sprintf("Вложения языков: добавлено %d", attached.added)
+		if attached.replaced > 0 {
+			note += fmt.Sprintf(", заменено %d", attached.replaced)
+		}
+		if attached.same > 0 {
+			note += fmt.Sprintf(", уже были такими же: %d", attached.same)
+		}
+		parts = append(parts, note+".")
+	}
+	if notAllowed > 0 {
+		parts = append(parts, fmt.Sprintf("Файлов, которые не перевод строк, в папке %d: вложения добавляет только админ, они не взяты.", notAllowed))
+	}
+	if len(mixed) > 0 {
+		parts = append(parts, "В "+strings.Join(mixed, ", ")+" рядом с переводом строк есть блоки python или style: при экспорте locale собирает такой файл из строк, и эти блоки в него не попадут. Вынесите их в отдельный файл и добавьте его во вложения.")
+	}
+	var left []string
+	if none > 0 {
+		left = append(left, fmt.Sprintf("папка None (%s)", plural(none, "файл", "файла", "файлов")))
+	}
+	if junk > 0 {
+		left = append(left, fmt.Sprintf("служебные и скомпилированные (.rpyc): %d", junk))
+	}
+	if stray > 0 {
+		left = append(left, fmt.Sprintf("файлы вне папок языков: %d", stray))
+	}
+	if len(left) > 0 {
+		parts = append(parts, "Не тронуты: "+strings.Join(left, "; ")+".")
+	}
 	if len(problems) > 0 {
+		if len(problems) > 12 {
+			problems = append(problems[:12], fmt.Sprintf("и ещё %d", len(problems)-12))
+		}
 		parts = append(parts, "Пропущено: "+strings.Join(problems, "; ")+".")
 	}
 	kind := "ok"
-	if imported == 0 {
+	if imported == 0 && !attached.any() {
 		kind = "err"
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "В папке не нашлось ни файлов перевода, ни вложений.")
 	}
 	setFlash(w, kind, strings.Join(parts, " "))
 	http.Redirect(w, r, back, http.StatusSeeOther)

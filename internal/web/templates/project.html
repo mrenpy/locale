@@ -252,15 +252,19 @@
       <h3>Импорт</h3>
       <form method="post" action="/{{.Project.Slug}}/import" enctype="multipart/form-data" class="form">
         <label class="drop" data-drop>
-          <input type="file" name="files" accept=".rpy" multiple required>
+          <input type="file" name="files" accept=".rpy" multiple>
           <b data-drop-label>Выберите .rpy файлы</b>
           <span data-drop-hint>или перетащите их сюда</span>
+        </label>
+        <label class="pick-folder"><span>или папка <code>tl</code> целиком</span>
+          <input type="file" name="folder" webkitdirectory multiple>
         </label>
         <label class="check"><input type="checkbox" name="overwrite" value="1"><span>Заменять переводы, которые отличаются от файла</span></label>
         <label class="check"><input type="checkbox" name="autofill" value="1" checked><span>Подставить то, что уже известно: строки без слов и готовые переводы таких же строк</span></label>
         <button class="btn block">Импортировать</button>
       </form>
       <p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена первая галочка.</p>
+      <p class="hint">Из папки <code>tl</code> берутся все языки, кроме <code>None</code>: файлы перевода идут в строки, остальное — скрипты, картинки, шрифты языка — {{if .IsAdmin}}во <a href="{{.AttachURL}}">вложения</a>{{else}}во вложения, если импортирует админ{{end}}. Можно выбрать и папку одного языка.</p>
 
       {{if and .F.Lang .Stats.Remaining}}
       <details class="fold">

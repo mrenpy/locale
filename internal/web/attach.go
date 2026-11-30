@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -196,6 +198,28 @@ func uploadName(fh *multipart.FileHeader, withFolders bool) string {
 	return fh.Filename
 }
 
+// folderNames returns, for the files of a folder picked whole, the path each
+// has inside the folder, the folder's own name first. A browser may send the
+// path as the file's name, and may send the name alone: for that case the
+// page sends the paths in a field of its own (app.js), in the files' order.
+func folderNames(form *multipart.Form, field string) []string {
+	files := form.File[field]
+	var sent []string
+	if v := form.Value[field+"_paths"]; len(v) > 0 {
+		_ = json.Unmarshal([]byte(v[0]), &sent)
+	}
+	names := make([]string, len(files))
+	for i, fh := range files {
+		names[i] = uploadName(fh, true)
+		// taken only where it plainly speaks of this very file
+		if len(sent) == len(files) && !strings.ContainsAny(names[i], `/\`) &&
+			path.Base(strings.ReplaceAll(sent[i], `\`, "/")) == names[i] {
+			names[i] = sent[i]
+		}
+	}
+	return names
+}
+
 // generatedTL lists, in lower case, the files the server itself makes for a
 // language out of the project's strings, as paths inside game/tl/<lang>/.
 func (s *Server) generatedTL(projectID int64) map[string]bool {
@@ -293,6 +317,92 @@ func (s *Server) attachPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// attachCount is what became of the files of an upload.
+type attachCount struct{ added, replaced, same int }
+
+func (c attachCount) any() bool { return c.added+c.replaced+c.same > 0 }
+
+// readUpload reads an uploaded file whole; problem is for the user.
+func readUpload(fh *multipart.FileHeader) (data []byte, problem string) {
+	f, err := fh.Open()
+	if err != nil {
+		return nil, "не удалось прочитать"
+	}
+	defer f.Close()
+	if data, err = io.ReadAll(f); err != nil {
+		return nil, "не удалось прочитать"
+	}
+	return data, ""
+}
+
+// storeAttachment keeps an uploaded file at a place of the project (lang "")
+// or of a language, instead of what the place held. data is the content if it
+// has been read already. generated lists the files the server makes of the
+// strings, where an attachment has no business; used is how much the
+// project's files take, kept up to date here. It returns "" and counts the
+// file, or says in the user's words why the file was not taken.
+func (s *Server) storeAttachment(p *db.Project, lang, place string, fh *multipart.FileHeader, data []byte,
+	generated map[string]bool, used *int64, userID int64, count *attachCount) (problem string) {
+	switch {
+	case fh.Size > attachMaxFile:
+		return "больше " + sizeLimit(attachMaxFile)
+	case *used+fh.Size > attachMaxProject:
+		return "вложениям проекта отведено " + sizeLimit(attachMaxProject) + ", и места не осталось"
+	case lang != "" && generated[strings.ToLower(place)]:
+		return "файл с таким именем locale собирает сам из переводов строк"
+	}
+	var src io.Reader
+	if data != nil {
+		src = strings.NewReader(string(data))
+	} else {
+		f, err := fh.Open()
+		if err != nil {
+			return "не удалось прочитать"
+		}
+		defer f.Close()
+		src = f
+	}
+	hash, size, err := s.keepBlob(src)
+	if err != nil {
+		log.Printf("attachments: %v", err)
+		return "не удалось сохранить на сервере"
+	}
+	old, err := s.db.PutAttachment(p.ID, lang, place, hash, size, userID)
+	if err != nil {
+		s.dropBlob(hash)
+		return err.Error()
+	}
+	switch {
+	case old == "":
+		count.added++
+		*used += size
+	case old == hash:
+		count.same++
+	default:
+		count.replaced++
+		s.dropBlob(old)
+	}
+	return ""
+}
+
+// tlPlace reads, from the path a file has inside a folder picked whole, the
+// language it belongs to and its place in that language's folder. The folder
+// picked is tl itself, with a folder per language in it, or one language's.
+func tlPlace(name string) (lang, place string, ok bool) {
+	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) > 0 && strings.EqualFold(parts[0], "tl") {
+		parts = parts[1:]
+	}
+	if len(parts) < 2 {
+		return "", "", false // a file next to the languages' folders, not in one
+	}
+	return parts[0], strings.Join(parts[1:], "/"), true
+}
+
+// reCodeBlock finds, in a translation file, the blocks that are not strings:
+// a language's own Python and styles.
+var reCodeBlock = regexp.MustCompile(`(?m)^translate\s+\S+\s+(python|style)\b`)
+
 // attachUpload takes files into the project: all of them into one folder of
 // the project or of a language, a folder picked whole with the folders it
 // has inside. A file put where one already is replaces it.
@@ -335,88 +445,49 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := s.currentUser(r).ID
 
-	added, replaced, same, skipped := 0, 0, 0, 0
+	skipped := 0
+	var count attachCount
 	var problems []string
-	take := func(fh *multipart.FileHeader, withFolders bool) {
-		name := uploadName(fh, withFolders)
-		if withFolders && leftover(name) {
+	take := func(fh *multipart.FileHeader, name string, fromFolder bool) {
+		if fromFolder && leftover(name) {
 			skipped++
 			return
 		}
 		place, problem := attachPath(lang, r.FormValue("dir"), name)
-		switch {
-		case problem != "":
-		case fh.Size > attachMaxFile:
-			problem = "больше " + sizeLimit(attachMaxFile)
-		case used+fh.Size > attachMaxProject:
-			problem = "вложениям проекта отведено " + sizeLimit(attachMaxProject) + ", и места не осталось"
-		case generated[strings.ToLower(place)]:
-			problem = "файл с таким именем locale собирает сам из переводов строк"
+		var data []byte
+		if problem == "" && isScript(place) {
+			// a file of translated strings is not an attachment: the game would
+			// then have every one of its lines translated twice, which stops it
+			if data, problem = readUpload(fh); problem == "" {
+				if entries, _ := rpy.Parse(name, data); utf8.Valid(data) && len(entries) > 0 {
+					problem = "это файл перевода строк: такие загружаются через «Импорт» на странице проекта"
+				}
+			}
+		}
+		if problem == "" {
+			problem = s.storeAttachment(p, lang, place, fh, data, generated, &used, userID, &count)
 		}
 		if problem != "" {
 			problems = append(problems, name+" — "+problem)
-			return
-		}
-		f, err := fh.Open()
-		if err != nil {
-			problems = append(problems, name+" — не удалось прочитать")
-			return
-		}
-		defer f.Close()
-		var src io.Reader = f
-		if isScript(place) {
-			// a file of translated strings is not an attachment: the game would
-			// then have every one of its lines translated twice, which stops it
-			data, err := io.ReadAll(f)
-			if err != nil {
-				problems = append(problems, name+" — не удалось прочитать")
-				return
-			}
-			if entries, _ := rpy.Parse(name, data); utf8.Valid(data) && len(entries) > 0 {
-				problems = append(problems, name+" — это файл перевода строк: такие загружаются через «Импорт» на странице проекта")
-				return
-			}
-			src = strings.NewReader(string(data))
-		}
-		hash, size, err := s.keepBlob(src)
-		if err != nil {
-			log.Printf("attachments: %v", err)
-			problems = append(problems, name+" — не удалось сохранить на сервере")
-			return
-		}
-		old, err := s.db.PutAttachment(p.ID, lang, place, hash, size, userID)
-		if err != nil {
-			s.dropBlob(hash)
-			problems = append(problems, name+" — "+err.Error())
-			return
-		}
-		switch {
-		case old == "":
-			added++
-			used += size
-		case old == hash:
-			same++
-		default:
-			replaced++
-			s.dropBlob(old)
 		}
 	}
 	for _, fh := range picked {
-		take(fh, false)
+		take(fh, fh.Filename, false)
 	}
-	for _, fh := range folder {
-		take(fh, true)
+	inFolder := folderNames(r.MultipartForm, "folder")
+	for i, fh := range folder {
+		take(fh, inFolder[i], true)
 	}
 
 	var parts []string
-	if added > 0 {
-		parts = append(parts, "Добавлено: "+plural(added, "файл", "файла", "файлов")+" — в "+db.AttachmentDir(lang)+".")
+	if count.added > 0 {
+		parts = append(parts, "Добавлено: "+plural(count.added, "файл", "файла", "файлов")+" — в "+db.AttachmentDir(lang)+".")
 	}
-	if replaced > 0 {
-		parts = append(parts, fmt.Sprintf("Заменено: %d.", replaced))
+	if count.replaced > 0 {
+		parts = append(parts, fmt.Sprintf("Заменено: %d.", count.replaced))
 	}
-	if same > 0 {
-		parts = append(parts, fmt.Sprintf("Уже были такими же: %d.", same))
+	if count.same > 0 {
+		parts = append(parts, fmt.Sprintf("Уже были такими же: %d.", count.same))
 	}
 	if skipped > 0 {
 		parts = append(parts, fmt.Sprintf("Пропущено служебных и скомпилированных (.rpyc): %d.", skipped))
