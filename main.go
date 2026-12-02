@@ -3,12 +3,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"syscall"
+	"time"
 
 	"locale/internal/db"
 	"locale/internal/llm"
@@ -76,8 +81,46 @@ func main() {
 	}
 	srv.StartBackups(keep)
 
+	// Ctrl+C, or the service manager's stop (SIGTERM), ends the server cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	log.Printf("locale %s listening on %s (db: %s)", version, addr, dbPath)
-	log.Fatal(http.ListenAndServe(addr, srv.Handler()))
+	if err := serve(ctx, web.HTTPServer(addr, srv.Handler()), srv.Close); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("locale stopped")
+}
+
+// shutdownWait is how long requests under way get to finish once the server
+// is told to stop.
+const shutdownWait = 30 * time.Second
+
+// serve runs hs until ctx is done, then stops it in order: no new requests,
+// those under way finish (for up to shutdownWait), the server's own work —
+// backups, the model's runs — is stopped with closeWork, and serve returns,
+// so that the database is closed after all of them. An error is returned
+// only when the server could not run at all, such as a port already taken.
+func serve(ctx context.Context, hs *http.Server, closeWork func()) error {
+	failed := make(chan error, 1)
+	go func() {
+		if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			failed <- err
+		}
+	}()
+	select {
+	case err := <-failed:
+		closeWork()
+		return err
+	case <-ctx.Done():
+	}
+	log.Printf("stopping: finishing requests under way (up to %s)", shutdownWait)
+	sctx, cancel := context.WithTimeout(context.Background(), shutdownWait)
+	defer cancel()
+	if err := hs.Shutdown(sctx); err != nil {
+		log.Printf("stopping: %v", err)
+	}
+	closeWork()
+	return nil
 }
 
 // envInt reads a whole number between lo and hi from the environment; 0 if

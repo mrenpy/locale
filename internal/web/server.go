@@ -81,6 +81,15 @@ type Server struct {
 	backupKeep int // copies to keep; 0: automatic copies are off
 	backupMu   sync.Mutex
 
+	// passwords being checked or hashed, at most one per processor (limits.go)
+	hashSlots chan struct{}
+	hashWait  time.Duration
+
+	// what runs on its own, stopped and waited for by Close
+	stop      chan struct{}
+	closeOnce sync.Once
+	bg        sync.WaitGroup
+
 	// runs of the model over whole files, see translate.go
 	jobsMu        sync.Mutex
 	jobs          map[jobKey]*fileJob
@@ -148,7 +157,9 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	return &Server{
 		db: database, tmpls: tmpls, dataDir: dataDir,
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
-		backupDir:  filepath.Join(dataDir, "backups"),
+		backupDir: filepath.Join(dataDir, "backups"),
+		hashSlots: make(chan struct{}, hashSlotCount()), hashWait: hashWait,
+		stop:       make(chan struct{}),
 		jobs:       map[jobKey]*fileJob{},
 		batchLines: fileBatchLines, contextTokens: fileContextTokens,
 		jobPause: filePause, jobWaits: fileWaits,
@@ -167,12 +178,18 @@ func (s *Server) StartBackups(keep int) {
 		return
 	}
 	s.backupKeep = keep
-	go func() {
+	s.background("backup", func() {
+		tick := time.NewTicker(backupCheck)
+		defer tick.Stop()
 		for {
 			s.backupIfOlder(backupEvery)
-			time.Sleep(backupCheck)
+			select {
+			case <-s.stop:
+				return
+			case <-tick.C:
+			}
 		}
-	}()
+	})
 }
 
 // backupIfOlder makes a copy unless the newest one is younger than age. A
@@ -256,7 +273,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
 	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
 
-	return mux
+	return s.limitBodies(mux)
 }
 
 // ---------- helpers ----------
@@ -376,7 +393,8 @@ func (s *Server) pageStatus(w http.ResponseWriter, r *http.Request, code int, na
 
 // fail renders an error page.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg string) {
-	if code >= 500 {
+	// a busy server says so to many at once: that is not a fault worth a line each
+	if code >= 500 && code != http.StatusServiceUnavailable {
 		log.Printf("%s %s: %s", r.Method, r.URL.Path, msg)
 	}
 	title := "Ошибка"
@@ -385,8 +403,12 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg stri
 		title = "Нет доступа"
 	case http.StatusNotFound:
 		title = "Не найдено"
+	case http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType:
+		title = "Запрос не принят"
 	case http.StatusInternalServerError:
 		title = "Ошибка сервера"
+	case http.StatusServiceUnavailable:
+		title = "Сервер занят"
 	}
 	s.pageStatus(w, r, code, "error", map[string]any{"Title": title, "Code": code, "Message": msg})
 }
@@ -787,7 +809,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	u, err := s.db.UserByName(username)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PassHash), []byte(password)) != nil {
+	if err == nil {
+		release, ok := s.passwordSlot(w, r)
+		if !ok {
+			return
+		}
+		err = bcrypt.CompareHashAndPassword([]byte(u.PassHash), []byte(password))
+		release()
+	}
+	if err != nil {
 		setFlash(w, "err", "Неверное имя пользователя или пароль.")
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
@@ -823,12 +853,22 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		back("Пароль должен быть не короче 6 символов.")
 		return
 	}
+	// a taken name is known before the costly hashing, not after
+	if _, err := s.db.UserByName(username); err == nil {
+		back("Это имя уже занято.")
+		return
+	}
 	count, _ := s.db.CountUsers()
 	role := "pending"
 	if count == 0 {
 		role = "admin"
 	}
+	release, ok := s.passwordSlot(w, r)
+	if !ok {
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	release()
 	if err != nil {
 		back("Пароль слишком длинный.")
 		return
@@ -1244,6 +1284,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	back := "/" + p.Slug
 	// a tl folder picked whole brings pictures and fonts along, hence the room
+	allowLong(w, true) // a folder of pictures over a slow connection
 	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(attachMaxRequest)+" за раз) или форма повреждена.")
@@ -1653,6 +1694,7 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := "/" + p.Slug
+	allowLong(w, true)
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
@@ -1735,6 +1777,7 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	allowLong(w, false) // the full archive carries the attachments, up to a gigabyte
 	// Markup the game cannot read is better met here than in the game: show
 	// the lines first. The list has a button to export regardless.
 	if r.URL.Query().Get("force") != "1" {
@@ -2259,6 +2302,10 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 
 	// what the translator has typed so far, saved or not
 	draft := cleanText(r.FormValue("text"))
+	if len(draft) > maxTranslation {
+		reply(fmt.Sprintf("Набранный перевод длиннее %d КБ — модели его не отправить.", maxTranslation>>10))
+		return
+	}
 	if draft == "" {
 		if tr, err := s.db.TranslationFor(row.ID, f.Lang); err == nil {
 			draft = tr.Text
@@ -2676,6 +2723,12 @@ func (s *Server) stringSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	text := cleanText(r.FormValue("text"))
+	if len(text) > maxTranslation {
+		// every version goes into the history, and the editor compares it with the rest
+		setFlash(w, "err", fmt.Sprintf("Перевод не сохранён: он длиннее %d КБ. Строка игры столько не вмещает — проверьте, не вставилось ли лишнее.", maxTranslation>>10))
+		http.Redirect(w, r, stringURL(p.Slug, row.Num, f), http.StatusSeeOther)
+		return
+	}
 
 	action := r.FormValue("action") // save | next | approve | approve_next | unapprove
 	status := "translated"
@@ -2880,9 +2933,11 @@ func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
 		return
 	}
-	s.backupMu.Lock()
-	b, err := s.db.Backup(s.backupDir, s.backupKeep)
-	s.backupMu.Unlock()
+	b, err := func() (db.BackupFile, error) {
+		s.backupMu.Lock()
+		defer s.backupMu.Unlock() // a panic in the copy must not leave every later copy waiting
+		return s.db.Backup(s.backupDir, s.backupKeep)
+	}()
 	if err != nil {
 		log.Printf("backup: %v", err)
 		setFlash(w, "err", "Не удалось сделать копию: "+err.Error())
@@ -2909,6 +2964,7 @@ func (s *Server) backupDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	allowLong(w, false)
 	http.ServeFile(w, r, path)
 }
 
@@ -3027,21 +3083,28 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 		back("ok", "Менять нечего.")
 		return
 	}
-	hash, err := s.db.PassHashForUser(u.ID)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
-		back("err", "Текущий пароль неверен.")
-		return
-	}
 	if newPass != "" && len(newPass) < 6 {
 		back("err", "Новый пароль должен быть не короче 6 символов.")
 		return
 	}
+	release, ok := s.passwordSlot(w, r)
+	if !ok {
+		return
+	}
+	hash, err := s.db.PassHashForUser(u.ID)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
+		release()
+		back("err", "Текущий пароль неверен.")
+		return
+	}
 	var newHash []byte
 	if newPass != "" {
-		if newHash, err = bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost); err != nil {
-			back("err", "Новый пароль слишком длинный.")
-			return
-		}
+		newHash, err = bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
+	}
+	release()
+	if err != nil {
+		back("err", "Новый пароль слишком длинный.")
+		return
 	}
 
 	if username != u.Username {

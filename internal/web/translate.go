@@ -340,7 +340,9 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // runFileJob is the run itself. It ends when the file is done, when the run
 // is stopped, or when the model cannot be asked any more.
 func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
+	finished := false
 	finish := func(state, note string) {
+		finished = true
 		job.mu.Lock()
 		job.state, job.note, job.endedAt, job.left = state, note, time.Now(), len(run.pending)
 		written, skipped := job.written, job.skipped
@@ -348,6 +350,15 @@ func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
 		log.Printf("translate %s (%s): %s, %d written, %d skipped, %d left. %s", job.file, job.lang, state, written, skipped, len(run.pending), note)
 		close(job.ended)
 	}
+	// a fault in the run ends the run, not the server, and the page says so
+	defer func() {
+		if p := recover(); p != nil {
+			if !finished {
+				finish(jobFailed, "Перевод прерван ошибкой сервера; подробности в журнале. То, что модель успела перевести, сохранено.")
+			}
+			panic(p) // for background() to log, with the stack
+		}
+	}()
 	setNote := func(note string) {
 		job.mu.Lock()
 		job.note = note
@@ -599,7 +610,7 @@ func (s *Server) fileTranslateStart(w http.ResponseWriter, r *http.Request) {
 	s.jobs[jobKey{p.ID, lang}] = job
 	s.jobsMu.Unlock()
 	log.Printf("translate %s (%s): started by %s, %d lines", file, lang, u.Username, job.total)
-	go s.runFileJob(ctx, job, run)
+	s.background("translate "+file, func() { s.runFileJob(ctx, job, run) })
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
