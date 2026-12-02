@@ -93,8 +93,15 @@ type Server struct {
 
 	// how the server is reached (network.go)
 	secure         bool // over HTTPS
+	publicOrigin   string
 	trustedProxies []netip.Prefix
 	crossOrigin    *http.CrossOriginProtection
+
+	// knocking at the door (accounts.go)
+	ipLogins, netLogins, accountLogins, deviceLogins *throttle
+	ipRegistrations                                  *throttle
+	guesses                                          *guesses
+	deviceKey                                        []byte
 
 	// runs of the model over whole files, see translate.go
 	jobsMu        sync.Mutex
@@ -172,6 +179,20 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		jobPause: filePause, jobWaits: fileWaits,
 	}
 	s.crossOrigin.SetDenyHandler(http.HandlerFunc(s.crossSiteDenied))
+	// failed logins: an address may fail 20 times, an IPv6 /48 200, an
+	// account 5, and each browser known to an account 5; then they wait,
+	// longer each time, and are forgotten after a day without failing. A
+	// session ends at the 5th wrong current password in a row (guesses).
+	// Attempts to register: 10 from an address.
+	s.ipLogins = newThrottle(20, time.Minute, time.Hour, 24*time.Hour)
+	s.netLogins = newThrottle(200, time.Minute, time.Hour, 24*time.Hour)
+	s.accountLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
+	s.deviceLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
+	s.guesses = newGuesses()
+	s.ipRegistrations = newThrottle(10, 10*time.Minute, 6*time.Hour, 24*time.Hour)
+	if s.deviceKey, err = loadDeviceKey(database); err != nil {
+		return nil, fmt.Errorf("device key: %w", err)
+	}
 	return s, nil
 }
 
@@ -277,6 +298,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /admin/model-rules", s.requireAuth(http.HandlerFunc(s.modelRulesSave)))
 	mux.Handle("GET /admin/backups/{name}", s.requireAuth(http.HandlerFunc(s.backupDownload)))
 	mux.Handle("GET /admin/users", s.requireAuth(http.HandlerFunc(s.adminUsers)))
+	mux.Handle("POST /admin/registration", s.requireAuth(http.HandlerFunc(s.registrationSave)))
+	mux.Handle("POST /admin/invites", s.requireAuth(http.HandlerFunc(s.inviteCreate)))
+	mux.Handle("POST /admin/invites/{id}/revoke", s.requireAuth(http.HandlerFunc(s.inviteRevoke)))
 	mux.Handle("POST /admin/users/{id}/role", s.requireAuth(http.HandlerFunc(s.setRole)))
 	mux.Handle("POST /admin/users/{id}/delete", s.requireAuth(http.HandlerFunc(s.deleteUser)))
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
@@ -334,15 +358,21 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 type Flash struct {
 	Kind string // ok | err | toast
 	Msg  string
+	Link string // shown on a line of its own, easy to copy
 }
 
 func (s *Server) setFlash(w http.ResponseWriter, kind, msg string) {
+	s.setFlashLink(w, kind, msg, "")
+}
+
+func (s *Server) setFlashLink(w http.ResponseWriter, kind, msg, link string) {
 	// the message travels in a cookie, and Cyrillic takes six bytes a letter
 	// there: past this length browsers would drop it whole
 	if r := []rune(msg); len(r) > 600 {
 		msg = string(r[:600]) + "…"
 	}
-	http.SetCookie(w, s.cookie(s.flashCookie(), kind+"."+url.QueryEscape(msg), 60))
+	// escaped, the message has no "|" of its own
+	http.SetCookie(w, s.cookie(s.flashCookie(), kind+"."+url.QueryEscape(msg)+"|"+url.QueryEscape(link), 60))
 }
 
 func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) *Flash {
@@ -351,15 +381,17 @@ func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) *Flash {
 		return nil
 	}
 	http.SetCookie(w, s.cookie(s.flashCookie(), "", -1))
-	kind, msg, ok := strings.Cut(c.Value, ".")
+	kind, rest, ok := strings.Cut(c.Value, ".")
 	if !ok {
 		return nil
 	}
+	msg, link, _ := strings.Cut(rest, "|")
 	msg, _ = url.QueryUnescape(msg)
+	link, _ = url.QueryUnescape(link)
 	if msg == "" {
 		return nil
 	}
-	return &Flash{Kind: kind, Msg: msg}
+	return &Flash{Kind: kind, Msg: msg, Link: link}
 }
 
 // page renders a full page. It adds the common template data.
@@ -792,104 +824,19 @@ func toolURL(slug, lang, tool string) string {
 
 // ---------- auth ----------
 
-func (s *Server) startSession(w http.ResponseWriter, userID int64) error {
+// startSession logs this browser in to an account whose password was just
+// checked against passHash — if that is still its password: a new one ends
+// every session (db.ErrPasswordChanged).
+func (s *Server) startSession(w http.ResponseWriter, userID int64, passHash string) error {
 	token, err := newToken()
 	if err != nil {
 		return err
 	}
-	if err := s.db.CreateSession(token, userID, sessionTTL, s.secure); err != nil {
+	if err := s.db.OpenSession(token, userID, passHash, sessionTTL, s.secure); err != nil {
 		return err
 	}
 	http.SetCookie(w, s.cookie(s.sessionCookie(), token, int(sessionTTL.Seconds())))
 	return nil
-}
-
-func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
-	if s.sessionUser(r) != nil {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	s.page(w, r, "login", map[string]any{"Title": "Вход"})
-}
-
-func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	username := strings.TrimSpace(r.FormValue("username"))
-	password := r.FormValue("password")
-	u, err := s.db.UserByName(username)
-	if err == nil {
-		release, ok := s.passwordSlot(w, r)
-		if !ok {
-			return
-		}
-		err = bcrypt.CompareHashAndPassword([]byte(u.PassHash), []byte(password))
-		release()
-	}
-	if err != nil {
-		s.setFlash(w, "err", "Неверное имя пользователя или пароль.")
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-	if err := s.startSession(w, u.ID); err != nil {
-		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-func (s *Server) registerForm(w http.ResponseWriter, r *http.Request) {
-	if s.sessionUser(r) != nil {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	count, _ := s.db.CountUsers()
-	s.page(w, r, "register", map[string]any{"Title": "Регистрация", "First": count == 0})
-}
-
-func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	username := strings.TrimSpace(r.FormValue("username"))
-	password := r.FormValue("password")
-	back := func(msg string) {
-		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, "/register", http.StatusSeeOther)
-	}
-	if !reUsername.MatchString(username) {
-		back("Имя пользователя: 3–32 символа, только латинские буквы, цифры и _ . -")
-		return
-	}
-	if len(password) < 6 {
-		back("Пароль должен быть не короче 6 символов.")
-		return
-	}
-	// a taken name is known before the costly hashing, not after
-	if _, err := s.db.UserByName(username); err == nil {
-		back("Это имя уже занято.")
-		return
-	}
-	count, _ := s.db.CountUsers()
-	role := "pending"
-	if count == 0 {
-		role = "admin"
-	}
-	release, ok := s.passwordSlot(w, r)
-	if !ok {
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	release()
-	if err != nil {
-		back("Пароль слишком длинный.")
-		return
-	}
-	id, err := s.db.CreateUser(username, string(hash), role)
-	if err != nil {
-		back("Это имя уже занято.")
-		return
-	}
-	if err := s.startSession(w, id); err != nil {
-		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -897,11 +844,20 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		_ = s.db.DeleteSession(c.Value)
 	}
 	http.SetCookie(w, s.cookie(s.sessionCookie(), "", -1))
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	// logging out to take an invite opens it again
+	to := "/login"
+	if next := r.FormValue("next"); reInviteLink.MatchString(next) {
+		to = next
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
-	s.page(w, r, "pending", map[string]any{"Title": "Ожидание одобрения"})
+	s.page(w, r, "pending", map[string]any{
+		"Title": "Ожидание одобрения",
+		// a request nobody answers is removed; an account an admin set to wait is not
+		"Applicant": s.db.IsApplicant(s.currentUser(r).ID),
+	})
 }
 
 func newToken() (string, error) {
@@ -2997,16 +2953,25 @@ func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 	users, _ := s.db.ListUsers()
 	type row struct {
 		db.User
-		Projects []db.Project
+		Projects  []db.Project
+		RemovedAt string // when a request nobody answers goes (StartHousekeeping)
 	}
 	rows := make([]row, 0, len(users))
 	pending := 0
 	for _, u := range users {
 		projs, _ := s.db.UserProjects(u.ID)
-		rows = append(rows, row{u, projs})
+		removed := ""
+		if at, err := time.Parse(time.DateTime, u.AppliedAt); err == nil && u.Role == "pending" {
+			removed = at.Add(pendingKept).Format(time.DateTime)
+		}
+		rows = append(rows, row{u, projs, removed})
 		if u.Role == "pending" {
 			pending++
 		}
+	}
+	invites, err := s.db.OpenInvites()
+	if err != nil {
+		log.Printf("invites: %v", err)
 	}
 	s.page(w, r, "admin_users", map[string]any{
 		"Title":   "Пользователи",
@@ -3014,6 +2979,9 @@ func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 		"Users":   rows,
 		"Pending": pending,
 		"Me":      s.currentUser(r).ID,
+		"Mode":    s.registrationMode(),
+		"Invites": invites,
+		"Program": Program(),
 	})
 }
 
@@ -3028,6 +2996,17 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err != nil:
 		s.setFlash(w, "err", "Такого пользователя нет.")
+	case r.FormValue("keep") != "":
+		// "не удалять": a request kept waiting by an admin is no longer one
+		// that runs out — if it is still a request: another admin may have
+		// answered it meanwhile, and that answer stands
+		if !s.db.IsApplicant(id) {
+			s.setFlash(w, "err", fmt.Sprintf("Заявки %s уже нет — роль не изменена.", target.Username))
+		} else if err := s.db.SetUserRole(id, "pending"); err != nil {
+			s.setFlash(w, "err", err.Error())
+		} else {
+			s.setFlash(w, "ok", fmt.Sprintf("%s ждёт дальше: заявку не удалят через две недели.", target.Username))
+		}
 	case role != "admin" && role != "translator" && role != "pending":
 		s.setFlash(w, "err", "Неизвестная роль.")
 	case target.Role == role:
@@ -3069,7 +3048,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 // ---------- account ----------
 
 func (s *Server) accountForm(w http.ResponseWriter, r *http.Request) {
-	s.page(w, r, "account", map[string]any{"Title": "Аккаунт", "Section": "account"})
+	s.page(w, r, "account", map[string]any{"Title": "Аккаунт", "Section": "account", "MinPassword": minPassword})
 }
 
 func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
@@ -3090,48 +3069,83 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 		back("ok", "Менять нечего.")
 		return
 	}
-	if newPass != "" && len(newPass) < 6 {
-		back("err", "Новый пароль должен быть не короче 6 символов.")
-		return
-	}
-	release, ok := s.passwordSlot(w, r)
-	if !ok {
-		return
-	}
-	hash, err := s.db.PassHashForUser(u.ID)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(current)) != nil {
-		release()
-		back("err", "Текущий пароль неверен.")
-		return
-	}
-	var newHash []byte
 	if newPass != "" {
-		newHash, err = bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
+		if problem := PasswordProblem(newPass, username); problem != "" {
+			back("err", problem)
+			return
+		}
 	}
-	release()
-	if err != nil {
-		back("err", "Новый пароль слишком длинный.")
+	checked, problem, done := s.checkPassword(w, r, u, current)
+	if done {
+		return
+	} else if problem != "" {
+		back("err", problem)
 		return
 	}
-
+	// a new name must not be the password either
+	if newPass == "" && strings.EqualFold(current, username) {
+		back("err", "Имя пользователя не должно совпадать с паролем.")
+		return
+	}
 	if username != u.Username {
-		if err := s.db.UpdateUsername(u.ID, username); err != nil {
+		if other, err := s.db.UserByName(username); err == nil && other.ID != u.ID {
 			back("err", "Это имя уже занято.")
 			return
 		}
 	}
+	var newHash []byte
+	if newPass != "" {
+		release, ok := s.passwordSlot(w, r)
+		if !ok {
+			return
+		}
+		var err error
+		newHash, err = bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
+		release()
+		if err != nil {
+			back("err", "Новый пароль слишком длинный.")
+			return
+		}
+	}
+
+	// the password first: if another was set meanwhile, nothing changes
 	if newHash != nil {
-		if err := s.db.SetPassword(u.ID, string(newHash)); err != nil {
+		// only over the password just checked: if another was set meanwhile
+		// ("locale passwd", another browser), that one stands
+		changed, err := s.db.ChangePassword(u.ID, checked, string(newHash))
+		if err != nil {
 			s.fail(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// whoever got hold of the old password, or of a session, is out now;
-		// this browser stays logged in
+		if !changed {
+			msg := "Пароль этого аккаунта только что сменили в другом месте, поэтому новый не сохранён."
+			if username != u.Username {
+				msg = "Пароль этого аккаунта только что сменили в другом месте, поэтому ни новый пароль, ни новое имя не сохранены."
+			}
+			back("err", msg+" Если вход завершился, войдите с тем паролем.")
+			return
+		}
+		// whoever got hold of the old password, or of a session, is out now,
+		// and no browser is known to the account any more; this one stays
+		// logged in and known
 		if c, err := r.Cookie(s.sessionCookie()); err == nil {
 			if err := s.db.EndOtherSessions(u.ID, c.Value); err != nil {
 				log.Printf("account %s: ending other sessions: %v", u.Username, err)
 			}
 		}
+		s.markDevice(w, r, u.ID, string(newHash))
+	}
+	if username != u.Username {
+		if err := s.db.UpdateUsername(u.ID, username); err != nil {
+			msg := "Это имя уже занято."
+			if newHash != nil {
+				msg = "Пароль сменён, вход на других устройствах завершён. А имя уже занято — выберите другое."
+			}
+			back("err", msg)
+			return
+		}
+	}
+	if newHash != nil {
 		back("ok", "Сохранено. Вход на других устройствах завершён.")
 		return
 	}

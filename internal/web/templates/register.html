@@ -2,19 +2,49 @@
 <div class="auth">
   <div class="card">
     <h1>Регистрация</h1>
-    <p class="lead">{{if .First}}Вы первый пользователь и станете админом.{{else}}Админ должен одобрить аккаунт, прежде чем вы увидите проекты.{{end}}</p>
+    {{if .SignedIn}}
+    <p class="lead">Вы вошли как <b>{{.SignedIn}}</b>.</p>
+    {{if .Next}}
+    <p class="muted">Приглашение — для нового аккаунта. Чтобы им воспользоваться, выйдите: ссылка откроется снова.</p>
+    <form method="post" action="/logout" class="mt">
+      <input type="hidden" name="next" value="{{.Next}}">
+      <button class="btn primary block">Выйти и открыть приглашение</button>
+    </form>
+    {{else if eq .Mode "closed"}}
+    <p class="muted">По этой ссылке новый аккаунт не создать: регистрация закрыта.</p>
+    {{else}}
+    <p class="muted">Это приглашение не действует: оно уже использовано, истекло или ссылка скопирована не целиком. Если оно для кого-то нового, попросите у админа другое.</p>
+    {{end}}
+    {{else if .NoAdmin}}
+    <p class="lead">Сначала нужен админ.</p>
+    <p class="muted">Его создают на сервере, где запущен locale, — в папке с программой и с той же базой (DB), что у сервера:</p>
+    <pre class="cmd">{{.Program}} adduser -admin ИМЯ</pre>
+    {{else if eq .Mode "closed"}}
+    <p class="lead">Регистрация закрыта.</p>
+    <p class="muted">Аккаунты создаёт админ — напишите ему.</p>
+    {{else if and (eq .Mode "invite") (not .InviteValid)}}
+    <p class="lead">Регистрация — по приглашениям.</p>
+    <p class="muted">{{if .Invite}}Это приглашение не действует: оно уже использовано, истекло или ссылка скопирована не целиком. Попросите у админа новое.{{else}}Попросите у админа ссылку-приглашение и откройте её.{{end}}</p>
+    {{else}}
+    {{if and .Invite (not .InviteValid)}}<p class="muted">Приглашение по этой ссылке не действует: оно уже использовано, истекло или ссылка скопирована не целиком. Можно подать обычную заявку.</p>{{end}}
+    <p class="lead">{{if .InviteValid}}Вас пригласили: после регистрации админу останется добавить вас в проект.{{else}}Админ должен одобрить аккаунт, прежде чем вы увидите проекты.{{end}}</p>
     <form method="post" action="/register" class="form">
+      {{if .InviteValid}}<input type="hidden" name="invite" value="{{.Invite}}">{{end}}
       <label class="field">Имя пользователя
         <input class="input" name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" required autofocus>
         <small>3–32 символа: латинские буквы, цифры, _ . -</small>
       </label>
       <label class="field">Пароль
-        <input class="input" name="password" type="password" autocomplete="new-password" minlength="6" required>
-        <small>Не короче 6 символов</small>
+        <input class="input" name="password" type="password" autocomplete="new-password" minlength="{{.MinPassword}}" required>
+        <small>Не короче {{.MinPassword}} символов и не такой, как имя</small>
       </label>
+      {{/* people never see this field; bots fill it in */}}
+      <label class="trap" aria-hidden="true">Сайт <input name="website" tabindex="-1" autocomplete="off"></label>
       <button class="btn primary block">Зарегистрироваться</button>
     </form>
+    {{end}}
   </div>
-  <p class="foot">Уже есть аккаунт? <a href="/login">Войти</a></p>
+  {{if .SignedIn}}<p class="foot"><a href="/">Вернуться к проектам</a></p>
+  {{else}}<p class="foot">Уже есть аккаунт? <a href="/login">Войти</a></p>{{end}}
 </div>
 {{end}}

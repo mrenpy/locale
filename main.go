@@ -23,12 +23,25 @@ import (
 var version = "dev"
 
 func main() {
+	// under systemd the journal stamps every line itself: two dates would
+	// only get in the way, of fail2ban among others (README)
+	if stderrIsJournal() {
+		log.SetFlags(0)
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "-version", "--version", "-v":
 			fmt.Println("locale", version)
 			return
 		}
+	}
+	// a command on the server — adduser, passwd — instead of serving (cmd.go)
+	if handled, err := command(os.Args[1:], envOr("DB", "data/locale.db"), os.Stdin, os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	// how locale is reached: plain HTTP, behind an HTTPS proxy, or HTTPS of its own (listen.go)
@@ -84,13 +97,19 @@ func main() {
 		keep = n
 	}
 	srv.StartBackups(keep)
+	srv.StartHousekeeping()
 
 	// Ctrl+C, or the service manager's stop (SIGTERM), ends the server cleanly.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Printf("locale %s (db: %s)", version, dbPath)
+	absDB, _ := filepath.Abs(dbPath)
+	log.Printf("locale %s (db: %s)", version, absDB)
 	for _, note := range nc.notes {
 		log.Printf("note: %s", note)
+	}
+	if n, err := database.CountAdmins(); err == nil && n == 0 {
+		// the website cannot make one: whoever came first would be admin
+		log.Printf("note: there is no admin yet; make one on this machine with:\n\t%s", adminCommand(dbPath))
 	}
 	if err := serve(ctx, nc.listeners(srv.Handler(), dataDir), srv.Close); err != nil {
 		log.Fatal(err)

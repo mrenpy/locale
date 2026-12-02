@@ -17,6 +17,12 @@
             {{if eq .ID $.Me}}<span class="badge">вы</span>{{end}}
             {{if eq .Role "pending"}}<span class="badge st-untranslated">ждёт одобрения</span>{{end}}
           </div>
+          {{if .RemovedAt}}
+          <form method="post" action="/admin/users/{{.ID}}/role" class="applicant muted small">
+            Заявка с сайта; без ответа удалится <time datetime="{{isotime .RemovedAt}}" data-local="date">{{.RemovedAt}}</time> —
+            <input type="hidden" name="keep" value="1"><button class="linkbtn">не удалять</button>
+          </form>
+          {{end}}
         </td>
         <td>
           <form method="post" action="/admin/users/{{.ID}}/role">
@@ -46,4 +52,39 @@
   </table>
 </div>
 <p class="hint">Переводчики видят только проекты, в которые их добавили, — это делается в блоке «Переводчики» на странице проекта. Админы видят всё.</p>
+
+<section class="card card-pad mt" id="registration">
+  <h3>Регистрация</h3>
+  <form method="post" action="/admin/registration" class="reg-mode">
+    <select class="input" name="mode" data-autosubmit aria-label="Режим регистрации">
+      <option value="invite" {{if eq .Mode "invite"}}selected{{end}}>По приглашениям</option>
+      <option value="open" {{if eq .Mode "open"}}selected{{end}}>Открыта, с одобрением админа</option>
+      <option value="closed" {{if eq .Mode "closed"}}selected{{end}}>Закрыта</option>
+    </select>
+  </form>
+  <p class="muted small">{{if eq .Mode "invite"}}Зарегистрироваться можно только по ссылке-приглашению. Она действует 7 дней, для одного человека, и пускает его сразу переводчиком — останется добавить его в проект.
+    {{else if eq .Mode "open"}}Зарегистрироваться может любой, кто откроет сайт; вы одобряете каждого, назначая роль. Заявок разом — не больше 20, и те, на которые никто не ответил, удаляются через две недели (тех, кого вы сами перевели в «ожидает» или оставили ждать, это не касается). Кто пришёл по приглашению, становится переводчиком сразу. В интернете лучше приглашения.
+    {{else}}Новых аккаунтов нет. Создать пользователя можно на сервере: <code>{{.Program}} adduser ИМЯ</code>.{{end}}</p>
+  {{if ne .Mode "closed"}}
+  <form method="post" action="/admin/invites" class="invite-new"><button class="btn">Создать приглашение</button></form>
+  {{if .Invites}}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>Приглашение</th><th>Создал</th><th>Действует до</th><th></th></tr></thead>
+      <tbody>
+      {{range .Invites}}
+        <tr>
+          <td class="muted small">№ {{.ID}} · <time datetime="{{isotime .CreatedAt}}" data-local>{{.CreatedAt}} UTC</time></td>
+          <td>{{if .CreatedBy}}{{.CreatedBy}}{{else}}<span class="faint">—</span>{{end}}</td>
+          <td class="muted small nowrap"><time datetime="{{.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}" data-local>{{.ExpiresAt.UTC.Format "2006-01-02 15:04"}} UTC</time></td>
+          <td class="right"><form method="post" action="/admin/invites/{{.ID}}/revoke"><button class="linkbtn">отозвать</button></form></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">Ссылку показывают один раз, при создании: хранится только её отпечаток. Потеряли ссылку — отзовите приглашение и создайте новое.</p>
+  {{end}}
+  {{end}}
+</section>
 {{end}}

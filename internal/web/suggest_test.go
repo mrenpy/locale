@@ -15,6 +15,8 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"locale/internal/db"
 	"locale/internal/llm"
 )
@@ -65,7 +67,12 @@ func newApp(t *testing.T, suggester llm.Suggester) *app {
 	jar, _ := cookiejar.New(nil)
 	a := &app{t: t, url: ts.URL, client: &http.Client{Jar: jar}, db: database, dataDir: dataDir, srv: srv}
 
-	a.post("/register", url.Values{"username": {"ann"}, "password": {"test-pass"}})
+	// the first admin is made on the server, as "locale adduser -admin" does
+	hash, _ := bcrypt.GenerateFromPassword([]byte("test-pass"), bcrypt.MinCost)
+	if _, err := database.CreateUser("ann", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	a.post("/login", url.Values{"username": {"ann"}, "password": {"test-pass"}})
 	a.post("/new", url.Values{"name": {"Game"}})
 	a.upload(a.client, "/Game/import", map[string]string{"script.rpy": sampleTL})
 	return a

@@ -19,10 +19,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
+	"locale/internal/db"
 	"locale/internal/web"
 )
 
@@ -152,9 +156,13 @@ func TestNetworkSettings(t *testing.T) {
 	if err != nil || !c.web.Secure || c.web.PublicOrigin != "https://locale.example.com" || len(c.web.TrustedProxies) != 2 || len(c.notes) != 0 {
 		t.Errorf("behind a proxy: %+v, %v", c, err)
 	}
-	// ...and what is easy to forget there
-	c, _ = netConfigFrom(env(map[string]string{"PUBLIC_URL": "https://locale.example.com"}))
-	if len(c.notes) != 2 || !strings.Contains(c.notes[0], "ADDR=127.0.0.1:8080") || !strings.Contains(c.notes[1], "TRUSTED_PROXIES") {
+	// ...and what is easy to forget there: without TRUSTED_PROXIES every
+	// request would seem to come from the proxy, so locale does not start
+	if _, err := netConfigFrom(env(map[string]string{"ADDR": "127.0.0.1:8080", "PUBLIC_URL": "https://locale.example.com"})); err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
+		t.Errorf("an HTTPS proxy with no TRUSTED_PROXIES: %v", err)
+	}
+	c, _ = netConfigFrom(env(map[string]string{"PUBLIC_URL": "https://locale.example.com", "TRUSTED_PROXIES": "127.0.0.1"}))
+	if len(c.notes) != 1 || !strings.Contains(c.notes[0], "ADDR=127.0.0.1:8080") {
 		t.Errorf("notes for a half set up proxy: %q", c.notes)
 	}
 	for _, url := range []string{"", "http://locale.lan"} {
@@ -348,5 +356,115 @@ func TestFailedHandshakesLogQuietly(t *testing.T) {
 	l.Printf("http: TLS handshake error from 198.51.100.9:5000: EOF")
 	if !strings.Contains(out.String(), "(and 4 more since the last such line)") {
 		t.Errorf("logged:\n%s", out.String())
+	}
+}
+
+// The first admin is made on the server, and a lost password is replaced
+// there too.
+func TestAccountCommands(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data", "locale.db")
+	run := func(input string, args ...string) (string, error) {
+		var out bytes.Buffer
+		handled, err := command(args, dbPath, strings.NewReader(input), &out)
+		if !handled {
+			t.Fatalf("%v is not a command", args)
+		}
+		return out.String(), err
+	}
+
+	// the first account is an admin: without one nobody manages the site
+	if out, err := run("long-enough\n", "adduser", "bob"); err == nil || !strings.Contains(err.Error(), "нет админа") || !strings.Contains(out, "создана новая") {
+		t.Fatalf("a translator first: %v\n%s", err, out)
+	}
+	// -admin before the name or after it
+	out, err := run("long-enough\n", "adduser", "ann", "-admin")
+	if err != nil || !strings.Contains(out, "Создан пользователь ann (админ)") || !strings.Contains(out, "locale.db") || strings.Contains(out, "создана новая") {
+		t.Fatalf("adduser -admin: %v\n%s", err, out)
+	}
+	if _, err := run("other-pass\n", "adduser", "bob"); err != nil {
+		t.Fatalf("adduser: %v", err)
+	}
+	d, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ann, _ := d.UserByName("ann")
+	bob, _ := d.UserByName("bob")
+	if ann.Role != "admin" || bob.Role != "translator" || bcrypt.CompareHashAndPassword([]byte(ann.PassHash), []byte("long-enough")) != nil {
+		t.Errorf("made: %+v %+v", ann, bob)
+	}
+	d.CreateSession("ann-session", ann.ID, time.Hour, true)
+	d.Close()
+
+	for _, c := range []struct {
+		input string
+		args  []string
+		want  string
+	}{
+		{"long-enough\n", []string{"adduser", "ann"}, "уже есть"},
+		{"short\n", []string{"adduser", "carol"}, "не короче 8"},
+		{"carol-pass\n", []string{"adduser", "carol pass"}, "латинские буквы"},
+		{"Carol\n", []string{"adduser", "-admin"}, "укажите одно имя"},
+		{"carol-pass\n", []string{"adduser", "carol", "dave"}, "укажите одно имя"},
+		{"carol-pass\n", []string{"adduser", "-root", "carol"}, "неизвестный флаг"},
+		// bytes that are not text: the input was mangled on the way
+		{"\xd0\xbf\xd0\xb0\xff\xfe\xd1\x8c12345\n", []string{"adduser", "carol"}, "искажённым"},
+		{"new-pass-1\n", []string{"passwd", "nobody"}, "нет"},
+		{"", []string{"frobnicate"}, "неизвестная команда"},
+	} {
+		if _, err := run(c.input, c.args...); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: %v", c.args, err)
+		}
+	}
+
+	// Windows PowerShell 5.1 pipes letters it has no code for as "?"
+	if runtime.GOOS == "windows" {
+		if _, err := run("??????123\r\n", "passwd", "ann"); err == nil || !strings.Contains(err.Error(), "«?»") {
+			t.Errorf("a password of question marks from a pipe on Windows: %v", err)
+		}
+	}
+	// a name that begins with "-" comes after "--"
+	if _, err := run("dash-pass-1\n", "adduser", "--", "-dash"); err != nil {
+		t.Errorf("adduser -- -dash: %v", err)
+	}
+	if _, err := run("dash-pass-2\n", "passwd", "--", "-dash"); err != nil {
+		t.Errorf("passwd -- -dash: %v", err)
+	}
+	// a new password, and the old sessions end; the byte order marks
+	// PowerShell puts before piped text are not part of it
+	if out, err := run("\uFEFF\uFEFFnew-pass-1\r\n", "passwd", "ANN"); err != nil || !strings.Contains(out, "Пароль пользователя ann изменён") {
+		t.Fatalf("passwd: %v\n%s", err, out)
+	}
+	d, _ = db.Open(dbPath)
+	defer d.Close()
+	ann, _ = d.UserByName("ann")
+	if bcrypt.CompareHashAndPassword([]byte(ann.PassHash), []byte("new-pass-1")) != nil {
+		t.Errorf("the new password does not work")
+	}
+	if _, err := d.UserBySession("ann-session"); err == nil {
+		t.Errorf("a session outlived the new password")
+	}
+
+	// no arguments: the server
+	if handled, _ := command(nil, dbPath, strings.NewReader(""), io.Discard); handled {
+		t.Errorf("no arguments is a command")
+	}
+
+	// the command the server's log gives for the first admin names this
+	// program and the database by their full paths
+	abs, _ := filepath.Abs(filepath.Join("data", "locale.db"))
+	cmd := adminCommand(filepath.Join("data", "locale.db"))
+	if !strings.Contains(cmd, "adduser -admin NAME") || !strings.Contains(cmd, abs) {
+		t.Errorf("the command for the first admin: %s", cmd)
+	}
+	if runtime.GOOS == "windows" && (!strings.Contains(cmd, "PowerShell: ") || !strings.Contains(cmd, `cmd.exe:    set "DB=`+abs+`"`)) {
+		t.Errorf("the command on Windows, for both shells: %s", cmd)
+	}
+	// every quote PowerShell knows is doubled in a quoted path
+	if q := psQuote(`C:\O’Brien's ‘dir’`); q != `'C:\O’’Brien''s ‘‘dir’’'` {
+		t.Errorf("quoted for PowerShell: %s", q)
+	}
+	if q := shQuote("/opt/it's here"); q != `'/opt/it'\''s here'` {
+		t.Errorf("quoted for a shell: %s", q)
 	}
 }

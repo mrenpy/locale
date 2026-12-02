@@ -109,9 +109,12 @@ func netConfigFrom(getenv func(string) string) (netConfig, error) {
 	case !c.web.Secure && !local:
 		c.notes = append(c.notes, fmt.Sprintf("serving plain HTTP on %s: fine on a home or office network; on the internet use HTTPS (README, «HTTPS»)", c.addr))
 	}
+	if c.web.Secure && len(proxies) == 0 {
+		// every request would seem to come from the proxy: one failed-login
+		// count for the whole internet, and nobody's address in the log
+		return c, errors.New("PUBLIC_URL is https, so a proxy serves HTTPS in front of locale: set TRUSTED_PROXIES to its address (127.0.0.1,::1 for one on this machine), or every request will seem to come from it")
+	}
 	switch {
-	case c.web.Secure && len(proxies) == 0:
-		c.notes = append(c.notes, "PUBLIC_URL is https, so a proxy serves HTTPS in front of locale: set TRUSTED_PROXIES to its address (127.0.0.1,::1 for one on this machine), or every request will seem to come from it")
 	case !c.web.Secure && len(proxies) > 0:
 		c.notes = append(c.notes, "TRUSTED_PROXIES names a proxy, but PUBLIC_URL does not start with https://: if the proxy serves HTTPS, set PUBLIC_URL=https://…, or the login cookie is also sent over plain HTTP; if it passes a Host of its own, set PUBLIC_URL anyway, or forms will be refused as sent from another site")
 	}
@@ -192,7 +195,7 @@ func (c netConfig) listeners(h http.Handler, dataDir string) []listener {
 	https.TLSConfig = m.TLSConfig() // also answers Let's Encrypt's check on the HTTPS port itself
 	// scanners open TLS connections all day without finishing them: a line
 	// a minute about it is enough
-	https.ErrorLog = log.New(&quietHandshakes{}, "", log.LstdFlags)
+	https.ErrorLog = log.New(&quietHandshakes{}, "", log.Flags())
 	ls := []listener{{name: "https", hs: https, tls: true, ready: func(ctx context.Context) { c.watchCertificates(ctx, m) }}}
 	if c.httpAddr != "off" { // HTTP_ADDR=off when port 80 is someone else's
 		// answers Let's Encrypt, sends the rest to the public address

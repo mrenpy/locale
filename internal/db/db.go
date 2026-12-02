@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -167,6 +168,15 @@ CREATE TABLE IF NOT EXISTS attachments(
   UNIQUE(project_id, language, path_key)
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(hash);
+CREATE TABLE IF NOT EXISTS invites(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at INTEGER NOT NULL,
+  used_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  used_at TEXT
+);
 `); err != nil {
 		return err
 	}
@@ -192,6 +202,9 @@ CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(hash);
 		// a session opened over HTTPS; the others went over plain HTTP (see EndPlainSessions)
 		{"sessions", "secure", "INTEGER NOT NULL DEFAULT 0"},
 		{"translations", "machine", "INTEGER NOT NULL DEFAULT 0"},
+		// when someone asked through the website to be let in; cleared once
+		// an admin sets the role (see CreateApplicant)
+		{"users", "applied_at", "TEXT"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err
@@ -258,6 +271,7 @@ type User struct {
 	PassHash  string
 	Role      string // pending | translator | admin
 	CreatedAt string
+	AppliedAt string // when they asked to be let in, if they wait for an answer; "" otherwise (ListUsers only)
 }
 
 func (d *DB) CountUsers() (int, error) {
@@ -300,8 +314,11 @@ func (d *DB) UserByID(id int64) (*User, error) {
 	return &u, err
 }
 
+// SetUserRole gives a user a role. It is an admin's answer to whoever asked
+// to be let in, whichever it is: an account set to wait by an admin is not
+// a request any more, and is never removed for waiting.
 func (d *DB) SetUserRole(id int64, role string) error {
-	_, err := d.Exec(`UPDATE users SET role = ? WHERE id = ?`, role, id)
+	_, err := d.Exec(`UPDATE users SET role = ?, applied_at = NULL WHERE id = ?`, role, id)
 	return err
 }
 
@@ -327,8 +344,22 @@ func (d *DB) UserProjects(userID int64) ([]Project, error) {
 		WHERE m.user_id = ? ORDER BY p.name`, userID)
 }
 
+// ListUsers lists every account, with when it asked to be let in.
 func (d *DB) ListUsers() ([]User, error) {
-	return d.users(`SELECT id, username, role, created_at FROM users ORDER BY id`)
+	rows, err := d.Query(`SELECT id, username, role, created_at, COALESCE(applied_at, '') FROM users ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &u.AppliedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) users(query string, args ...any) ([]User, error) {
@@ -346,6 +377,42 @@ func (d *DB) users(query string, args ...any) ([]User, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// ErrPasswordChanged is returned when an account's password changed while
+// it was being checked.
+var ErrPasswordChanged = errors.New("the password changed meanwhile")
+
+// OpenSession opens a session for a user whose password was just checked
+// against passHash — if that is still the password. A new password ends
+// every session (EndOtherSessions), also from another process ("locale
+// passwd"); a login checked against the old one in the meantime must not
+// open a session after that.
+func (d *DB) OpenSession(token string, userID int64, passHash string, ttl time.Duration, secure bool) error {
+	d.DeleteExpiredSessions()
+	res, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure)
+		SELECT ?, id, ?, ? FROM users WHERE id = ? AND pass_hash = ?`,
+		token, time.Now().Add(ttl).Unix(), secure, userID, passHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrPasswordChanged
+	}
+	return nil
+}
+
+// ChangePassword sets a new password if the old one is still oldHash, and
+// says whether it did: someone may have set another meanwhile.
+func (d *DB) ChangePassword(id int64, oldHash, newHash string) (bool, error) {
+	res, err := d.Exec(`UPDATE users SET pass_hash = ? WHERE id = ? AND pass_hash = ?`, newHash, id, oldHash)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // CreateSession opens a session; secure says it was opened over HTTPS.

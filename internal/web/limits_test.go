@@ -123,9 +123,10 @@ func TestPasswordWorkIsBounded(t *testing.T) {
 		t.Errorf("a password change while busy: HTTP %d", code)
 	}
 
-	// what needs no hashing is answered at once
-	if code, to, _ := a.fetch(anonymous(), "POST", "/login", url.Values{"username": {"nobody"}, "password": {"x"}}); code != http.StatusSeeOther || to != "/login" {
-		t.Errorf("an unknown name while busy: HTTP %d to %q", code, to)
+	// a name nobody has is checked all the same: how long it takes must not
+	// tell which names exist
+	if code, _, _ := a.fetch(anonymous(), "POST", "/login", url.Values{"username": {"nobody"}, "password": {"x"}}); code != http.StatusServiceUnavailable {
+		t.Errorf("an unknown name while busy: HTTP %d", code)
 	}
 	c := anonymous()
 	a.fetch(c, "POST", "/register", url.Values{"username": {"ANN"}, "password": {"test-pass"}})

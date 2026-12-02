@@ -56,6 +56,7 @@ func (s *Server) SetNetwork(n Network) error {
 		}
 	}
 	s.secure = n.Secure
+	s.publicOrigin = n.PublicOrigin
 	s.trustedProxies = n.TrustedProxies
 	return nil
 }

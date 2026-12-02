@@ -43,7 +43,7 @@
 <main class="container{{if .Narrow}} narrow{{end}}">
 {{with .Flash}}
   {{if eq .Kind "toast"}}<div class="toast" role="status">{{.Msg}}</div>
-  {{else}}<div class="alert {{.Kind}}" role="status"><span>{{.Msg}}</span><button type="button" class="alert-close" aria-label="Закрыть">×</button></div>{{end}}
+  {{else}}<div class="alert {{.Kind}}" role="status"><span>{{.Msg}}{{with .Link}}<code class="flash-link">{{.}}</code>{{end}}</span><button type="button" class="alert-close" aria-label="Закрыть">×</button></div>{{end}}
 {{end}}
 {{template "content" .}}
 </main>

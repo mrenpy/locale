@@ -6,8 +6,8 @@
     <form method="post" action="/account" class="form">
       <label class="field">Имя пользователя <input class="input" name="username" value="{{.User.Username}}" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" required></label>
       <label class="field">Новый пароль
-        <input class="input" name="new_password" type="password" autocomplete="new-password" minlength="6">
-        <small>Оставьте пустым, чтобы не менять</small>
+        <input class="input" name="new_password" type="password" autocomplete="new-password" minlength="{{.MinPassword}}">
+        <small>Оставьте пустым, чтобы не менять. Новый — не короче {{.MinPassword}} символов и не такой, как имя. Со сменой пароля вход на других устройствах завершится.</small>
       </label>
       <label class="field">Текущий пароль
         <input class="input" name="current_password" type="password" autocomplete="current-password" required>
