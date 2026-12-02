@@ -1,6 +1,9 @@
 {{define "content"}}
 <div class="page-head">
-  <h1>Сервер</h1>
+  <div>
+    <h1>Сервер</h1>
+    {{if .Version}}<p class="muted small">locale {{.Version}}</p>{{end}}
+  </div>
 </div>
 
 <div class="server-grid">

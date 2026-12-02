@@ -72,6 +72,7 @@ type Server struct {
 	db      *db.DB
 	tmpls   map[string]*template.Template
 	dataDir string
+	version string // the release the program was built as, "dev" from source
 
 	llm      llm.Suggester // nil: machine suggestions are off
 	llmSlots chan struct{} // limits concurrent requests to the model
@@ -153,6 +154,9 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		jobPause: filePause, jobWaits: fileWaits,
 	}, nil
 }
+
+// SetVersion says which release the program is, for the Server page.
+func (s *Server) SetVersion(v string) { s.version = v }
 
 // StartBackups makes the server keep copies of the database next to it, in
 // backups/: one right away if the newest is older than a day, then about one
@@ -2847,6 +2851,7 @@ func (s *Server) adminServer(w http.ResponseWriter, r *http.Request) {
 		"Model":     model,
 		"Rules":     s.modelRules(),
 		"RulesMax":  maxModelRules,
+		"Version":   s.version,
 	})
 }
 

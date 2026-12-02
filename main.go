@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -14,7 +15,20 @@ import (
 	"locale/internal/web"
 )
 
+// version is the release this program was built as. The release workflow
+// sets it from the tag (-ldflags "-X main.version=v0.1.0"); a build from the
+// source as it is says "dev".
+var version = "dev"
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-version", "--version", "-v":
+			fmt.Println("locale", version)
+			return
+		}
+	}
+
 	addr := envOr("ADDR", ":8080")
 	dbPath := envOr("DB", "data/locale.db")
 
@@ -44,6 +58,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("server init: %v", err)
 	}
+	srv.SetVersion(version)
 
 	// How a whole file is given to the model: lines per request, and about
 	// how many tokens of the file go along as context. Unset keeps the defaults.
@@ -61,7 +76,7 @@ func main() {
 	}
 	srv.StartBackups(keep)
 
-	log.Printf("locale listening on %s (db: %s)", addr, dbPath)
+	log.Printf("locale %s listening on %s (db: %s)", version, addr, dbPath)
 	log.Fatal(http.ListenAndServe(addr, srv.Handler()))
 }
 
