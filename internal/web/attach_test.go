@@ -474,9 +474,9 @@ func TestImportWholeTLFolder(t *testing.T) {
 		t.Errorf("the game's folder: %q, %d files", msg, len(a.attached()))
 	}
 
-	// a translator's folder gives its strings; the files are an admin's to add
+	// a translator's folder gives translations; the files are an admin's to add
 	msg = a.importFolder(a.translator(), map[string]string{"tl/russian/ending.rpy": endingTL, "tl/russian/gui/bob.png": "x", "tl/russian/zz_bob.rpy": patchRPY})
-	if !strings.Contains(msg, "Импорт: 1 файл") || !strings.Contains(msg, "в папке 2: вложения добавляет только админ") || len(a.attached()) != 4 {
+	if !strings.Contains(msg, "Импорт переводов: 1 файл") || !strings.Contains(msg, "в папке 2: вложения добавляет только админ") || len(a.attached()) != 4 {
 		t.Errorf("a translator's folder: %q, %d files", msg, len(a.attached()))
 	}
 }

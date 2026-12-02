@@ -955,7 +955,19 @@ type ImportResult struct {
 	TrUpdated    int // translations replaced (overwrite mode)
 	TrKept       int // file had a different translation, the stored one was kept
 	Untranslated int // entries whose translation is missing, empty or a copy of the source
+
+	// What ImportTranslations leaves out. Unknown and Differs count only
+	// entries that carry a translation; the rest are Untranslated.
+	Unknown      int      // translations of strings the project does not have
+	Differs      int      // translations of dialogue whose original in the file is not the project's
+	Around       int      // dialogue whose speaker, or what stands around it, differs from the project's
+	NoLanguage   []string // languages the project does not have: the first few
+	MoreLanguage bool     // and there were more than NoLanguage names
 }
+
+// noLanguageShown is how many missing languages are named: a file may name
+// any number of them, and the list is only for a message.
+const noLanguageShown = 10
 
 func (r *ImportResult) Add(o ImportResult) {
 	r.New += o.New
@@ -964,6 +976,26 @@ func (r *ImportResult) Add(o ImportResult) {
 	r.TrUpdated += o.TrUpdated
 	r.TrKept += o.TrKept
 	r.Untranslated += o.Untranslated
+	r.Unknown += o.Unknown
+	r.Differs += o.Differs
+	r.Around += o.Around
+	for _, l := range o.NoLanguage {
+		r.noLanguage(l)
+	}
+	r.MoreLanguage = r.MoreLanguage || o.MoreLanguage
+}
+
+func (r *ImportResult) noLanguage(lang string) {
+	for _, l := range r.NoLanguage {
+		if l == lang {
+			return
+		}
+	}
+	if len(r.NoLanguage) >= noLanguageShown {
+		r.MoreLanguage = true
+		return
+	}
+	r.NoLanguage = append(r.NoLanguage, lang)
 }
 
 // upsertString finds the source string an entry belongs to — by renpy_id for
@@ -1219,51 +1251,146 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 		} else {
 			res.Existing++
 		}
-
-		if !e.HasTarget {
-			res.Untranslated++
-			continue
-		}
-		var curText string
-		if err := tx.QueryRow(`SELECT text FROM translations WHERE string_id = ? AND language = ?`, id, e.Lang).Scan(&curText); err != nil && err != sql.ErrNoRows {
+		if err := importTranslation(tx, id, e, overwrite, userID, &res); err != nil {
 			return res, err
-		}
-		genuine := e.Target != "" && (e.Target != e.Source || !rpy.HasWords(e.Source))
-		const upsert = `INSERT INTO translations(string_id, language, text, status, qa, updated_at)
-			VALUES(?,?,?,'translated',?,datetime('now'))
-			ON CONFLICT(string_id, language) DO UPDATE SET
-				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
-				updated_by = NULL, updated_at = excluded.updated_at`
-		store := func() error {
-			if _, err := tx.Exec(upsert, id, e.Lang, e.Target, qa.Verdict(e.Source, e.Target)); err != nil {
-				return err
-			}
-			return addHistory(tx, id, e.Lang, e.Target, "translated", userID, SourceImport)
-		}
-		switch {
-		case curText != "":
-			switch {
-			case curText == e.Target || !genuine:
-				// nothing to do: same text, or the file only has a placeholder
-			case overwrite:
-				if err := store(); err != nil {
-					return res, err
-				}
-				res.TrUpdated++
-			default:
-				res.TrKept++
-			}
-		case genuine:
-			if err := store(); err != nil {
-				return res, err
-			}
-			res.TrAdded++
-		default:
-			// an empty line or a copy of the original: a template, not a translation
-			res.Untranslated++
 		}
 	}
 	return res, tx.Commit()
+}
+
+// ImportTranslations brings in what a file translates for strings the
+// project has, into languages it has — and nothing else: no new strings or
+// languages, and no change to a string's original, speaker or the
+// statements around it. Those go into the game as code, so only an admin
+// changes them (ImportEntries, SyncSources); this is the import of everyone
+// else. A line of dialogue whose original in the file differs from the
+// project's is left out: its translation was made for other words.
+func (d *DB) ImportTranslations(projectID int64, entries []rpy.Entry, overwrite bool, userID int64) (ImportResult, error) {
+	var res ImportResult
+	tx, err := d.Begin()
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+
+	langs := map[string]bool{}
+	rows, err := tx.Query(`SELECT code FROM languages WHERE project_id = ?`, projectID)
+	if err != nil {
+		return res, err
+	}
+	for rows.Next() {
+		var code string
+		if err := rows.Scan(&code); err != nil {
+			rows.Close()
+			return res, err
+		}
+		langs[code] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+
+	for _, e := range entries {
+		if !langs[e.Lang] {
+			res.noLanguage(e.Lang)
+			continue
+		}
+		var id int64
+		var source, speaker, flags, pre string
+		if e.Kind == rpy.KindDialog {
+			err = tx.QueryRow(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'dialog' AND renpy_id = ?`,
+				projectID, e.RenpyID).Scan(&id, &source, &speaker, &flags, &pre)
+		} else {
+			err = tx.QueryRow(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'strings' AND renpy_id = '' AND source_text = ?`,
+				projectID, e.Source).Scan(&id, &source, &speaker, &flags, &pre)
+		}
+		// a line with nothing translated in it — Ren'Py's template — is not
+		// a translation left out
+		lost := func(n *int) {
+			if carriesTranslation(e) {
+				*n++
+			} else {
+				res.Untranslated++
+			}
+		}
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			lost(&res.Unknown)
+			continue
+		case err != nil:
+			return res, err
+		case source != e.Source:
+			lost(&res.Differs)
+			continue
+		}
+		if e.Kind == rpy.KindDialog && (e.Speaker != speaker || e.SayFlags != flags || e.Pre != pre) {
+			res.Around++ // the translation is taken; the rest stays as the project has it
+		}
+		res.Existing++
+		if err := importTranslation(tx, id, e, overwrite, userID, &res); err != nil {
+			return res, err
+		}
+	}
+	return res, tx.Commit()
+}
+
+// carriesTranslation says whether an entry of a file has a translation in
+// it: Ren'Py's templates leave lines empty, or copy the original, where
+// nothing is translated yet — a copy is a translation only of a line
+// without words.
+func carriesTranslation(e rpy.Entry) bool {
+	return e.HasTarget && e.Target != "" && (e.Target != e.Source || !rpy.HasWords(e.Source))
+}
+
+// importTranslation stores what an entry of a file translates string id
+// into, if it is a translation: a file of Ren'Py's own making has empty
+// lines and copies of the original where nothing is translated yet. A
+// translation the project has already is replaced only with overwrite.
+func importTranslation(tx *sql.Tx, id int64, e rpy.Entry, overwrite bool, userID int64, res *ImportResult) error {
+	if !e.HasTarget {
+		res.Untranslated++
+		return nil
+	}
+	var curText string
+	if err := tx.QueryRow(`SELECT text FROM translations WHERE string_id = ? AND language = ?`, id, e.Lang).Scan(&curText); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	genuine := carriesTranslation(e)
+	const upsert = `INSERT INTO translations(string_id, language, text, status, qa, updated_at)
+		VALUES(?,?,?,'translated',?,datetime('now'))
+		ON CONFLICT(string_id, language) DO UPDATE SET
+			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
+			updated_by = NULL, updated_at = excluded.updated_at`
+	store := func() error {
+		if _, err := tx.Exec(upsert, id, e.Lang, e.Target, qa.Verdict(e.Source, e.Target)); err != nil {
+			return err
+		}
+		return addHistory(tx, id, e.Lang, e.Target, "translated", userID, SourceImport)
+	}
+	switch {
+	case curText != "":
+		switch {
+		case curText == e.Target || !genuine:
+			// nothing to do: same text, or the file only has a placeholder
+		case overwrite:
+			if err := store(); err != nil {
+				return err
+			}
+			res.TrUpdated++
+		default:
+			res.TrKept++
+		}
+	case genuine:
+		if err := store(); err != nil {
+			return err
+		}
+		res.TrAdded++
+	default:
+		// an empty line or a copy of the original: a template, not a translation
+		res.Untranslated++
+	}
+	return nil
 }
 
 // SetTranslation stores a translation made by a person — typed in the editor

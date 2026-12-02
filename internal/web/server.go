@@ -1277,6 +1277,14 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		s.backupIfOlder(backupBeforeBulk)
 	}
 	user := s.currentUser(r)
+	// An admin's import brings the strings themselves: new ones, and what an
+	// original says, who says it and the statements around it — all of which
+	// go into the game as code. Anyone else's brings translations of the
+	// strings the project has, and nothing more.
+	importer := s.db.ImportTranslations
+	if s.isAdmin(user) {
+		importer = s.db.ImportEntries
+	}
 
 	var total db.ImportResult
 	var problems []string
@@ -1287,7 +1295,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 			problems = append(problems, problem)
 			return
 		}
-		res, err := s.db.ImportEntries(p.ID, entries, overwrite, user.ID)
+		res, err := importer(p.ID, entries, overwrite, user.ID)
 		if err != nil {
 			problems = append(problems, name+": "+err.Error())
 			return
@@ -1391,7 +1399,15 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// what needs no translator is filled in at once: lines without words, and
-	// strings this server has translated before (see db.AutoFill)
+	// strings this server has translated before (see db.AutoFill) — in the
+	// languages the project has
+	if known, err := s.db.ListLanguages(p.ID); err == nil {
+		for lang := range langs {
+			if !contains(known, lang) {
+				delete(langs, lang)
+			}
+		}
+	}
 	var filled db.AutoFillResult
 	if r.FormValue("autofill") == "1" {
 		for lang := range langs {
@@ -1405,10 +1421,16 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var parts []string
-	if imported > 0 {
+	if imported > 0 && s.isAdmin(user) {
 		parts = append(parts, fmt.Sprintf("Импорт: %s, %s (новых: %d).",
 			plural(imported, "файл", "файла", "файлов"),
 			plural(total.New+total.Existing, "строка", "строки", "строк"), total.New))
+	} else if imported > 0 {
+		parts = append(parts, fmt.Sprintf("Импорт переводов: %s, %s проекта.",
+			plural(imported, "файл", "файла", "файлов"),
+			plural(total.Existing, "строка", "строки", "строк")))
+	}
+	if imported > 0 {
 		tr := fmt.Sprintf("Переводы: добавлено %d", total.TrAdded)
 		if total.TrUpdated > 0 {
 			tr += fmt.Sprintf(", заменено %d", total.TrUpdated)
@@ -1423,6 +1445,23 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		if note := autoFillNote(filled); note != "" {
 			parts = append(parts, note)
 		}
+	}
+	// what a translator's import leaves to an admin
+	if total.Unknown > 0 {
+		parts = append(parts, fmt.Sprintf("Строк, которых нет в проекте: %d — переводы к ним не взяты. Новые строки добавляет админ, импортом или сверкой.", total.Unknown))
+	}
+	if total.Differs > 0 {
+		parts = append(parts, fmt.Sprintf("Реплик, у которых оригинал в файле не такой, как в проекте: %d — переводы к ним не взяты: они сделаны к другим словам (файлы от другой версии игры?).", total.Differs))
+	}
+	if total.Around > 0 {
+		parts = append(parts, fmt.Sprintf("Реплик, у которых в файле другой говорящий или другое рядом с репликой (voice, with …): %d — взят только перевод, остальное в проекте не менялось: это меняет админ.", total.Around))
+	}
+	if len(total.NoLanguage) > 0 {
+		names := strings.Join(total.NoLanguage, ", ")
+		if total.MoreLanguage {
+			names += " и другие"
+		}
+		parts = append(parts, "Языков нет в проекте: "+names+" — их переводы не взяты. Язык добавляет админ.")
 	}
 	if attached.any() {
 		note := fmt.Sprintf("Вложения языков: добавлено %d", attached.added)
