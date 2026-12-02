@@ -415,7 +415,7 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 	allowLong(w, true)
 	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		setFlash(w, "err", "Не удалось загрузить: файлы вместе больше "+sizeLimit(attachMaxRequest)+" или форма повреждена. Загрузите их частями.")
+		s.setFlash(w, "err", "Не удалось загрузить: файлы вместе больше "+sizeLimit(attachMaxRequest)+" или форма повреждена. Загрузите их частями.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -424,14 +424,14 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 	lang := r.FormValue("scope")
 	langs, _ := s.db.ListLanguages(p.ID)
 	if lang != "" && !contains(langs, lang) {
-		setFlash(w, "err", "В проекте нет языка «"+lang+"».")
+		s.setFlash(w, "err", "В проекте нет языка «"+lang+"».")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
 	back = attachURL(p.Slug, lang)
 	picked, folder := r.MultipartForm.File["files"], r.MultipartForm.File["folder"]
 	if len(picked)+len(folder) == 0 {
-		setFlash(w, "err", "Сначала выберите файлы или папку.")
+		s.setFlash(w, "err", "Сначала выберите файлы или папку.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -504,7 +504,7 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 0 {
 		parts = append(parts, "В папке не нашлось файлов, которые стоит хранить.")
 	}
-	setFlash(w, kind, strings.Join(parts, " "))
+	s.setFlash(w, kind, strings.Join(parts, " "))
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -564,7 +564,7 @@ func (s *Server) attachDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.dropBlob(a.Hash)
-	setFlash(w, "ok", "Файл "+a.GamePath()+" удалён из вложений.")
+	s.setFlash(w, "ok", "Файл "+a.GamePath()+" удалён из вложений.")
 	http.Redirect(w, r, attachURL(p.Slug, a.Lang), http.StatusSeeOther)
 }
 

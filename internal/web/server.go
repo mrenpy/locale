@@ -18,6 +18,7 @@ import (
 	"log"
 	"mime/multipart"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -90,6 +91,11 @@ type Server struct {
 	closeOnce sync.Once
 	bg        sync.WaitGroup
 
+	// how the server is reached (network.go)
+	secure         bool // over HTTPS
+	trustedProxies []netip.Prefix
+	crossOrigin    *http.CrossOriginProtection
+
 	// runs of the model over whole files, see translate.go
 	jobsMu        sync.Mutex
 	jobs          map[jobKey]*fileJob
@@ -154,16 +160,19 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		}
 		tmpls[name] = t
 	}
-	return &Server{
+	s := &Server{
 		db: database, tmpls: tmpls, dataDir: dataDir,
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
 		backupDir: filepath.Join(dataDir, "backups"),
 		hashSlots: make(chan struct{}, hashSlotCount()), hashWait: hashWait,
-		stop:       make(chan struct{}),
-		jobs:       map[jobKey]*fileJob{},
-		batchLines: fileBatchLines, contextTokens: fileContextTokens,
+		stop:        make(chan struct{}),
+		crossOrigin: http.NewCrossOriginProtection(),
+		jobs:        map[jobKey]*fileJob{},
+		batchLines:  fileBatchLines, contextTokens: fileContextTokens,
 		jobPause: filePause, jobWaits: fileWaits,
-	}, nil
+	}
+	s.crossOrigin.SetDenyHandler(http.HandlerFunc(s.crossSiteDenied))
+	return s, nil
 }
 
 // SetVersion says which release the program is, for the Server page.
@@ -273,7 +282,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
 	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
 
-	return s.limitBodies(mux)
+	return s.protect(s.limitBodies(mux))
 }
 
 // ---------- helpers ----------
@@ -291,7 +300,7 @@ func (s *Server) isAdmin(u *db.User) bool { return u != nil && u.Role == "admin"
 
 // sessionUser returns the logged-in user, or nil.
 func (s *Server) sessionUser(r *http.Request) *db.User {
-	cookie, err := r.Cookie("sid")
+	cookie, err := r.Cookie(s.sessionCookie())
 	if err != nil || cookie.Value == "" {
 		return nil
 	}
@@ -327,22 +336,21 @@ type Flash struct {
 	Msg  string
 }
 
-func setFlash(w http.ResponseWriter, kind, msg string) {
+func (s *Server) setFlash(w http.ResponseWriter, kind, msg string) {
 	// the message travels in a cookie, and Cyrillic takes six bytes a letter
 	// there: past this length browsers would drop it whole
 	if r := []rune(msg); len(r) > 600 {
 		msg = string(r[:600]) + "…"
 	}
-	http.SetCookie(w, &http.Cookie{Name: "flash", Value: kind + "." + url.QueryEscape(msg),
-		Path: "/", MaxAge: 60, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, s.cookie(s.flashCookie(), kind+"."+url.QueryEscape(msg), 60))
 }
 
-func popFlash(w http.ResponseWriter, r *http.Request) *Flash {
-	c, err := r.Cookie("flash")
+func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) *Flash {
+	c, err := r.Cookie(s.flashCookie())
 	if err != nil {
 		return nil
 	}
-	http.SetCookie(w, &http.Cookie{Name: "flash", Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, s.cookie(s.flashCookie(), "", -1))
 	kind, msg, ok := strings.Cut(c.Value, ".")
 	if !ok {
 		return nil
@@ -377,7 +385,7 @@ func (s *Server) pageStatus(w http.ResponseWriter, r *http.Request, code int, na
 	if _, has := data["Section"]; !has {
 		data["Section"] = ""
 	}
-	data["Flash"] = popFlash(w, r)
+	data["Flash"] = s.popFlash(w, r)
 
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "base", data); err != nil {
@@ -395,7 +403,7 @@ func (s *Server) pageStatus(w http.ResponseWriter, r *http.Request, code int, na
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	// a busy server says so to many at once: that is not a fault worth a line each
 	if code >= 500 && code != http.StatusServiceUnavailable {
-		log.Printf("%s %s: %s", r.Method, r.URL.Path, msg)
+		log.Printf("%s %s from %s: %s", r.Method, r.URL.Path, s.clientIP(r), msg)
 	}
 	title := "Ошибка"
 	switch code {
@@ -789,11 +797,10 @@ func (s *Server) startSession(w http.ResponseWriter, userID int64) error {
 	if err != nil {
 		return err
 	}
-	if err := s.db.CreateSession(token, userID, sessionTTL); err != nil {
+	if err := s.db.CreateSession(token, userID, sessionTTL, s.secure); err != nil {
 		return err
 	}
-	http.SetCookie(w, &http.Cookie{Name: "sid", Value: token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds())})
+	http.SetCookie(w, s.cookie(s.sessionCookie(), token, int(sessionTTL.Seconds())))
 	return nil
 }
 
@@ -818,7 +825,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		release()
 	}
 	if err != nil {
-		setFlash(w, "err", "Неверное имя пользователя или пароль.")
+		s.setFlash(w, "err", "Неверное имя пользователя или пароль.")
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
@@ -842,7 +849,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	back := func(msg string) {
-		setFlash(w, "err", msg)
+		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, "/register", http.StatusSeeOther)
 	}
 	if !reUsername.MatchString(username) {
@@ -886,10 +893,10 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie("sid"); err == nil {
+	if c, err := r.Cookie(s.sessionCookie()); err == nil {
 		_ = s.db.DeleteSession(c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: "sid", Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, s.cookie(s.sessionCookie(), "", -1))
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -942,7 +949,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" || len(name) > 100 {
-		setFlash(w, "err", "Укажите название проекта (до 100 символов).")
+		s.setFlash(w, "err", "Укажите название проекта (до 100 символов).")
 		http.Redirect(w, r, "/new", http.StatusSeeOther)
 		return
 	}
@@ -1287,14 +1294,14 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	allowLong(w, true) // a folder of pictures over a slow connection
 	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(attachMaxRequest)+" за раз) или форма повреждена.")
+		s.setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(attachMaxRequest)+" за раз) или форма повреждена.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
 	files, folder := r.MultipartForm.File["files"], r.MultipartForm.File["folder"]
 	if len(files)+len(folder) == 0 {
-		setFlash(w, "err", "Сначала выберите .rpy файлы или папку tl.")
+		s.setFlash(w, "err", "Сначала выберите .rpy файлы или папку tl.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -1303,7 +1310,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		// the folder of the whole game has thousands of files that are not the
 		// translation's, and nothing here could tell which of them are
 		if first, _, _ := strings.Cut(strings.ReplaceAll(name, `\`, "/"), "/"); strings.EqualFold(first, "game") {
-			setFlash(w, "err", "Папка game целиком не принимается: выберите папку tl внутри неё или папку одного языка в tl.")
+			s.setFlash(w, "err", "Папка game целиком не принимается: выберите папку tl внутри неё или папку одного языка в tl.")
 			http.Redirect(w, r, back, http.StatusSeeOther)
 			return
 		}
@@ -1503,7 +1510,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 0 {
 		parts = append(parts, "В папке не нашлось ни файлов перевода, ни вложений.")
 	}
-	setFlash(w, kind, strings.Join(parts, " "))
+	s.setFlash(w, kind, strings.Join(parts, " "))
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -1537,7 +1544,7 @@ func (s *Server) pickedRows(w http.ResponseWriter, r *http.Request, adminOnly bo
 	}
 	switch {
 	case len(picks) == 0:
-		setFlash(w, "err", "Не отмечено ни одной строки.")
+		s.setFlash(w, "err", "Не отмечено ни одной строки.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return p, lang, nil, back, false
 	case len(picks) > 10*perPage:
@@ -1567,7 +1574,7 @@ func (s *Server) approveMany(w http.ResponseWriter, r *http.Request) {
 	if approved == 0 {
 		kind = "err"
 	}
-	setFlash(w, kind, msg)
+	s.setFlash(w, kind, msg)
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -1599,7 +1606,7 @@ func (s *Server) clearMany(w http.ResponseWriter, r *http.Request) {
 	if cleared == 0 {
 		kind = "err"
 	}
-	setFlash(w, kind, msg)
+	s.setFlash(w, kind, msg)
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -1640,9 +1647,9 @@ func (s *Server) autoFill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if note := autoFillNote(res); note != "" {
-		setFlash(w, "ok", note)
+		s.setFlash(w, "ok", note)
 	} else {
-		setFlash(w, "ok", "Подставлять нечего: для строк без перевода нет ни готовых переводов, ни строк без слов.")
+		s.setFlash(w, "ok", "Подставлять нечего: для строк без перевода нет ни готовых переводов, ни строк без слов.")
 	}
 	http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: lang}, 1), http.StatusSeeOther)
 }
@@ -1697,7 +1704,7 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 	allowLong(w, true)
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
+		s.setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум 64 МБ) или форма повреждена.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -1715,9 +1722,9 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case len(problems) > 0:
-		setFlash(w, "err", "Сверка не выполнена, ничего не изменено: "+strings.Join(problems, "; ")+".")
+		s.setFlash(w, "err", "Сверка не выполнена, ничего не изменено: "+strings.Join(problems, "; ")+".")
 	case len(all) == 0:
-		setFlash(w, "err", "Сначала выберите свежие .rpy файлы игры.")
+		s.setFlash(w, "err", "Сначала выберите свежие .rpy файлы игры.")
 	default:
 		if s.backupKeep > 0 {
 			s.backupIfOlder(backupBeforeBulk)
@@ -1730,7 +1737,7 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if res.Refused {
-			setFlash(w, "err", fmt.Sprintf("Сверка не выполнена, ничего не изменено: набор назван полным, но в нём нет большей части файлов проекта (%s: %s). Загрузите все файлы из game/tl/<свежий язык>/ или снимите отметку «Это вся игра».",
+			s.setFlash(w, "err", fmt.Sprintf("Сверка не выполнена, ничего не изменено: набор назван полным, но в нём нет большей части файлов проекта (%s: %s). Загрузите все файлы из game/tl/<свежий язык>/ или снимите отметку «Это вся игра».",
 				plural(len(res.Retired), "файла", "файлов", "файлов"), someOf(res.Retired, 4)))
 			break
 		}
@@ -1755,7 +1762,7 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 				msg += " " + note
 			}
 		}
-		setFlash(w, "ok", msg)
+		s.setFlash(w, "ok", msg)
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
@@ -1782,7 +1789,7 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	// the lines first. The list has a button to export regardless.
 	if r.URL.Query().Get("force") != "1" {
 		if problems, _, _ := s.db.IssueCounts(p.ID, lang, ""); problems > 0 {
-			setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
+			s.setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
 				plural(problems, "перевод", "перевода", "переводов")))
 			http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: lang, Status: db.StatusErrors}, 1), http.StatusSeeOther)
 			return
@@ -1837,7 +1844,7 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 		for _, a := range files {
 			if !s.blobKept(a.Hash) {
 				// better said now than found out from an archive that lacks a file
-				setFlash(w, "err", "Архив не собран: содержимое вложения "+a.GamePath()+" на сервере не найдено. Загрузите этот файл заново.")
+				s.setFlash(w, "err", "Архив не собран: содержимое вложения "+a.GamePath()+" на сервере не найдено. Загрузите этот файл заново.")
 				http.Redirect(w, r, attachURL(p.Slug, lang), http.StatusSeeOther)
 				return
 			}
@@ -1939,12 +1946,12 @@ func (s *Server) addLanguage(w http.ResponseWriter, r *http.Request) {
 	}
 	code := strings.TrimSpace(r.FormValue("code"))
 	if !reLangCode.MatchString(code) {
-		setFlash(w, "err", "Язык называется так же, как его папка в game/tl/: латинские буквы, цифры и _ (например, russian).")
+		s.setFlash(w, "err", "Язык называется так же, как его папка в game/tl/: латинские буквы, цифры и _ (например, russian).")
 		http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
 		return
 	}
 	if db.ReservedLanguages[strings.ToLower(code)] {
-		setFlash(w, "err", "Язык не может называться «"+code+"»: это слово занято адресом страницы проекта.")
+		s.setFlash(w, "err", "Язык не может называться «"+code+"»: это слово занято адресом страницы проекта.")
 		http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
 		return
 	}
@@ -1991,7 +1998,7 @@ func (s *Server) copyBeforeDelete(w http.ResponseWriter, r *http.Request, back s
 		return true
 	}
 	if err := s.backupIfOlder(backupBeforeBulk); err != nil {
-		setFlash(w, "err", "Ничего не удалено: не получилось сделать копию базы ("+err.Error()+").")
+		s.setFlash(w, "err", "Ничего не удалено: не получилось сделать копию базы ("+err.Error()+").")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return false
 	}
@@ -2030,7 +2037,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		if file != "" {
 			msg = "В проекте нет файла " + file + " — возможно, его уже удалили."
 		}
-		setFlash(w, "err", msg)
+		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -2043,7 +2050,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	setFlash(w, "ok", fmt.Sprintf("Файл %s удалён из проекта: %s вместе с переводами.%s",
+	s.setFlash(w, "ok", fmt.Sprintf("Файл %s удалён из проекта: %s вместе с переводами.%s",
 		file, plural(n, "строка", "строки", "строк"), s.copyNote()))
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
@@ -2058,7 +2065,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	back := "/" + p.Slug
 	if typed := strings.TrimSpace(r.FormValue("name")); !strings.EqualFold(typed, p.Name) {
-		setFlash(w, "err", "Проект не удалён: для подтверждения нужно ввести его название — "+p.Name+".")
+		s.setFlash(w, "err", "Проект не удалён: для подтверждения нужно ввести его название — "+p.Name+".")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -2075,7 +2082,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	for _, hash := range contents {
 		s.dropBlob(hash)
 	}
-	setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
+	s.setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -2564,7 +2571,7 @@ func (s *Server) contextSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	setFlash(w, "ok", "Контекст сохранён.")
+	s.setFlash(w, "ok", "Контекст сохранён.")
 	http.Redirect(w, r, contextURL(p.Slug, lang), http.StatusSeeOther)
 }
 
@@ -2689,7 +2696,7 @@ func (s *Server) replaceApply(w http.ResponseWriter, r *http.Request) {
 	o := replaceOptions(r.PostForm)
 	back := toolURL(p.Slug, lang, "replace")
 	if o.Find == "" {
-		setFlash(w, "err", "Укажите, что искать.")
+		s.setFlash(w, "err", "Укажите, что искать.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -2702,9 +2709,9 @@ func (s *Server) replaceApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n == 0 {
-		setFlash(w, "err", "Ничего не заменено: совпадений нет.")
+		s.setFlash(w, "err", "Ничего не заменено: совпадений нет.")
 	} else {
-		setFlash(w, "ok", fmt.Sprintf("Заменено: %s в %s. Прежний текст каждого есть в истории строки.",
+		s.setFlash(w, "ok", fmt.Sprintf("Заменено: %s в %s. Прежний текст каждого есть в истории строки.",
 			plural(occurrences, "вхождение", "вхождения", "вхождений"), plural(n, "переводе", "переводах", "переводах")))
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
@@ -2725,7 +2732,7 @@ func (s *Server) stringSave(w http.ResponseWriter, r *http.Request) {
 	text := cleanText(r.FormValue("text"))
 	if len(text) > maxTranslation {
 		// every version goes into the history, and the editor compares it with the rest
-		setFlash(w, "err", fmt.Sprintf("Перевод не сохранён: он длиннее %d КБ. Строка игры столько не вмещает — проверьте, не вставилось ли лишнее.", maxTranslation>>10))
+		s.setFlash(w, "err", fmt.Sprintf("Перевод не сохранён: он длиннее %d КБ. Строка игры столько не вмещает — проверьте, не вставилось ли лишнее.", maxTranslation>>10))
 		http.Redirect(w, r, stringURL(p.Slug, row.Num, f), http.StatusSeeOther)
 		return
 	}
@@ -2752,18 +2759,18 @@ func (s *Server) stringSave(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case status == "approved" && cur.Status != "approved":
-			setFlash(w, "toast", "Одобрено")
+			s.setFlash(w, "toast", "Одобрено")
 		case text == "" && cur.Text != "":
-			setFlash(w, "toast", "Перевод очищен")
+			s.setFlash(w, "toast", "Перевод очищен")
 		default:
-			setFlash(w, "toast", "Сохранено")
+			s.setFlash(w, "toast", "Сохранено")
 		}
 	}
 
 	if action == "next" || action == "approve_next" {
 		next, _ := s.db.NextMatch(row, f)
 		if next == 0 {
-			setFlash(w, "ok", "Это была последняя строка списка.")
+			s.setFlash(w, "ok", "Это была последняя строка списка.")
 			nav, _ := s.db.Navigate(row, f)
 			http.Redirect(w, r, projectURL(p.Slug, f, nav.Pos/perPage+1), http.StatusSeeOther)
 			return
@@ -2838,7 +2845,7 @@ func (s *Server) stringRestore(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
-		setFlash(w, "toast", "Версия возвращена")
+		s.setFlash(w, "toast", "Версия возвращена")
 	}
 	http.Redirect(w, r, stringURL(p.Slug, row.Num, f), http.StatusSeeOther)
 }
@@ -2860,9 +2867,9 @@ func (s *Server) stringObsolete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if obsolete {
-		setFlash(w, "toast", "Строка помечена устаревшей")
+		s.setFlash(w, "toast", "Строка помечена устаревшей")
 	} else {
-		setFlash(w, "toast", "Строка возвращена в работу")
+		s.setFlash(w, "toast", "Строка возвращена в работу")
 	}
 	http.Redirect(w, r, stringURL(p.Slug, row.Num, f), http.StatusSeeOther)
 }
@@ -2921,9 +2928,9 @@ func (s *Server) modelRulesSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rules == "" {
-		setFlash(w, "ok", "Общих указаний для модели больше нет.")
+		s.setFlash(w, "ok", "Общих указаний для модели больше нет.")
 	} else {
-		setFlash(w, "ok", "Указания сохранены. Модель получит их со следующего запроса; перевод файла, который уже идёт, закончится с прежними.")
+		s.setFlash(w, "ok", "Указания сохранены. Модель получит их со следующего запроса; перевод файла, который уже идёт, закончится с прежними.")
 	}
 	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
 }
@@ -2940,9 +2947,9 @@ func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {
 	}()
 	if err != nil {
 		log.Printf("backup: %v", err)
-		setFlash(w, "err", "Не удалось сделать копию: "+err.Error())
+		s.setFlash(w, "err", "Не удалось сделать копию: "+err.Error())
 	} else {
-		setFlash(w, "ok", "Копия создана: "+b.Name)
+		s.setFlash(w, "ok", "Копия создана: "+b.Name)
 	}
 	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
 }
@@ -3020,21 +3027,21 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
 	target, err := s.db.UserByID(id)
 	switch {
 	case err != nil:
-		setFlash(w, "err", "Такого пользователя нет.")
+		s.setFlash(w, "err", "Такого пользователя нет.")
 	case role != "admin" && role != "translator" && role != "pending":
-		setFlash(w, "err", "Неизвестная роль.")
+		s.setFlash(w, "err", "Неизвестная роль.")
 	case target.Role == role:
 	default:
 		if target.Role == "admin" {
 			if n, _ := s.db.CountAdmins(); n <= 1 {
-				setFlash(w, "err", "Это единственный админ. Сначала назначьте админом кого-то ещё.")
+				s.setFlash(w, "err", "Это единственный админ. Сначала назначьте админом кого-то ещё.")
 				break
 			}
 		}
 		if err := s.db.SetUserRole(id, role); err != nil {
-			setFlash(w, "err", err.Error())
+			s.setFlash(w, "err", err.Error())
 		} else {
-			setFlash(w, "ok", fmt.Sprintf("Роль %s: %s.", target.Username, roleLabel(role)))
+			s.setFlash(w, "ok", fmt.Sprintf("Роль %s: %s.", target.Username, roleLabel(role)))
 		}
 	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -3048,12 +3055,12 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if id == u.ID {
-		setFlash(w, "err", "Нельзя удалить собственный аккаунт.")
+		s.setFlash(w, "err", "Нельзя удалить собственный аккаунт.")
 	} else if target, err := s.db.UserByID(id); err == nil {
 		if err := s.db.DeleteUser(id); err != nil {
-			setFlash(w, "err", err.Error())
+			s.setFlash(w, "err", err.Error())
 		} else {
-			setFlash(w, "ok", "Пользователь "+target.Username+" удалён.")
+			s.setFlash(w, "ok", "Пользователь "+target.Username+" удалён.")
 		}
 	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -3071,7 +3078,7 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 	current := r.FormValue("current_password")
 	newPass := r.FormValue("new_password")
 	back := func(kind, msg string) {
-		setFlash(w, kind, msg)
+		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, "/account", http.StatusSeeOther)
 	}
 
@@ -3118,6 +3125,15 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// whoever got hold of the old password, or of a session, is out now;
+		// this browser stays logged in
+		if c, err := r.Cookie(s.sessionCookie()); err == nil {
+			if err := s.db.EndOtherSessions(u.ID, c.Value); err != nil {
+				log.Printf("account %s: ending other sessions: %v", u.Username, err)
+			}
+		}
+		back("ok", "Сохранено. Вход на других устройствах завершён.")
+		return
 	}
 	back("ok", "Сохранено.")
 }

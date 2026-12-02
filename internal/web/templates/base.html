@@ -4,14 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{if .Title}}{{.Title}} · {{end}}locale</title>
-<script>
-(function () {
-  var t = null;
-  try { t = localStorage.getItem('theme'); } catch (e) {}
-  if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  document.documentElement.dataset.theme = t;
-})();
-</script>
+<script src="{{asset "theme.js"}}"></script>
+{{/* htmx runs no code from the pages it swaps in, and keeps no copies of them in the browser's storage, where they would outlive a logout */}}
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'>
 <link rel="icon" type="image/svg+xml" href="{{asset "favicon.svg"}}">
 <link rel="stylesheet" href="{{asset "style.css"}}">
 <script src="{{asset "htmx.min.js"}}" defer></script>

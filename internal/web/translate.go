@@ -550,7 +550,7 @@ func (s *Server) fileTranslateStart(w http.ResponseWriter, r *http.Request) {
 	file := r.FormValue("file")
 	back := projectURL(p.Slug, db.Filter{Lang: lang, File: file}, 1)
 	refuse := func(msg string) {
-		setFlash(w, "err", msg)
+		s.setFlash(w, "err", msg)
 		http.Redirect(w, r, back, http.StatusSeeOther)
 	}
 	if s.llm == nil {

@@ -189,6 +189,8 @@ CREATE INDEX IF NOT EXISTS idx_attachments_hash ON attachments(hash);
 		{"strings", "num", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "notes", "TEXT NOT NULL DEFAULT ''"},
 		{"projects", "last_num", "INTEGER NOT NULL DEFAULT 0"},
+		// a session opened over HTTPS; the others went over plain HTTP (see EndPlainSessions)
+		{"sessions", "secure", "INTEGER NOT NULL DEFAULT 0"},
 		{"translations", "machine", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
@@ -346,10 +348,30 @@ func (d *DB) users(query string, args ...any) ([]User, error) {
 	return out, rows.Err()
 }
 
-func (d *DB) CreateSession(token string, userID int64, ttl time.Duration) error {
+// CreateSession opens a session; secure says it was opened over HTTPS.
+func (d *DB) CreateSession(token string, userID int64, ttl time.Duration, secure bool) error {
 	d.DeleteExpiredSessions()
-	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at) VALUES(?,?,?)`,
-		token, userID, time.Now().Add(ttl).Unix())
+	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure) VALUES(?,?,?,?)`,
+		token, userID, time.Now().Add(ttl).Unix(), secure)
+	return err
+}
+
+// EndPlainSessions ends the sessions opened over plain HTTP: once the server
+// is served over HTTPS, their tokens are known to have travelled where
+// anyone on the way could read them. It returns how many there were.
+func (d *DB) EndPlainSessions() (int, error) {
+	res, err := d.Exec(`DELETE FROM sessions WHERE secure = 0`)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// EndOtherSessions ends a user's sessions but the one given: after a change
+// of password, a session someone else may hold must not outlive it.
+func (d *DB) EndOtherSessions(userID int64, keep string) error {
+	_, err := d.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, keep)
 	return err
 }
 

@@ -1,10 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"log"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +38,10 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
+func plain(addr string, h http.Handler) []listener {
+	return []listener{{name: "http", hs: web.HTTPServer(addr, h)}}
+}
+
 // Told to stop, the server lets a request under way finish, then stops its
 // own work, and only then returns, so the database is closed last.
 func TestServeStopsInOrder(t *testing.T) {
@@ -37,7 +56,7 @@ func TestServeStopsInOrder(t *testing.T) {
 	var order []string
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, web.HTTPServer(addr, h), func() { order = append(order, "work stopped") })
+		served <- serve(ctx, plain(addr, h), func() { order = append(order, "work stopped") })
 	}()
 
 	// wait for the server to listen, then send a slow request
@@ -84,16 +103,250 @@ func TestServeStopsInOrder(t *testing.T) {
 	}
 }
 
-// A port that is taken is an error, and the server's own work is stopped too.
-func TestServeReportsAPortInUse(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+// Ports that are taken are reported, every one of them, and nothing runs:
+// not the servers whose ports were free, not the server's own work.
+func TestServeReportsPortsInUse(t *testing.T) {
+	var taken []string
+	for i := 0; i < 2; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		taken = append(taken, l.Addr().String())
+	}
+	free := freeAddr(t)
+	ls := append(plain(free, http.NotFoundHandler()), plain(taken[0], http.NotFoundHandler())...)
+	ls = append(ls, plain(taken[1], http.NotFoundHandler())...)
+	stopped := false
+	err := serve(context.Background(), ls, func() { stopped = true })
+	if err == nil || !strings.Contains(err.Error(), taken[0]) || !strings.Contains(err.Error(), taken[1]) || !stopped {
+		t.Errorf("serve on taken ports: %v, work stopped: %v", err, stopped)
+	}
+	if _, err := http.Get("http://" + free + "/"); err == nil {
+		t.Errorf("the server with a free port runs")
+	}
+}
+
+func env(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+func TestNetworkSettings(t *testing.T) {
+	// nothing set: plain HTTP on :8080, as at home
+	c, err := netConfigFrom(env(nil))
+	if err != nil || c.addr != ":8080" || c.web.Secure || len(c.domains) != 0 {
+		t.Fatalf("defaults: %+v, %v", c, err)
+	}
+	if len(c.notes) != 1 || !strings.Contains(c.notes[0], "plain HTTP on :8080") {
+		t.Errorf("notes for plain HTTP on every interface: %q", c.notes)
+	}
+	if c, _ := netConfigFrom(env(map[string]string{"ADDR": "127.0.0.1:8080"})); len(c.notes) != 0 {
+		t.Errorf("notes for plain HTTP on this machine only: %q", c.notes)
+	}
+
+	// behind Caddy, as the README sets it up
+	c, err = netConfigFrom(env(map[string]string{
+		"ADDR": "127.0.0.1:8080", "PUBLIC_URL": "https://locale.example.com/", "TRUSTED_PROXIES": "127.0.0.1, ::1",
+	}))
+	if err != nil || !c.web.Secure || c.web.PublicOrigin != "https://locale.example.com" || len(c.web.TrustedProxies) != 2 || len(c.notes) != 0 {
+		t.Errorf("behind a proxy: %+v, %v", c, err)
+	}
+	// ...and what is easy to forget there
+	c, _ = netConfigFrom(env(map[string]string{"PUBLIC_URL": "https://locale.example.com"}))
+	if len(c.notes) != 2 || !strings.Contains(c.notes[0], "ADDR=127.0.0.1:8080") || !strings.Contains(c.notes[1], "TRUSTED_PROXIES") {
+		t.Errorf("notes for a half set up proxy: %q", c.notes)
+	}
+	for _, url := range []string{"", "http://locale.lan"} {
+		c, _ = netConfigFrom(env(map[string]string{"ADDR": "127.0.0.1:8080", "TRUSTED_PROXIES": "127.0.0.1", "PUBLIC_URL": url}))
+		if len(c.notes) != 1 || !strings.Contains(c.notes[0], "PUBLIC_URL does not start with https://") {
+			t.Errorf("notes for a proxy with PUBLIC_URL %q: %q", url, c.notes)
+		}
+	}
+
+	// HTTPS of its own
+	c, err = netConfigFrom(env(map[string]string{"TLS_DOMAIN": "Locale.Example.com, www.locale.example.com", "TLS_EMAIL": "me@example.com"}))
+	if err != nil || !c.web.Secure || c.web.PublicOrigin != "https://locale.example.com" || len(c.domains) != 2 ||
+		c.domains[0] != "locale.example.com" || c.httpsAddr != ":443" || c.httpAddr != ":80" || c.email != "me@example.com" || len(c.notes) != 0 {
+		t.Errorf("HTTPS of its own: %+v, %v", c, err)
+	}
+	// a Cyrillic domain, in the form DNS knows it
+	if c, err := netConfigFrom(env(map[string]string{"TLS_DOMAIN": "перевод.рф"})); err != nil || len(c.domains) != 1 || !strings.HasPrefix(c.domains[0], "xn--") || !strings.HasSuffix(c.domains[0], ".xn--p1ai") {
+		t.Errorf("a Cyrillic domain: %v, %v", c.domains, err)
+	}
+	// another port is the one people open, and ports Let's Encrypt cannot check are said to be
+	c, _ = netConfigFrom(env(map[string]string{"TLS_DOMAIN": "locale.example.com", "HTTPS_ADDR": ":8443", "HTTP_ADDR": "off"}))
+	if c.web.PublicOrigin != "https://locale.example.com:8443" || len(c.notes) != 2 ||
+		!strings.Contains(c.notes[0], "set PUBLIC_URL=https://locale.example.com") || !strings.Contains(c.notes[1], "ports 443 and 80") {
+		t.Errorf("HTTPS on 8443: %q, notes %q", c.web.PublicOrigin, c.notes)
+	}
+	// ...but a router forwarding 443 is told by PUBLIC_URL
+	c, _ = netConfigFrom(env(map[string]string{"TLS_DOMAIN": "locale.example.com", "HTTPS_ADDR": ":8443", "PUBLIC_URL": "https://locale.example.com"}))
+	if c.web.PublicOrigin != "https://locale.example.com" {
+		t.Errorf("HTTPS forwarded to 8443: %q", c.web.PublicOrigin)
+	}
+	// ports may be written by name
+	c, err = netConfigFrom(env(map[string]string{"TLS_DOMAIN": "locale.example.com", "HTTPS_ADDR": ":https", "HTTP_ADDR": ":http"}))
+	if err != nil || c.web.PublicOrigin != "https://locale.example.com" || len(c.notes) != 0 {
+		t.Errorf("ports by name: %q, notes %q, %v", c.web.PublicOrigin, c.notes, err)
+	}
+
+	for name, vars := range map[string]map[string]string{
+		"a URL for a domain":        {"TLS_DOMAIN": "https://locale.example.com"},
+		"a port in the domain":      {"TLS_DOMAIN": "locale.example.com:443"},
+		"no dot":                    {"TLS_DOMAIN": "localhost"},
+		"an IP address":             {"TLS_DOMAIN": "203.0.113.10"},
+		"a wildcard":                {"TLS_DOMAIN": "*.example.com"},
+		"an underscore":             {"TLS_DOMAIN": "my_site.example.com"},
+		"a leading dot":             {"TLS_DOMAIN": ".example.com"},
+		"an empty label":            {"TLS_DOMAIN": "locale..example.com"},
+		"two dots at the end":       {"TLS_DOMAIN": "locale.example.com.."},
+		"a label over 63":           {"TLS_DOMAIN": strings.Repeat("a", 64) + ".example.com"},
+		"plain http with TLS":       {"TLS_DOMAIN": "locale.example.com", "PUBLIC_URL": "http://locale.example.com"},
+		"a folder in PUBLIC_URL":    {"PUBLIC_URL": "https://example.com/locale"},
+		"no scheme in PUBLIC_URL":   {"PUBLIC_URL": "locale.example.com"},
+		"a word in TRUSTED_PROXIES": {"TRUSTED_PROXIES": "caddy"},
+	} {
+		if _, err := netConfigFrom(env(vars)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// cacheCertificate puts a self-signed certificate for name where autocert
+// keeps the ones from Let's Encrypt, so HTTPS can be tried with no network.
+func cacheCertificate(t *testing.T, dataDir, name string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-	stopped := false
-	err = serve(context.Background(), web.HTTPServer(l.Addr().String(), http.NotFoundHandler()), func() { stopped = true })
-	if err == nil || !stopped {
-		t.Errorf("serve on a taken port: %v, work stopped: %v", err, stopped)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(90 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, _ := x509.MarshalECPrivateKey(key)
+	var pemData bytes.Buffer
+	pem.Encode(&pemData, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	pem.Encode(&pemData, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	dir := filepath.Join(dataDir, "autocert")
+	os.MkdirAll(dir, 0o700)
+	if err := os.WriteFile(filepath.Join(dir, name), pemData.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With TLS_DOMAIN locale serves HTTPS with certificates for its names only,
+// and plain HTTP that sends everyone to the HTTPS address.
+func TestOwnHTTPS(t *testing.T) {
+	dataDir := t.TempDir()
+	cacheCertificate(t, dataDir, "locale.example.com")
+	httpsAddr, httpAddr := freeAddr(t), freeAddr(t)
+	_, httpsPort, _ := net.SplitHostPort(httpsAddr)
+	c, err := netConfigFrom(env(map[string]string{"TLS_DOMAIN": "locale.example.com", "HTTPS_ADDR": httpsAddr, "HTTP_ADDR": httpAddr}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "locale over "+r.Proto) })
+	ls := c.listeners(app, dataDir)
+	if len(ls) != 2 || !ls[0].tls || ls[1].tls || ls[0].hs.Addr != httpsAddr || ls[1].hs.Addr != httpAddr {
+		t.Fatalf("listeners: %+v", ls)
+	}
+	https, plain := ls[0].hs, ls[1].hs
+
+	// a certificate is given for the names of TLS_DOMAIN, and for no other:
+	// anyone can point a name at this server
+	if _, err := https.TLSConfig.GetCertificate(&tls.ClientHelloInfo{ServerName: "evil.example.org"}); err == nil || !strings.Contains(err.Error(), "HostWhitelist") {
+		t.Errorf("a certificate for a name not in TLS_DOMAIN: %v", err)
+	}
+
+	// run it, and open it as a browser would
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, ls, func() {}) }()
+	defer func() { cancel(); <-served }()
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // self-signed above
+			ForceAttemptHTTP2: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, httpsAddr)
+			},
+		},
+	}
+	var resp *http.Response
+	for i := 0; i < 50; i++ {
+		if resp, err = client.Get("https://locale.example.com/"); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("HTTPS: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "locale over HTTP/2.0" || resp.TLS == nil || resp.TLS.PeerCertificates[0].Subject.CommonName != "locale.example.com" {
+		t.Errorf("HTTPS answered %q", body)
+	}
+	// plain HTTP on that port is not served
+	if resp, err := http.Get("http://" + httpsAddr + "/"); err == nil && resp.StatusCode == http.StatusOK {
+		t.Errorf("plain HTTP is served on the HTTPS port")
+	}
+
+	// plain HTTP sends a browser to the HTTPS address, port and all, and
+	// does not take a form over HTTP
+	rec := httptest.NewRecorder()
+	plain.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://locale.example.com/Game/russian?q=1", nil))
+	if loc := rec.Header().Get("Location"); rec.Code != http.StatusFound || loc != "https://locale.example.com:"+httpsPort+"/Game/russian?q=1" {
+		t.Errorf("plain HTTP: %d to %q", rec.Code, loc)
+	}
+	rec = httptest.NewRecorder()
+	plain.Handler.ServeHTTP(rec, httptest.NewRequest("POST", "http://evil.example.org/login", nil))
+	if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+		t.Errorf("a form over plain HTTP: %d", rec.Code)
+	}
+	// a request line that is not a path does not turn the address into another host
+	for _, target := range []string{"a:.evil.com", "a:@evil.com/x", "*"} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RequestURI = target
+		req.URL, _ = url.ParseRequestURI(target)
+		rec = httptest.NewRecorder()
+		plain.Handler.ServeHTTP(rec, req)
+		if loc := rec.Header().Get("Location"); loc != "https://locale.example.com:"+httpsPort+"/" {
+			t.Errorf("request line %q: to %q", target, loc)
+		}
+	}
+
+	// port 80 may be someone else's: HTTPS alone then
+	c.httpAddr = "off"
+	if ls := c.listeners(app, t.TempDir()); len(ls) != 1 || ls[0].name != "https" {
+		t.Errorf("with HTTP_ADDR=off: %+v", ls)
+	}
+}
+
+// Scanners knock on HTTPS all day and leave: one line a minute about it.
+func TestFailedHandshakesLogQuietly(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	q := &quietHandshakes{}
+	l := log.New(q, "", 0)
+	for i := 0; i < 5; i++ {
+		l.Printf("http: TLS handshake error from 198.51.100.%d:5000: EOF", i)
+	}
+	l.Printf("http: Accept error: too many open files")
+	if got := strings.Count(out.String(), "TLS handshake error"); got != 1 || !strings.Contains(out.String(), "Accept error") {
+		t.Errorf("logged:\n%s", out.String())
+	}
+	q.last = time.Now().Add(-2 * time.Minute) // a minute later
+	l.Printf("http: TLS handshake error from 198.51.100.9:5000: EOF")
+	if !strings.Contains(out.String(), "(and 4 more since the last such line)") {
+		t.Errorf("logged:\n%s", out.String())
 	}
 }
