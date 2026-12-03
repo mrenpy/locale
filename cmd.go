@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -23,6 +25,7 @@ import (
 //
 //	locale adduser [-admin] NAME   make an account (an admin with -admin)
 //	locale passwd NAME             give an account a new password
+//	locale backup DIR              a whole copy, for taking off the server
 //
 // The first admin is made this way and only this way: through the website
 // whoever opened it first would be admin. A locked-out admin gets back in
@@ -49,12 +52,13 @@ func usage() string {
   %-30s запустить сервер
   %-30s создать пользователя; с -admin — админа
   %-30s задать пользователю новый пароль (его входы завершатся)
+  %-30s целая копия — база и вложения — в папку, чтобы унести её с сервера
   %-30s показать версию
 
 Пароль спрашивается в консоли. Если ввод не из консоли, пароль — первая строка ввода.
 База — та же, что у сервера: DB (по умолчанию data/locale.db от папки, где запускают).
 Имя, которое начинается с «-», пишут после «--»: %s adduser -- -имя
-`, p, p+" adduser [-admin] ИМЯ", p+" passwd ИМЯ", p+" --version", p)
+`, p, p+" adduser [-admin] ИМЯ", p+" passwd ИМЯ", p+" backup ПАПКА", p+" --version", p)
 }
 
 // command runs the command args name, if they name one. It returns false
@@ -91,6 +95,11 @@ func command(args []string, dbPath string, in io.Reader, out io.Writer) (bool, e
 			return true, fmt.Errorf("укажите имя: %s passwd ИМЯ", self())
 		}
 		return true, setPassword(dbPath, args[1], in, out)
+	case "backup":
+		if len(args) != 2 {
+			return true, fmt.Errorf("укажите папку: %s backup ПАПКА", self())
+		}
+		return true, backupTo(dbPath, args[1], out)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(out, usage())
 		return true, nil
@@ -98,18 +107,203 @@ func command(args []string, dbPath string, in io.Reader, out io.Writer) (bool, e
 	return true, fmt.Errorf("неизвестная команда %q\n\n%s", args[0], usage())
 }
 
+// openDB opens the server's database for a command (data.go): it refuses
+// one that is gone or not the one its folder had, and notes nothing next
+// to it — that is the server's.
 func openDB(dbPath string, out io.Writer) (*db.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, err
-	}
 	abs, _ := filepath.Abs(dbPath)
-	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+	_, statErr := os.Stat(dbPath)
+	d, st, err := openData(dbPath, false)
+	if err != nil {
+		return nil, identityProblem(err)
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
 		// most likely run from another folder than the server, or without its DB
 		fmt.Fprintf(out, "База: %s — её не было, создана новая.\nЕсли сервер работает с другой базой, укажите её в DB, как у сервера.\n", abs)
 	} else {
 		fmt.Fprintf(out, "База: %s\n", abs)
 	}
-	return db.Open(dbPath)
+	if st.adopted {
+		fmt.Fprintf(out, "База сделана прежней версией и номера не имела; она получила номер из %s.\n", db.IdentityFile(dbPath))
+	}
+	if len(st.narrowed) > 0 {
+		fmt.Fprintf(out, "Доступ к ним теперь только у этого пользователя: %s\n", strings.Join(st.narrowed, ", "))
+	}
+	return d, nil
+}
+
+// identityProblem words a refusal of openData for a command.
+func identityProblem(err error) error {
+	var ie *db.IdentityError
+	if !errors.As(err, &ie) {
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("%v\nЭтому пользователю не прочитать файл данных — возможно, его сделала команда, запущенная от другого (root). Отдайте файл пользователю сервера (chown) или, если это метка .id, удалите её", err)
+		}
+		return err
+	}
+	what := "Базы " + ie.Path + " нет, а " + ie.Marker + " говорит, что здесь была база."
+	if ie.Have != "" {
+		what = "База " + ie.Path + " — не та, что была в этой папке (так говорит " + ie.Marker + ")."
+	}
+	return fmt.Errorf("%s\nЕсли база потерялась, восстановите копию из %s (остановите сервер, положите копию на место %s и удалите рядом -wal и -shm) или укажите в DB путь к нужной базе.\nЧтобы нарочно начать здесь с новой или другой базой, удалите %s.",
+		what, filepath.Join(filepath.Dir(ie.Path), "backups"), ie.Path, ie.Marker)
+}
+
+// backupTo makes a whole copy in dir — the database and the contents of
+// the attachments, which copies of the database alone do not hold — for
+// taking off the server: rclone, restic or rsync pick the folder up
+// (README). Copies in dir are kept as in the server's own backups folder,
+// by BACKUP_KEEP; the attachments' contents only ever grow there, one file
+// per content.
+func backupTo(dbPath, dir string, out io.Writer) error {
+	abs, _ := filepath.Abs(dbPath)
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("базы %s нет — копировать нечего; если сервер работает с другой базой, укажите её в DB, как у сервера", abs)
+	}
+	// the copy must not land among the live data: inside files/ it would
+	// copy itself again on every run; in the server's own backups/ its
+	// BACKUP_KEEP, not the server's, would decide which copies stay
+	data := filepath.Dir(dbPath)
+	switch {
+	case within(dir, filepath.Join(data, "files")):
+		return fmt.Errorf("папка для копии не может лежать в папке вложений %s — возьмите отдельную", filepath.Join(data, "files"))
+	case samePlace(dir, filepath.Join(data, "backups")):
+		return fmt.Errorf("в %s сервер хранит свои копии — для целой копии возьмите отдельную папку", filepath.Join(data, "backups"))
+	}
+	days, err := backupDays()
+	if err != nil {
+		return err
+	}
+	d, err := openDB(dbPath, out)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	b, err := d.Backup(dir, days)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Копия базы: %s\n", filepath.Join(dir, b.Name))
+	added, total, err := copyContents(filepath.Join(filepath.Dir(dbPath), "files"), filepath.Join(dir, "files"), dir)
+	if err != nil {
+		return fmt.Errorf("вложения скопированы не все: %w", err)
+	}
+	fmt.Fprintf(out, "Вложения: всего файлов %d, скопировано новых %d.\n", total, added)
+	return nil
+}
+
+// backupDays is BACKUP_KEEP as the server reads it: days of copies to keep.
+func backupDays() (int, error) {
+	v := os.Getenv("BACKUP_KEEP")
+	if v == "" {
+		return 14, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("BACKUP_KEEP=%q: нужно число дней, за которые хранить копии, или 0 — хранить все", v)
+	}
+	return n, nil
+}
+
+// copyContents copies the attachments' contents from src to dst, past the
+// ones dst has already: a content's name is its hash, so a file of that
+// name and size is the same file. Each is written whole under a temporary
+// name in tmpDir first, where the next copy clears what a crash left
+// (db.Backup). A content the server deletes meanwhile is passed over.
+func copyContents(src, dst, tmpDir string) (added, total int, err error) {
+	// files/ may be a link to a bigger disk; WalkDir does not follow a link
+	// at its root, but a root ending in a separator is followed (on Linux by
+	// path rules, on Windows for a junction too)
+	root := filepath.Clean(src) + string(filepath.Separator)
+	err = filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) {
+			if path == root {
+				return filepath.SkipDir // no attachments yet
+			}
+			return nil // deleted meanwhile
+		}
+		if err != nil || e.IsDir() || strings.HasPrefix(e.Name(), "upload-") { // an upload under way
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := e.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // deleted meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		total++
+		if have, err := os.Stat(target); err == nil && have.Size() == info.Size() {
+			return nil
+		}
+		if err := db.MakeDir(filepath.Dir(target)); err != nil {
+			return err
+		}
+		switch err := copyFile(path, target, tmpDir); {
+		case errors.Is(err, errSourceGone):
+			total--
+			return nil
+		case err != nil:
+			return err
+		}
+		added++
+		return nil
+	})
+	return added, total, err
+}
+
+// errSourceGone says the file to copy was deleted before it could be read.
+var errSourceGone = errors.New("the source is gone")
+
+// within says whether path is dir or inside it, as far as can be told on
+// the way there (links resolved where they exist).
+func within(path, dir string) bool {
+	p, d := resolved(path), resolved(dir)
+	rel, err := filepath.Rel(d, p)
+	return err == nil && (rel == "." || !strings.HasPrefix(rel, ".."))
+}
+
+func samePlace(a, b string) bool { return resolved(a) == resolved(b) }
+
+// resolved is path made absolute, with links resolved where it exists.
+func resolved(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+func copyFile(src, dst, tmpDir string) error {
+	in, err := os.Open(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return errSourceGone
+	}
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(tmpDir, ".copy-*.tmp") // 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // nothing to remove once it has been moved into place
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
 }
 
 // readPassword asks for a new password: twice and unseen in a console,

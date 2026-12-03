@@ -79,7 +79,7 @@ type Server struct {
 	llmSlots chan struct{} // limits concurrent requests to the model
 
 	backupDir  string
-	backupKeep int // copies to keep; 0: automatic copies are off
+	backupKeep int // days of copies to keep (db.Backup); 0: automatic copies are off
 	backupMu   sync.Mutex
 
 	// passwords being checked or hashed, at most one per processor (limits.go)
@@ -201,8 +201,9 @@ func (s *Server) SetVersion(v string) { s.version = v }
 
 // StartBackups makes the server keep copies of the database next to it, in
 // backups/: one right away if the newest is older than a day, then about one
-// a day, keeping the newest keep. With keep <= 0 no copies are made on their
-// own; an admin can still make one from the Server page.
+// a day. Kept are the newest few and one for each of the last keep days
+// (db.Backup). With keep <= 0 no copies are made on their own; an admin can
+// still make one from the Server page, and then none is removed.
 func (s *Server) StartBackups(keep int) {
 	if keep <= 0 {
 		return

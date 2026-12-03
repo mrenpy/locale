@@ -35,6 +35,7 @@ func init() {
 
 type DB struct {
 	*sql.DB
+	idMade bool // this Open gave the database its identity (identity.go)
 }
 
 func Open(path string) (*DB, error) {
@@ -46,8 +47,11 @@ func Open(path string) (*DB, error) {
 	// A single connection keeps writes serialized; never run a query while
 	// another result set is still open.
 	raw.SetMaxOpenConns(1)
-	d := &DB{raw}
+	d := &DB{DB: raw}
 	if err := d.migrate(); err != nil {
+		return nil, err
+	}
+	if err := d.ensureID(); err != nil { // see identity.go
 		return nil, err
 	}
 	if err := d.recheckIfRulesChanged(); err != nil {

@@ -84,7 +84,7 @@ func (s *Server) blobPath(hash string) string {
 // already kept is not written twice.
 func (s *Server) keepBlob(src io.Reader) (hash string, size int64, err error) {
 	dir := filepath.Join(s.dataDir, "files")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := db.MakeDir(dir); err != nil { // the contents are no one else's business
 		return "", 0, err
 	}
 	tmp, err := os.CreateTemp(dir, "upload-*")
@@ -105,7 +105,7 @@ func (s *Server) keepBlob(src io.Reader) (hash string, size int64, err error) {
 	if _, err := os.Stat(final); err == nil {
 		return hash, size, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
+	if err := db.MakeDir(filepath.Dir(final)); err != nil {
 		return "", 0, err
 	}
 	return hash, size, os.Rename(tmp.Name(), final)

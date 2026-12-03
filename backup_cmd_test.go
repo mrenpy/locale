@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"locale/internal/db"
+)
+
+// "locale backup DIR" makes a whole copy — the database and the contents of
+// the attachments — for taking off the server; run again, it adds what is
+// new.
+func TestBackupCommand(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data", "locale.db")
+	run := func(input string, args ...string) (string, error) {
+		var out bytes.Buffer
+		handled, err := command(args, dbPath, strings.NewReader(input), &out)
+		if !handled {
+			t.Fatalf("%v is not a command", args)
+		}
+		return out.String(), err
+	}
+	offsite := filepath.Join(t.TempDir(), "offsite")
+	if _, err := run("", "backup", offsite); err == nil || !strings.Contains(err.Error(), "копировать нечего") {
+		t.Errorf("a copy with no database: %v", err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a copy made a database")
+	}
+	if _, err := run("long-enough\n", "adduser", "-admin", "ann"); err != nil {
+		t.Fatal(err)
+	}
+	// an attachment's content, as the server keeps it
+	data := filepath.Dir(dbPath)
+	blob := filepath.Join(data, "files", "ab", "abcdef")
+	os.MkdirAll(filepath.Dir(blob), 0o700)
+	os.WriteFile(blob, []byte("a picture"), 0o600)
+	os.WriteFile(filepath.Join(filepath.Dir(blob), "upload-123"), []byte("half an upload"), 0o600)
+
+	out, err := run("", "backup", offsite)
+	if err != nil || !strings.Contains(out, "Копия базы:") || !strings.Contains(out, "всего файлов 1, скопировано новых 1") {
+		t.Fatalf("backup: %v\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(offsite, "files", "ab", "abcdef")); string(b) != "a picture" {
+		t.Errorf("the attachment copied: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(offsite, "files", "ab", "upload-123")); err == nil {
+		t.Errorf("an upload under way was copied")
+	}
+	// the copy is the same database: it can be put back in place
+	list, _ := db.ListBackups(offsite)
+	if len(list) != 1 {
+		t.Fatalf("copies: %+v", list)
+	}
+	copied, err := db.Open(filepath.Join(offsite, list[0].Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err := copied.UserByName("ann"); err != nil || u.Role != "admin" {
+		t.Errorf("the copy: %+v, %v", u, err)
+	}
+	copied.Close()
+	// again: a new copy of the database, nothing new among the attachments
+	if out, err := run("", "backup", offsite); err != nil || !strings.Contains(out, "скопировано новых 0") {
+		t.Errorf("backup again: %v\n%s", err, out)
+	}
+	if list, _ := db.ListBackups(offsite); len(list) != 2 {
+		t.Errorf("copies after the second run: %d", len(list))
+	}
+	if _, err := run("", "backup"); err == nil || !strings.Contains(err.Error(), "укажите папку") {
+		t.Errorf("backup with no folder: %v", err)
+	}
+	// not among the live data: inside the attachments it would copy itself
+	// on every run, in the server's backups it would prune the server's copies
+	for _, dir := range []string{filepath.Join(data, "files", "copies"), filepath.Join(data, "backups")} {
+		if _, err := run("", "backup", dir); err == nil {
+			t.Errorf("a copy into %s", dir)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(data, "files", "copies")); err == nil {
+		t.Errorf("a refused copy made its folder")
+	}
+	t.Setenv("BACKUP_KEEP", "many")
+	if _, err := run("", "backup", offsite); err == nil || !strings.Contains(err.Error(), "BACKUP_KEEP") {
+		t.Errorf("a wrong BACKUP_KEEP: %v", err)
+	}
+}
+
+// The attachments may live on a bigger disk, files/ a link to them.
+func TestBackupLinkedFiles(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "data", "locale.db")
+	var out bytes.Buffer
+	if _, err := command([]string{"adduser", "-admin", "ann"}, dbPath, strings.NewReader("long-enough\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(root, "disk")
+	os.MkdirAll(filepath.Join(disk, "ab"), 0o700)
+	os.WriteFile(filepath.Join(disk, "ab", "abcdef"), []byte("a picture"), 0o600)
+	link := filepath.Join(root, "data", "files")
+	if err := os.Symlink(disk, link); err != nil {
+		if runtime.GOOS != "windows" || exec.Command("cmd", "/c", "mklink", "/J", link, disk).Run() != nil {
+			t.Skip("cannot make a link here:", err)
+		}
+	}
+	offsite := filepath.Join(root, "offsite")
+	out.Reset()
+	if _, err := command([]string{"backup", offsite}, dbPath, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("backup through a link: %v\n%s", err, out.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(offsite, "files", "ab", "abcdef")); string(b) != "a picture" {
+		t.Errorf("the attachment behind the link: %q", b)
+	}
+}
+
+// Where the database has gone, neither the server nor a command makes a new
+// one in its place: the server would then start on it, empty, as if
+// nothing happened.
+func TestKeepToTheDatabase(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data", "locale.db")
+	run := func(input string, args ...string) (string, error) {
+		var out bytes.Buffer
+		_, err := command(args, dbPath, strings.NewReader(input), &out)
+		return out.String(), err
+	}
+	if _, err := run("long-enough\n", "adduser", "-admin", "ann"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db.IdentityFile(dbPath)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a command noted the database; only the server does")
+	}
+	// the server starts: the database is noted
+	d, _, err := openData(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if _, err := os.Stat(db.IdentityFile(dbPath)); err != nil {
+		t.Fatalf("the server did not note the database: %v", err)
+	}
+	gone := func() {
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			os.Remove(p)
+		}
+	}
+	gone()
+	var ie *db.IdentityError
+	if _, _, err := openData(dbPath, true); !errors.As(err, &ie) || ie.Have != "" {
+		t.Errorf("the server where the database has gone: %v", err)
+	}
+	if _, err := run("long-enough\n", "adduser", "-admin", "bob"); err == nil || !strings.Contains(err.Error(), "говорит, что здесь была база") || !strings.Contains(err.Error(), db.IdentityFile(dbPath)) {
+		t.Errorf("a command where the database has gone: %v", err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a new database was made in its place")
+	}
+	// the server's words for it
+	advice := identityAdvice(db.CheckFile(dbPath))
+	if !strings.Contains(advice, "is missing") || !strings.Contains(advice, filepath.Join(filepath.Dir(dbPath), "backups")) || !strings.Contains(advice, "delete "+db.IdentityFile(dbPath)) {
+		t.Errorf("the server's advice: %s", advice)
+	}
+	// another database in its place
+	other, _ := db.Open(dbPath)
+	other.Close()
+	if _, _, err := openData(dbPath, true); !errors.As(err, &ie) || ie.Have == "" {
+		t.Errorf("the server with another database in place: %v", err)
+	}
+	// starting afresh on purpose
+	gone()
+	os.Remove(db.IdentityFile(dbPath))
+	if _, err := run("long-enough\n", "adduser", "-admin", "bob"); err != nil {
+		t.Errorf("a fresh start: %v", err)
+	}
+}

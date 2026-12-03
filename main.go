@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"locale/internal/db"
@@ -51,14 +52,22 @@ func main() {
 	}
 	dbPath := envOr("DB", "data/locale.db")
 
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		log.Fatalf("mkdir: %v", err)
-	}
-	database, err := db.Open(dbPath)
+	// the database: refused if it is gone or not the one its folder had,
+	// and made private (data.go)
+	database, st, err := openData(dbPath, true)
 	if err != nil {
-		log.Fatalf("db open: %v", err)
+		log.Fatal(identityAdvice(err))
 	}
 	defer database.Close()
+	if st.adopted {
+		log.Printf("note: the database was made by an earlier version and had no identity; it took the one noted in %s", db.IdentityFile(dbPath))
+	}
+	if st.private != nil {
+		log.Printf("note: could not make all the data private: %v", st.private)
+	}
+	if len(st.narrowed) > 0 {
+		log.Printf("note: made private, readable by this user only from now on: %s", strings.Join(st.narrowed, ", "))
+	}
 
 	// Machine suggestions are optional: they turn on when the environment
 	// names a language-model provider and its key (see README).
@@ -86,13 +95,14 @@ func main() {
 	// how many tokens of the file go along as context. Unset keeps the defaults.
 	srv.SetFileTranslation(envInt("LLM_BATCH_LINES", 1, 200), envInt("LLM_CONTEXT_TOKENS", 2000, 2000000))
 
-	// Copies of the database: one a day into <data dir>/backups, the newest
-	// BACKUP_KEEP kept (0 turns them off).
+	// Copies of the database: one a day into <data dir>/backups. Kept are the
+	// newest few and one for each of the last BACKUP_KEEP days (0 turns the
+	// copies off).
 	keep := 14
 	if v := os.Getenv("BACKUP_KEEP"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
-			log.Fatalf("BACKUP_KEEP=%q: want a number of copies to keep, 0 to turn backups off", v)
+			log.Fatalf("BACKUP_KEEP=%q: want a number of days to keep copies for, 0 to turn backups off", v)
 		}
 		keep = n
 	}

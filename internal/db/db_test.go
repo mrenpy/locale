@@ -261,7 +261,6 @@ func TestBackup(t *testing.T) {
 	if list, err := ListBackups(dir); err != nil || list != nil {
 		t.Fatalf("no directory yet: %v %v", list, err)
 	}
-	var names []string
 	for i := 0; i < 3; i++ {
 		b, err := d.Backup(dir, 2)
 		if err != nil {
@@ -270,16 +269,14 @@ func TestBackup(t *testing.T) {
 		if !IsBackupName(b.Name) || b.Size == 0 {
 			t.Errorf("backup: %+v", b)
 		}
-		names = append(names, b.Name)
 	}
 	list, _ := ListBackups(dir)
-	if len(list) != 2 {
-		t.Fatalf("kept %d copies, want 2: %+v", len(list), list)
+	if len(list) != 3 {
+		t.Fatalf("kept %d copies, want all 3 (the newest few are always kept): %+v", len(list), list)
 	}
-	for _, b := range list {
-		if b.Name == names[0] {
-			t.Errorf("the oldest copy %s was not removed", names[0])
-		}
+	// nothing half-written is left about
+	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
+		t.Errorf("the folder holds %d files", len(entries))
 	}
 
 	// a copy is a complete database of its own
