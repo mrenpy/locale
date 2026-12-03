@@ -260,26 +260,60 @@ func copyContents(src, dst, tmpDir string) (added, total int, err error) {
 // errSourceGone says the file to copy was deleted before it could be read.
 var errSourceGone = errors.New("the source is gone")
 
-// within says whether path is dir or inside it, as far as can be told on
-// the way there (links resolved where they exist).
+// within says whether path is dir or inside it. Folders are told apart as
+// the system sees them (os.SameFile), not by how they are spelt: the same
+// folder may be reached through a link or a junction, or spelt with a short
+// name (C:\Users\RUNNER~1) or through /var for /private/var on macOS. Of
+// what is not made yet, the nearest folder above it that exists is compared,
+// and the rest by name.
 func within(path, dir string) bool {
-	p, d := resolved(path), resolved(dir)
-	rel, err := filepath.Rel(d, p)
-	return err == nil && (rel == "." || !strings.HasPrefix(rel, ".."))
+	base, below := existingPart(dir)
+	p, rest := absolute(path), ""
+	for {
+		if fi, err := os.Stat(p); err == nil && base != nil && os.SameFile(fi, base) {
+			return under(rest, below)
+		}
+		up := filepath.Dir(p)
+		if up == p {
+			break
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = up
+	}
+	// nothing of dir exists, not even its disk: only the names are left
+	return base == nil && under(absolute(path), absolute(dir))
 }
 
-func samePlace(a, b string) bool { return resolved(a) == resolved(b) }
+func samePlace(a, b string) bool { return within(a, b) && within(b, a) }
 
-// resolved is path made absolute, with links resolved where it exists.
-func resolved(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
+// existingPart splits path into the nearest folder that exists on the way
+// to it, and the rest below that folder.
+func existingPart(path string) (os.FileInfo, string) {
+	p, below := absolute(path), ""
+	for {
+		if fi, err := os.Stat(p); err == nil {
+			return fi, below
+		}
+		up := filepath.Dir(p)
+		if up == p {
+			return nil, ""
+		}
+		below = filepath.Join(filepath.Base(p), below)
+		p = up
 	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return real
+}
+
+// under compares by name only: path is dir or below it.
+func under(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func absolute(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
 	}
-	return abs
+	return filepath.Clean(path)
 }
 
 func copyFile(src, dst, tmpDir string) error {

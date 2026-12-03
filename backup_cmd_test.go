@@ -117,6 +117,53 @@ func TestBackupLinkedFiles(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(offsite, "files", "ab", "abcdef")); string(b) != "a picture" {
 		t.Errorf("the attachment behind the link: %q", b)
 	}
+	// a folder not made yet among the attachments is refused whichever way
+	// it is spelt: through the link, or where the link leads
+	for _, dir := range []string{filepath.Join(link, "copies"), filepath.Join(disk, "copies")} {
+		out.Reset()
+		if _, err := command([]string{"backup", dir}, dbPath, strings.NewReader(""), &out); err == nil {
+			t.Errorf("a copy into %s", dir)
+		}
+		if _, err := os.Stat(dir); err == nil {
+			t.Errorf("a refused copy made %s", dir)
+		}
+	}
+}
+
+// The guard of the copy's folder tells where a folder is the same whether it
+// exists yet or not, and a neighbour with a longer name is not inside.
+func TestBackupGuardPlaces(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	files := filepath.Join(data, "files")
+	backups := filepath.Join(data, "backups")
+	check := func(when string) {
+		t.Helper()
+		for _, c := range []struct {
+			path, dir string
+			want      bool
+		}{
+			{filepath.Join(files, "copies"), files, true},
+			{files, files, true},
+			{files + string(filepath.Separator), files, true},
+			{filepath.Join(data, "files-old"), files, false},
+			{data, files, false},
+			{filepath.Join(data, "..files"), data, true},
+		} {
+			if got := within(c.path, c.dir); got != c.want {
+				t.Errorf("%s: within(%s, %s) = %v", when, c.path, c.dir, got)
+			}
+		}
+		if !samePlace(backups+string(filepath.Separator), backups) || samePlace(filepath.Join(backups, "old"), backups) || samePlace(data, backups) {
+			t.Errorf("%s: samePlace is wrong", when)
+		}
+	}
+	check("not made yet")
+	for _, dir := range []string{files, backups, filepath.Join(data, "files-old"), filepath.Join(data, "..files")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("made")
 }
 
 // Where the database has gone, neither the server nor a command makes a new
