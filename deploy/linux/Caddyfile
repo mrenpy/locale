@@ -1,0 +1,26 @@
+# Caddy перед locale (README, «Работа в интернете: HTTPS»):
+# /etc/caddy/Caddyfile. Caddy сам получает и продлевает сертификат для этого
+# имени и переадресует с http:// на https://. Вместо locale.example.com —
+# ваш домен, тот же, что в PUBLIC_URL. После правки:
+#   sudo systemctl reload caddy
+#
+# Ключи приглашений бывают в адресе (/register?invite=…) и в заголовке
+# Referer, и в журналы они попадать не должны. Поэтому журнала запросов
+# здесь нет: его пишет сам locale (ACCESS_LOG=1) — без ключей и с тем, кто
+# вошёл. А из журнала ошибок Caddy (sudo journalctl -u caddy), куда запрос
+# попадает, например, пока locale перезапускается, ключ и Referer
+# вырезаются.
+{
+	log default {
+		format filter {
+			request>uri query {
+				delete invite
+			}
+			request>headers>Referer delete
+		}
+	}
+}
+
+locale.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

@@ -1,0 +1,17 @@
+# Целая копия locale каждую ночь (README, «Копии вне сервера»):
+# /etc/systemd/system/locale-backup.timer, рядом с locale-backup.service.
+#   sudo systemctl enable --now locale-backup.timer
+#   systemctl list-timers locale-backup.timer
+
+[Unit]
+Description=locale: целая копия каждую ночь
+Documentation=https://github.com/mrenpy/locale
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=30min
+# сервер был выключен ночью — копия будет сделана при включении
+Persistent=true
+
+[Install]
+WantedBy=timers.target

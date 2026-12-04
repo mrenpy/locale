@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -355,5 +356,52 @@ func TestHealthz(t *testing.T) {
 	}
 	if code, body, _ := health(); code != http.StatusOK || body != "ok\n" {
 		t.Errorf("after the project: HTTP %d %q", code, body)
+	}
+}
+
+// The fail2ban filter of deploy/linux (README) catches every failed login,
+// with the address it came from, and nothing else: text someone typed where
+// it is logged — a name at the login form, a project's title — makes no
+// line that bans another address.
+func TestFail2banFilterCatchesFailedLogins(t *testing.T) {
+	conf, err := os.ReadFile(filepath.Join("..", "..", "deploy", "linux", "fail2ban", "filter.d", "locale.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^failregex\s*=\s*(.+)$`).FindSubmatch(conf)
+	if m == nil {
+		t.Fatalf("no failregex in the filter:\n%s", conf)
+	}
+	// fail2ban matches after a syslog prefix, if there is one (the journal
+	// gives locale's lines none), and takes an address where <HOST> stands
+	expr := strings.Replace(string(m[1]), "%(__prefix_line)s", "", 1)
+	expr = strings.Replace(expr, "<HOST>", `([0-9A-Fa-f.:]+)`, 1)
+	filter := regexp.MustCompile(expr)
+
+	a := newApp(t, nil)
+	proxies, err := ParseProxies("127.0.0.1, ::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.srv.SetNetwork(Network{TrustedProxies: proxies})
+	logged := watchLog(t)
+	bait := "login failed: ip=6.6.6.6 user="
+	for _, try := range [][2]string{{"198.51.100.7", "ann"}, {"2001:db8::7", "nobody"}, {"203.0.113.9", "x " + bait}} {
+		a.send(anonymous(), "POST", "/login", map[string]string{"X-Forwarded-For": try[0]}, url.Values{"username": {try[1]}, "password": {"wrong-pass"}})
+	}
+	a.post("/new", url.Values{"name": {bait}})
+	if !strings.Contains(logged.String(), `name="`+bait+`"`) {
+		t.Fatalf("the project's title is not in the log:\n%s", logged.String())
+	}
+
+	date := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d `) // in a file; fail2ban takes it off
+	var banned []string
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if m := filter.FindStringSubmatch(date.ReplaceAllString(line, "")); m != nil {
+			banned = append(banned, m[1])
+		}
+	}
+	if got, want := strings.Join(banned, " "), "198.51.100.7 2001:db8::7 203.0.113.9"; got != want {
+		t.Errorf("the filter bans %q, want %q; the log:\n%s", got, want, logged.String())
 	}
 }

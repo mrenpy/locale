@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 
 	"locale/internal/db"
@@ -27,6 +28,16 @@ func openData(path string, note bool) (*db.DB, dataState, error) {
 	var st dataState
 	if err := db.CheckFile(path); err != nil {
 		return nil, st, err
+	}
+	// a file of the database this user cannot write — a copy put back by
+	// root under a service's own user, say — would fail deep in SQLite with
+	// no word of why; refused here, it gets the advice for ErrPermission
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		if f, err := os.OpenFile(name, os.O_RDWR, 0); err == nil {
+			f.Close()
+		} else if errors.Is(err, fs.ErrPermission) {
+			return nil, st, err
+		}
 	}
 	if err := db.MakeDir(filepath.Dir(path)); err != nil {
 		return nil, st, err

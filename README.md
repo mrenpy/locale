@@ -52,7 +52,8 @@
   переводы не теряются.
 - История каждой правки с возвратом и автоматические резервные копии базы.
 - Работа в интернете: HTTPS (через прокси или свой), вход по приглашениям,
-  защита от подбора паролей.
+  защита от подбора паролей, журнал событий безопасности; готовые файлы для
+  сервера на Linux — служба systemd, Caddy, fail2ban, ночные копии.
 - Интерфейс на русском; светлая и тёмная тема (по умолчанию — как в системе).
 
 ## Запуск
@@ -168,10 +169,25 @@ HTTPS: иначе пароли и вход видны всем, через чь�
 HTTPS. Файл `Caddyfile`:
 
 ```
+{
+	log default {
+		format filter {
+			request>uri query {
+				delete invite
+			}
+			request>headers>Referer delete
+		}
+	}
+}
+
 locale.example.com {
 	reverse_proxy 127.0.0.1:8080
 }
 ```
+
+Главное — блок `locale.example.com`. Блок над ним вырезает ключи
+приглашений из журнала ошибок Caddy: туда запрос попадает, например, пока
+locale перезапускается. Тот же файл с пояснениями — `deploy/linux/Caddyfile`.
 
 locale при этом слушает только свой компьютер, чтобы к нему нельзя было
 прийти в обход Caddy:
@@ -184,7 +200,8 @@ $env:TRUSTED_PROXIES = "127.0.0.1,::1"
 ```
 
 На Linux то же самое:
-`ADDR=127.0.0.1:8080 PUBLIC_URL=https://locale.example.com TRUSTED_PROXIES=127.0.0.1,::1 ./locale`.
+`ADDR=127.0.0.1:8080 PUBLIC_URL=https://locale.example.com TRUSTED_PROXIES=127.0.0.1,::1 ./locale`;
+как сделать из этого службу — раздел «Сервер на Linux» ниже.
 `TRUSTED_PROXIES` говорит, что адрес клиента можно брать из заголовка,
 который добавляет Caddy; без него все запросы выглядели бы пришедшими с самого
 сервера — один счёт неудачных входов на весь интернет, — поэтому с
@@ -192,7 +209,10 @@ $env:TRUSTED_PROXIES = "127.0.0.1,::1"
 вместо Caddy nginx — ему нужны `proxy_set_header Host $host;`,
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`,
 `client_max_body_size 260m;` и `proxy_read_timeout 180s;`, а сертификат —
-через certbot. Если прокси передаёт свой `Host` вместо адреса из браузера и
+через certbot. nginx пишет адреса целиком, вместе с ключами приглашений
+(`/register?invite=…`), в журнал запросов, а пока locale не отвечает — и в
+журнал ошибок. Журнал запросов для этого сайта выключите
+(`access_log off;`), а журнал ошибок берегите как пароли. Если прокси передаёт свой `Host` вместо адреса из браузера и
 `PUBLIC_URL` не задан, браузеры, которые не сообщают, с сайта ли это
 пришла форма (старые, а по обычному HTTP — все), получат на каждую форму
 отказ «отправлено с чужого сайта». То же относится к прокси без HTTPS.
@@ -224,8 +244,9 @@ Let's Encrypt проверяет домен только на портах 443 �
 переадресует. Неудачные TLS-соединения — их без конца открывают сканеры —
 попадают в журнал не чаще раза в минуту, с их числом. На Linux программе
 нужно право занимать порты ниже 1024: `sudo setcap
-cap_net_bind_service=+ep ./locale` (или `AmbientCapabilities=CAP_NET_BIND_SERVICE`
-в службе systemd).
+cap_net_bind_service=+ep ./locale` (у службы systemd — строки с
+`CAP_NET_BIND_SERVICE` в `deploy/linux/locale.service`, раздел «Сервер на
+Linux»).
 
 **Что меняется по HTTPS** (в обоих способах):
 
@@ -250,7 +271,7 @@ cap_net_bind_service=+ep ./locale` (или `AmbientCapabilities=CAP_NET_BIND_SER
 ### Журнал и проверка работы
 
 locale пишет журнал в поток ошибок: в консоль, а у службы systemd — в
-журнал службы (`journalctl -u locale`).
+журнал службы (`sudo journalctl -u locale`).
 
 **События безопасности** пишутся всегда, по строке на событие:
 
@@ -262,7 +283,7 @@ audit: role changed: ip=203.0.113.7 user="ann" account="bob" role=admin was=tran
 подробности. Имена людей, названия и пути файлов — в кавычках (адрес
 проекта, язык и имя копии базы — без: пробелов в них не бывает); перенос строки,
 набранный в названии проекта, записывается как `\n` и новой строки не
-начинает. Все события сразу: `journalctl -u locale -g '^audit: '` (у
+начинает. Все события сразу: `sudo journalctl -u locale -g '^audit: '` (у
 службы systemd строка начинается прямо с события — дату ставит журнал).
 Ищите с начала строки (`^`), как в правиле fail2ban: `audit:` в середине
 строки может оказаться и в имени, набранном при входе, и в адресе запроса
@@ -294,9 +315,10 @@ refused`, `session ended` (пять неверных текущих пароле
 бот). Команды на сервере (`adduser`, `passwd`, `backup`) в журнал службы не
 пишут.
 
-**Журнал запросов** выключен: перед locale обычно стоит прокси со своим
-журналом. `ACCESS_LOG=1` добавляет строку на каждый запрос — с тем, кто его
-сделал:
+**Журнал запросов** выключен. Caddy из примера (`deploy/linux/Caddyfile`)
+своего журнала запросов не ведёт: в нём оказались бы ключи приглашений. Из
+журнала ошибок Caddy ключ вырезается. `ACCESS_LOG=1` добавляет строку на
+каждый запрос — с тем, кто его сделал:
 
 ```
 access: ip=203.0.113.7 user="ann" GET /The_Question/russian 200 5321 14ms
@@ -319,6 +341,148 @@ Let's Encrypt и переадресация на HTTPS.
 curl -fsS https://locale.example.com/healthz
 ```
 
+### Сервер на Linux
+
+Готовые файлы для сервера лежат в папке `deploy/linux` — в репозитории и в
+архивах для Linux:
+
+- служба systemd;
+- настройки;
+- `Caddyfile`;
+- фильтр и правило fail2ban;
+- ночная целая копия с отправкой её с сервера.
+
+Пути в них такие: программа — `/opt/locale/locale`, настройки —
+`/etc/locale/locale.env`, данные — `/var/lib/locale`. Команды ниже — для
+Debian и Ubuntu; их выполняют в папке распакованного архива.
+
+1. **Пользователь, программа, настройки.** locale работает от своего
+   пользователя без входа в систему:
+
+   ```
+   sudo useradd --system --home-dir /var/lib/locale --shell /usr/sbin/nologin locale
+   sudo install -D -m 755 locale /opt/locale/locale
+   sudo install -D -m 600 deploy/linux/locale.env /etc/locale/locale.env
+   ```
+
+   В `/etc/locale/locale.env` замените `locale.example.com` своим доменом.
+   Там же включаются журнал запросов и подсказки модели. Файл доступен
+   только root: его читает сам systemd, а в нём бывают ключи.
+
+2. **Служба:**
+
+   ```
+   sudo cp deploy/linux/locale.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now locale
+   sudo journalctl -u locale
+   ```
+
+   Служба пишет только в `/var/lib/locale` и не видит домашних папок,
+   других процессов и устройств. Если locale упадёт, служба его
+   перезапустит. Если он пять раз за 10 минут не сможет запуститься,
+   служба остановится. Так бывает, например, когда пропала база; что
+   делать, сказано в журнале. Исправив, запустите службу снова:
+   `sudo systemctl reset-failed locale`, затем `sudo systemctl start locale`.
+
+3. **Первый админ** — от пользователя службы:
+
+   ```
+   sudo -u locale env DB=/var/lib/locale/locale.db /opt/locale/locale adduser -admin ИМЯ
+   ```
+
+   Пока админа нет, сервер пишет эту команду в журнал при запуске. Так же
+   запускают `passwd` и `backup`; без sudo, от root —
+   `runuser -u locale -- env DB=…`. От root команда тоже сработает, но
+   файл, который она создаст в `/var/lib/locale`, может оказаться
+   недоступен серверу.
+
+4. **Caddy.** Установите Caddy ([caddyserver.com/docs/install](https://caddyserver.com/docs/install)).
+   Положите `deploy/linux/Caddyfile` в `/etc/caddy/Caddyfile`, впишите
+   свой домен и выполните `sudo systemctl reload caddy`. В межсетевом
+   экране откройте порты 80 и 443: например, `sudo ufw allow 80,443/tcp`
+   и `sudo ufw allow 443/udp` (HTTP/3). Порт 8080 открывать не нужно:
+   locale слушает только этот компьютер. Проверка —
+   `curl -fsS https://ваш-домен/healthz`.
+
+5. **fail2ban** закрывает порты 80 и 443 — TCP и UDP (HTTP/3) — для
+   адресов, с которых подбирают пароли (раздел «Защита входа»):
+
+   ```
+   sudo apt install fail2ban
+   sudo cp deploy/linux/fail2ban/filter.d/locale.conf /etc/fail2ban/filter.d/
+   sudo cp deploy/linux/fail2ban/jail.d/locale.local /etc/fail2ban/jail.d/
+   sudo systemctl restart fail2ban
+   sudo fail2ban-client status locale
+   ```
+
+   В **Debian 12** пакет fail2ban старый (1.0.2-2). Без rsyslog он не
+   запускается: его встроенное правило для ssh ищет файл журнала, которого
+   нет. А адреса он закрывает через iptables, которого в Debian 12 тоже нет.
+   Перед `restart` создайте `/etc/fail2ban/jail.d/debian12.local` — так это
+   исправлено в Debian 13:
+
+   ```
+   [DEFAULT]
+   banaction = nftables
+   banaction_allports = nftables[type=allports]
+
+   [sshd]
+   backend = systemd
+   journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
+   ```
+
+   `fail2ban-client status` показывает адрес закрытым, даже если закрыть
+   его не вышло. Проверить, правда ли он закрыт, можно так:
+   `sudo nft list ruleset | grep АДРЕС`.
+
+6. **Копии вне сервера.** Каждую ночь в `/var/lib/locale-backup`
+   появляется целая копия, как от команды `backup` (раздел «История
+   правок и резервные копии»). Затем её уносит с сервера rclone, restic
+   или rsync: в `locale-backup.service` раскомментируйте строку нужной
+   программы и подставьте своё хранилище. Эти программы запускаются от
+   root, с окружением root (`HOME=/root`), и берут настройки и ключи из
+   папок root, как при обычной настройке; locale ключей от хранилищ не
+   знает.
+
+   ```
+   sudo cp deploy/linux/locale-backup.service deploy/linux/locale-backup.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl start locale-backup
+   sudo journalctl -u locale-backup
+   sudo systemctl enable --now locale-backup.timer
+   ```
+
+**Свой HTTPS вместо Caddy.** Сначала остановите Caddy — порты 80 и 443
+займёт locale: `sudo systemctl disable --now caddy`. В `locale.env`
+закомментируйте три строки про Caddy и задайте `TLS_DOMAIN`. В
+`locale.service` раскомментируйте две строки с `CAP_NET_BIND_SERVICE` —
+право занимать эти порты. Затем `sudo systemctl daemon-reload` и
+`sudo systemctl restart locale`. Сертификаты хранятся в
+`/var/lib/locale/autocert`.
+
+**Обновление.** Прочитайте в заметках к релизу раздел «Важно при
+обновлении», распакуйте новый архив и выполните:
+
+```
+sudo install -m 755 locale /opt/locale/locale
+sudo systemctl restart locale
+```
+
+**Вернуть копию базы** — от пользователя службы, чтобы файл остался его.
+Файл, положенный от root, сервер открыть не сможет и скажет об этом в
+журнале. Список копий — `sudo ls /var/lib/locale/backups`, а дальше:
+
+```
+sudo systemctl stop locale
+sudo -u locale cp /var/lib/locale/backups/locale-ГГГГ-ММ-ДД-ЧЧММСС.db /var/lib/locale/locale.db
+sudo -u locale rm -f /var/lib/locale/locale.db-wal /var/lib/locale/locale.db-shm
+sudo systemctl start locale
+```
+
+**Журнал:** `sudo journalctl -u locale -f`, события безопасности —
+`sudo journalctl -u locale -g '^audit: '`.
+
 ## Пользователи и вход
 
 **Первый админ** создаётся на сервере, а не на сайте — иначе админом стал
@@ -331,7 +495,8 @@ curl -fsS https://locale.example.com/healthz
 На Linux и macOS — `./locale adduser -admin ИМЯ` (просто `locale` там —
 системная команда). Пока админа нет, сервер при запуске пишет в журнал точную
 команду для себя — с полным путём к программе и к базе; на Windows — для
-PowerShell и для cmd.exe.
+PowerShell и для cmd.exe, у службы systemd со своим пользователем — через
+`sudo -u` этого пользователя (раздел «Сервер на Linux»).
 
 Те же команды работают и потом, в том числе пока сервер запущен:
 
@@ -420,9 +585,11 @@ Windows PowerShell 5.1 передаёт по конвейеру кириллиц
 Каждая неудачная попытка пишется в журнал: `login failed: ip=… user="…"`;
 ошибки знакомых браузеров — `login failed (known browser): …`; первая
 попытка, отклонённая паузой аккаунта, — `login refused: ip=…`. По строкам
-`login failed: ip=` можно настроить fail2ban. Правило должно быть привязано к
-началу сообщения (`^`), иначе его можно обмануть именем пользователя или
-другим текстом в журнале. Фильтр `/etc/fail2ban/filter.d/locale.conf`:
+`login failed: ip=` можно настроить fail2ban; готовые фильтр и правило —
+в `deploy/linux/fail2ban` (раздел «Сервер на Linux»). Правило должно быть
+привязано к началу сообщения (`^`): иначе его можно обмануть текстом,
+набранным в другом месте и попавшим в журнал, — например, названием
+проекта. Фильтр `/etc/fail2ban/filter.d/locale.conf`:
 
 ```
 [INCLUDES]
@@ -434,11 +601,14 @@ failregex = ^%(__prefix_line)slogin failed: ip=<HOST> user=
 ```
 
 Если locale работает как служба systemd, его строки идут в журнал systemd
-(там у них нет своей даты — её ставит журнал), и в `jail.local` нужны
-`backend = systemd` и `journalmatch = _SYSTEMD_UNIT=locale.service`. Если
-журнал пишется в файл, — `logpath` с путём к нему: дату в начале строки
-fail2ban вырежет сам. Проверьте фильтр на своём журнале:
-`fail2ban-regex systemd-journal /etc/fail2ban/filter.d/locale.conf` (или путь
+(там у них нет своей даты — её ставит журнал), и в правиле нужны
+`backend = systemd` и `journalmatch = _SYSTEMD_UNIT=locale.service` — так
+сделано в `deploy/linux/fail2ban/jail.d/locale.local`: 10 неудачных входов с
+адреса за 10 минут закрывают ему порты 80 и 443 на час. Закрывать надо и
+TCP, и UDP (`protocol = tcp,udp`): Caddy отвечает и по HTTP/3, через UDP.
+Если журнал пишется в файл, — `logpath` с путём к нему: дату в начале
+строки fail2ban вырежет сам. Проверьте фильтр на своём журнале:
+`sudo fail2ban-regex systemd-journal /etc/fail2ban/filter.d/locale.conf` (или путь
 к файлу журнала вместо `systemd-journal`) — он должен найти строки
 `login failed`. Учтите: fail2ban
 закрывает адрес целиком, и знакомые браузеры с этого адреса тоже не войдут.
@@ -910,6 +1080,9 @@ locale заведёт новую пустую базу, а в журнале н�
 `backups` сервера и не внутри `files`. Команду можно запускать, пока сервер
 работает, — с тем же `DB`, что у сервера. Унести папку с сервера —
 задача rclone, restic или rsync по расписанию (cron или таймер systemd).
+Готовый таймер, который каждую ночь делает целую копию и уносит её одной из
+этих программ, — `deploy/linux/locale-backup.timer` и
+`locale-backup.service` (раздел «Сервер на Linux»).
 
 ## Контекст игры
 

@@ -1,0 +1,68 @@
+# locale как служба systemd (README, «Сервер на Linux»):
+# /etc/systemd/system/locale.service. Потом:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now locale
+# Журнал — sudo journalctl -u locale. Свои изменения поверх этого файла
+# удобно держать отдельно: sudo systemctl edit locale.
+
+[Unit]
+Description=locale: перевод игр на Ren'Py
+Documentation=https://github.com/mrenpy/locale
+After=network-online.target
+Wants=network-online.target
+# если locale не запускается — например, база пропала (в журнале сказано,
+# что делать), — после пяти попыток за 10 минут служба останавливается;
+# исправив, запустите её снова: sudo systemctl reset-failed locale, затем
+# sudo systemctl start locale
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+User=locale
+Group=locale
+ExecStart=/opt/locale/locale
+# настройки и ключи моделей; файл читает сам systemd, поэтому он может быть
+# доступен только root
+EnvironmentFile=/etc/locale/locale.env
+# /var/lib/locale — база, её копии, вложения, сертификаты; только для locale
+StateDirectory=locale
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/locale
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+
+# Никаких особых прав. Свой HTTPS без Caddy (TLS_DOMAIN) занимает порты 80
+# и 443 — для него раскомментируйте две строки под этой (именно под ней:
+# пустая строка сбрасывает список прав, и всё, что выше, пропадёт).
+CapabilityBoundingSet=
+#CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Защита: locale пишет только в свою папку, не видит домашних папок,
+# других процессов и устройств, не получает новых прав и не трогает ядро.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

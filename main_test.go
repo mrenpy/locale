@@ -487,6 +487,25 @@ func TestAccountCommands(t *testing.T) {
 	if runtime.GOOS == "windows" && (!strings.Contains(cmd, "PowerShell: ") || !strings.Contains(cmd, `cmd.exe:    set "DB=`+abs+`"`)) {
 		t.Errorf("the command on Windows, for both shells: %s", cmd)
 	}
+	// a service of systemd with a user of its own (deploy/linux) gets the
+	// command as that user, so that what it writes stays the server's; what
+	// tells a service is its stderr being the journal (journal_linux_test.go),
+	// not systemd's variables, which a desktop's terminal may have inherited
+	t.Setenv("JOURNAL_STREAM", "")
+	t.Setenv("INVOCATION_ID", "8f2c0e1d")
+	if u := serviceUser(); u != "" {
+		t.Errorf("not a service, but the user %q", u)
+	}
+	if runtime.GOOS != "windows" {
+		was := serviceUser
+		serviceUser = func() string { return "locale" }
+		cmd := adminCommand(filepath.Join("data", "locale.db"))
+		serviceUser = was
+		exe, _ := os.Executable()
+		if want := "sudo -u locale env DB=" + shQuote(abs) + " " + shQuote(exe) + " adduser -admin NAME"; cmd != want {
+			t.Errorf("the command for a service:\n%s\nwant\n%s", cmd, want)
+		}
+	}
 	// every quote PowerShell knows is doubled in a quoted path
 	if q := psQuote(`C:\O’Brien's ‘dir’`); q != `'C:\O’’Brien''s ‘‘dir’’'` {
 		t.Errorf("quoted for PowerShell: %s", q)

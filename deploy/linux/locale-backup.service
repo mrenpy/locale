@@ -1,0 +1,59 @@
+# Целая копия locale — база и вложения — и отправка её с сервера (README,
+# «Копии вне сервера»): /etc/systemd/system/locale-backup.service.
+# Запускает её таймер locale-backup.timer; проверить вручную:
+#   sudo systemctl start locale-backup
+#   sudo journalctl -u locale-backup
+
+[Unit]
+Description=locale: целая копия для хранения вне сервера
+Documentation=https://github.com/mrenpy/locale
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=locale
+Group=locale
+# те же DB и BACKUP_KEEP, что у сервера
+EnvironmentFile=/etc/locale/locale.env
+# /var/lib/locale — база сервера, /var/lib/locale-backup — целая копия:
+# копии базы и рядом папка files с вложениями
+StateDirectory=locale locale-backup
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/locale/locale backup /var/lib/locale-backup
+
+# Унести копию с сервера — одной из строк ниже: раскомментируйте и
+# подставьте своё. «+» запускает её от root, а строка Environment — с
+# окружением root (иначе HOME была бы папкой locale, и программа искала бы
+# настройки там, где их может подменить сам locale). Так настройки и ключи
+# лежат в папках root, как при обычной настройке этих программ; locale
+# ключей от хранилищ не знает.
+Environment=HOME=/root USER=root LOGNAME=root
+#
+# rclone — облачное хранилище, настроенное командой sudo rclone config:
+#ExecStartPost=+/usr/bin/rclone sync /var/lib/locale-backup remote:locale
+# restic — хранилище со снимками за каждый день (сначала restic init;
+# старые снимки убирает restic forget):
+#ExecStartPost=+/usr/bin/restic --repo sftp:backup@backup.example.com:/srv/restic/locale --password-file /root/.config/restic/password backup /var/lib/locale-backup
+# rsync — другой сервер по ssh, с ключом root (сначала один раз войдите
+# туда вручную: sudo ssh backup@backup.example.com):
+#ExecStartPost=+/usr/bin/rsync -a --delete /var/lib/locale-backup/ backup@backup.example.com:locale/
+
+# не мешать серверу
+Nice=10
+IOSchedulingClass=idle
+
+# Защита — для самой копии; строки с «+» под неё не попадают.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

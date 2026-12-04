@@ -1,0 +1,22 @@
+# Правило fail2ban для locale (README, «Защита входа»):
+# /etc/fail2ban/jail.d/locale.local, фильтр — filter.d/locale.conf. Потом:
+#   sudo systemctl restart fail2ban
+#   sudo fail2ban-client status locale
+# Сайт закрывается для адреса целиком, вместе со знакомыми браузерами с
+# него: если через один адрес (офис, провайдер) работают несколько человек,
+# поднимите maxretry или выключите правило — у locale есть свои паузы.
+
+[locale]
+enabled = true
+filter = locale
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=locale.service
+# и TCP, и UDP: Caddy отвечает и по HTTP/3 (UDP 443) — закрыв только TCP,
+# адрес продолжил бы подбирать пароли по нему. Порты — числами: имени
+# http для UDP iptables не знает.
+port = 80,443
+protocol = tcp,udp
+# 10 неудачных входов за 10 минут — адрес закрыт на час
+maxretry = 10
+findtime = 10m
+bantime = 1h

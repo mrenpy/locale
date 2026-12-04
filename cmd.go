@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -461,7 +462,9 @@ func setPassword(dbPath, name string, in io.Reader, out io.Writer) error {
 
 // adminCommand is the command that makes an admin for the server that runs
 // now: this very program, by its full path, and its database — on Windows
-// for PowerShell and for cmd.exe, one a line.
+// for PowerShell and for cmd.exe, one a line. A service with a user of its
+// own gets it as that user: run as root, the command could leave a file in
+// the data the server cannot read.
 func adminCommand(dbPath string) string {
 	exe, err := os.Executable()
 	if err != nil {
@@ -476,7 +479,29 @@ func adminCommand(dbPath string) string {
 		return fmt.Sprintf("PowerShell: $env:DB = %s; & %s adduser -admin NAME\n\tcmd.exe:    set \"DB=%s\" && \"%s\" adduser -admin NAME",
 			psQuote(abs), psQuote(exe), abs, exe)
 	}
+	if name := serviceUser(); name != "" {
+		// env, not sudo's own VAR=value: sudo lets that through only where
+		// its rules allow
+		return fmt.Sprintf("sudo -u %s env DB=%s %s adduser -admin NAME", shQuote(name), shQuote(abs), shQuote(exe))
+	}
 	return fmt.Sprintf("DB=%s %s adduser -admin NAME", shQuote(abs), shQuote(exe))
+}
+
+// serviceUser is the user locale runs as when systemd started it as a
+// system service under a user other than root (User=, deploy/linux), or
+// "". A service is told by its stderr being the journal: the variables
+// systemd sets for one leak into the terminals of a desktop. A user's own
+// service (MANAGERPID) is not one — whoever runs the command is its user
+// anyway. A user without a name — systemd's DynamicUser= — is given by
+// number, as sudo takes it.
+var serviceUser = func() string {
+	if !stderrIsJournal() || os.Getenv("MANAGERPID") != "" || os.Geteuid() <= 0 {
+		return ""
+	}
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return "#" + strconv.Itoa(os.Geteuid())
 }
 
 // shQuote and psQuote put a path in quotes for a POSIX shell and for

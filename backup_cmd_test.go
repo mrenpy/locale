@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -223,5 +224,28 @@ func TestKeepToTheDatabase(t *testing.T) {
 	os.Remove(db.IdentityFile(dbPath))
 	if _, err := run("long-enough\n", "adduser", "-admin", "bob"); err != nil {
 		t.Errorf("a fresh start: %v", err)
+	}
+}
+
+// A file of the database the server's user cannot write — a copy put back
+// by root under a service's own user — is refused with the cure, not left
+// to fail in SQLite with no word of why.
+func TestUnwritableDatabaseIsNamed(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root writes anything")
+	}
+	dbPath := filepath.Join(t.TempDir(), "locale.db")
+	d, _, err := openData(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if err := os.Chmod(dbPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dbPath, 0o600) }) // or Windows cannot remove it
+	_, _, err = openData(dbPath, true)
+	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(identityAdvice(err), "chown") {
+		t.Errorf("a database this user cannot write: %v", err)
 	}
 }

@@ -1,0 +1,168 @@
+# The Linux examples (deploy/linux) set up on a real Ubuntu with systemd,
+# step by step as README («Сервер на Linux») says, and seen to work: the
+# service starts in its sandbox and answers, its first admin is made by the
+# command its log gives, fail2ban bans an address that keeps failing to log
+# in, the nightly copy is made and carried off, Caddy passes requests
+# through without letting a client choose its own address, and locale's own
+# HTTPS gets its ports. The Go tests (deploy_test.go) check what can be
+# checked anywhere; this checks what only a Linux server can.
+name: Linux examples
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux examples (systemd, Caddy, fail2ban)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CADDY_VERSION: 2.11.9
+      # sha512 of caddy_2.11.9_linux_amd64.tar.gz, from the release's checksums
+      CADDY_SHA512: 0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: CGO_ENABLED=0 go build -trimpath -o locale .
+
+      - name: Install the service as README says
+        run: |
+          set -eux
+          sudo useradd --system --home-dir /var/lib/locale --shell /usr/sbin/nologin locale
+          sudo install -D -m 755 locale /opt/locale/locale
+          sudo install -D -m 600 deploy/linux/locale.env /etc/locale/locale.env
+          sudo cp deploy/linux/locale.service /etc/systemd/system/
+          sudo cp deploy/linux/locale-backup.service deploy/linux/locale-backup.timer /etc/systemd/system/
+          sudo systemd-analyze verify /etc/systemd/system/locale.service /etc/systemd/system/locale-backup.service /etc/systemd/system/locale-backup.timer
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now locale
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
+          test "$(curl -fsS http://127.0.0.1:8080/healthz)" = ok
+          # the data is the service user's alone
+          test "$(sudo stat -c '%U %a' /var/lib/locale)" = "locale 700"
+          test "$(sudo stat -c '%U %a' /var/lib/locale/locale.db)" = "locale 600"
+          systemd-analyze security --no-pager locale.service | tail -1
+
+      - name: First admin, by the command the log gives
+        run: |
+          set -eux
+          cmd="$(sudo journalctl -u locale -o cat --no-pager | grep -o 'sudo -u .* adduser -admin NAME' | head -1)"
+          test "$cmd" = "sudo -u locale env DB=/var/lib/locale/locale.db /opt/locale/locale adduser -admin NAME"
+          printf '%s\n' ci-test-pass | sudo -u locale env DB=/var/lib/locale/locale.db /opt/locale/locale adduser -admin ann
+          # what the command wrote stays the server's
+          test -z "$(sudo find /var/lib/locale ! -user locale)"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -d username=ann -d password=ci-test-pass http://127.0.0.1:8080/login)" = 303
+          # found the way README searches for security events
+          sudo journalctl -u locale -g '^audit: logged in: ' -o cat --no-pager | grep -F 'user="ann"'
+
+      - name: fail2ban bans an address that keeps failing
+        run: |
+          set -eux
+          sudo apt-get update -q
+          # as README says, nothing more: backend = systemd needs
+          # python3-systemd, which apt brings with fail2ban
+          sudo apt-get install -yq fail2ban
+          sudo cp deploy/linux/fail2ban/filter.d/locale.conf /etc/fail2ban/filter.d/
+          sudo cp deploy/linux/fail2ban/jail.d/locale.local /etc/fail2ban/jail.d/
+          sudo systemctl restart fail2ban
+          for i in $(seq 30); do sudo fail2ban-client status locale && break; sleep 1; done
+          # from one address behind the proxy locale trusts, more than maxretry
+          for i in $(seq 12); do
+            curl -s -o /dev/null -H 'X-Forwarded-For: 203.0.113.7' -d "username=guess$i" -d password=wrong-pass http://127.0.0.1:8080/login
+          done
+          # README's check of the filter finds every failed login
+          sudo fail2ban-regex systemd-journal /etc/fail2ban/filter.d/locale.conf | tee regex.out
+          grep -E '^Failregex: 12 total' regex.out
+          for i in $(seq 30); do sudo fail2ban-client status locale | grep -q 203.0.113.7 && break; sleep 1; done
+          sudo fail2ban-client status locale | tee jail.out
+          grep -E 'Banned IP list:.*203\.0\.113\.7' jail.out
+          # and closed for real, TCP and UDP (HTTP/3) alike: the jail's list
+          # names an address even when the firewall refused it
+          sudo nft list ruleset | tee nft.out
+          grep -F 203.0.113.7 nft.out
+          grep -E 'tcp dport \{ ?80, ?443 ?\}' nft.out
+          grep -E 'udp dport \{ ?80, ?443 ?\}' nft.out
+
+      - name: The nightly copy, carried off
+        run: |
+          set -eux
+          sudo systemctl enable --now locale-backup.timer
+          test "$(systemctl is-enabled locale-backup.timer)" = enabled
+          systemctl list-timers --all --no-pager locale-backup.timer
+          # carried off as the commented lines do it: as root, outside the
+          # sandbox, with root's own HOME
+          sudo mkdir -p /etc/systemd/system/locale-backup.service.d /srv/offsite
+          sudo tee /etc/systemd/system/locale-backup.service.d/offsite.conf <<'UNIT'
+          [Service]
+          ExecStartPost=+/usr/bin/rsync -a --delete /var/lib/locale-backup/ /srv/offsite/
+          ExecStartPost=+/bin/sh -c 'test "$$HOME" = /root && test "$$(id -u)" = 0'
+          UNIT
+          sudo systemctl daemon-reload
+          sudo systemctl start locale-backup.service
+          sudo journalctl -u locale-backup -o cat --no-pager
+          sudo sh -c 'ls -l /var/lib/locale-backup/locale-*.db /srv/offsite/locale-*.db'
+          test "$(sudo stat -c '%U %a' /var/lib/locale-backup)" = "locale 700"
+          # the server's own folder is still the server's
+          test -z "$(sudo find /var/lib/locale ! -user locale)"
+
+      - name: Caddy in front
+        run: |
+          set -eux
+          curl -fsSLo caddy.tar.gz "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          echo "${CADDY_SHA512}  caddy.tar.gz" | sha512sum -c -
+          tar -xzf caddy.tar.gz caddy
+          ./caddy validate --config deploy/linux/Caddyfile --adapter caddyfile
+          # the same file, the site under localhost with a certificate of
+          # Caddy's own, without root
+          sed -e '0,/^{$/s//{\n\tskip_install_trust\n\tauto_https disable_redirects/' \
+              -e 's|^locale\.example\.com {|https://localhost:8443 {|' deploy/linux/Caddyfile > Caddyfile.test
+          grep -q 'skip_install_trust' Caddyfile.test
+          grep -q 'https://localhost:8443 {' Caddyfile.test
+          ./caddy run --config Caddyfile.test --adapter caddyfile > caddy.log 2>&1 &
+          for i in $(seq 30); do curl -kfsS https://localhost:8443/healthz && break; sleep 1; done
+          test "$(curl -kfsS https://localhost:8443/healthz)" = ok
+          # an address a client writes in itself is not believed
+          curl -ks -o /dev/null -H 'X-Forwarded-For: 198.51.100.66' -d username=through-caddy -d password=wrong-pass https://localhost:8443/login
+          sleep 1
+          sudo journalctl -u locale -o cat --no-pager | grep -E '^login failed: ip=(127\.0\.0\.1|::1) user="through-caddy"'
+          # (not "! grep": set -e lets a negated command fail silently)
+          if sudo journalctl -u locale -o cat --no-pager | grep -F 198.51.100.66; then exit 1; fi
+          # locale down: Caddy's error log has the request, but no invite key
+          sudo systemctl stop locale
+          test "$(curl -ks -o /dev/null -w '%{http_code}' -H 'Referer: https://localhost:8443/register?invite=REFERERKEY' 'https://localhost:8443/register?invite=ADDRESSKEY')" = 502
+          sleep 1
+          cat caddy.log
+          grep -F '"logger":"http.log.error"' caddy.log | grep -F '"uri":"/register' | grep -F '"status":502'
+          if grep -E 'ADDRESSKEY|REFERERKEY' caddy.log; then exit 1; fi
+          sudo systemctl start locale
+          ./caddy stop
+
+      - name: locale's own HTTPS gets its ports
+        run: |
+          set -eux
+          # as README says: the lines for Caddy off, TLS_DOMAIN on, the two
+          # lines with CAP_NET_BIND_SERVICE on
+          sudo sed -i -e 's/^\(ADDR\|PUBLIC_URL\|TRUSTED_PROXIES\)=/#&/' -e 's/^#TLS_DOMAIN=/TLS_DOMAIN=/' /etc/locale/locale.env
+          sudo sed -i -e 's/^#\(CapabilityBoundingSet=CAP_NET_BIND_SERVICE\)$/\1/' -e 's/^#\(AmbientCapabilities=CAP_NET_BIND_SERVICE\)$/\1/' /etc/systemd/system/locale.service
+          grep -E '^(CapabilityBoundingSet|AmbientCapabilities)=CAP_NET_BIND_SERVICE$' /etc/systemd/system/locale.service
+          sudo systemctl daemon-reload
+          sudo systemctl restart locale
+          for i in $(seq 30); do sudo ss -ltnp | grep -qE ':443 .*"locale"' && break; sleep 1; done
+          sudo ss -ltnp | grep -E ':443 .*"locale"'
+          sudo ss -ltnp | grep -E ':80 .*"locale"'
+          # plain HTTP sends to HTTPS (the certificate itself needs a real domain)
+          curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Host: locale.example.com' http://127.0.0.1/Game | grep -F '302 https://locale.example.com/Game'
+          systemctl is-active locale
+
+      - name: The logs
+        if: always()
+        run: |
+          sudo journalctl -u locale -u locale-backup -u fail2ban --no-pager | tail -n 200

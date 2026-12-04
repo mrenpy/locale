@@ -5,8 +5,9 @@
 #     git push origin v0.1.0
 #
 # The tests run first; then locale is built for Windows, Linux and macOS,
-# each archive holding the program, README.md and LICENSE, and a GitHub
-# release is made of them with the tag's annotation as its notes.
+# each archive holding the program, README.md and LICENSE — and for Linux
+# the examples for a server, deploy/linux — and a GitHub release is made of
+# them with the tag's annotation as its notes.
 name: Release
 
 on:
@@ -55,6 +56,11 @@ jobs:
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
               -ldflags "-s -w -X main.version=${VERSION}" -o "build/$name/$exe" .
             cp README.md LICENSE "build/$name/"
+            if [ "$os" = linux ]; then
+              # where README says they are: deploy/linux beside the program
+              mkdir -p "build/$name/deploy"
+              cp -R deploy/linux "build/$name/deploy/"
+            fi
             if [ "$os" = windows ]; then
               (cd build && zip -qr "../dist/$name.zip" "$name")
             else
