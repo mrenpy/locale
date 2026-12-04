@@ -340,9 +340,10 @@ func readUpload(fh *multipart.FileHeader) (data []byte, problem string) {
 // has been read already. generated lists the files the server makes of the
 // strings, where an attachment has no business; used is how much the
 // project's files take, kept up to date here. It returns "" and counts the
-// file, or says in the user's words why the file was not taken.
-func (s *Server) storeAttachment(p *db.Project, lang, place string, fh *multipart.FileHeader, data []byte,
-	generated map[string]bool, used *int64, userID int64, count *attachCount) (problem string) {
+// file, with an audit line for a file added or replaced by the user of r, or
+// says in the user's words why the file was not taken.
+func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place string, fh *multipart.FileHeader, data []byte,
+	generated map[string]bool, used *int64, count *attachCount) (problem string) {
 	switch {
 	case fh.Size > attachMaxFile:
 		return "больше " + sizeLimit(attachMaxFile)
@@ -367,20 +368,24 @@ func (s *Server) storeAttachment(p *db.Project, lang, place string, fh *multipar
 		log.Printf("attachments: %v", err)
 		return "не удалось сохранить на сервере"
 	}
-	old, err := s.db.PutAttachment(p.ID, lang, place, hash, size, userID)
+	old, err := s.db.PutAttachment(p.ID, lang, place, hash, size, s.currentUser(r).ID)
 	if err != nil {
 		s.dropBlob(hash)
 		return err.Error()
 	}
+	// it goes into the game, and a script there runs on every player's computer
+	file := logged(db.AttachmentDir(lang) + place)
 	switch {
 	case old == "":
 		count.added++
 		*used += size
+		s.audit(r, "attachment added", "project=%s file=%s size=%d", p.Slug, file, size)
 	case old == hash:
 		count.same++
 	default:
 		count.replaced++
 		s.dropBlob(old)
+		s.audit(r, "attachment replaced", "project=%s file=%s size=%d", p.Slug, file, size)
 	}
 	return ""
 }
@@ -444,8 +449,6 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	userID := s.currentUser(r).ID
-
 	skipped := 0
 	var count attachCount
 	var problems []string
@@ -466,7 +469,7 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if problem == "" {
-			problem = s.storeAttachment(p, lang, place, fh, data, generated, &used, userID, &count)
+			problem = s.storeAttachment(r, p, lang, place, fh, data, generated, &used, &count)
 		}
 		if problem != "" {
 			problems = append(problems, name+" — "+problem)
@@ -564,6 +567,7 @@ func (s *Server) attachDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.dropBlob(a.Hash)
+	s.audit(r, "attachment deleted", "project=%s file=%s", p.Slug, logged(a.GamePath()))
 	s.setFlash(w, "ok", "Файл "+a.GamePath()+" удалён из вложений.")
 	http.Redirect(w, r, attachURL(p.Slug, a.Lang), http.StatusSeeOther)
 }

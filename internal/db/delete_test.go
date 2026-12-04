@@ -56,7 +56,7 @@ func fill(t *testing.T, d *DB, pid, user int64) {
 	if err := d.SaveCharacters(pid, []Character{{Code: "e", Name: "Эйлин"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AddMember(pid, user); err != nil {
+	if _, err := d.AddMember(pid, user); err != nil {
 		t.Fatal(err)
 	}
 }

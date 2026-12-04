@@ -46,6 +46,11 @@ const (
 	// How long a request waits for a free slot to check or hash a password
 	// before it is told the server is busy.
 	hashWait = 2 * time.Second
+
+	// How long /healthz waits for the database before saying it does not
+	// answer. A copy of the database or a big import holds it for seconds;
+	// monitors wait about this long for an answer.
+	healthWait = 10 * time.Second
 )
 
 // HTTPServer is the server that serves h on addr with the limits above. A

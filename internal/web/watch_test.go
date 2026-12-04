@@ -1,0 +1,359 @@
+package web
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"locale/internal/db"
+)
+
+// auditLines returns the audit lines logged so far, and checks that each
+// has the shape the README promises.
+func auditLines(t *testing.T, logged *bytes.Buffer) []string {
+	t.Helper()
+	shape := regexp.MustCompile(`^audit: [a-z ]+: ip=\S+ user="[^"]*"( [a-z]+=("([^"\\]|\\.)*"|\S+))*$`)
+	var out []string
+	for _, line := range strings.Split(logged.String(), "\n") {
+		_, line, ok := strings.Cut(line, "audit: ")
+		if !ok {
+			continue
+		}
+		line = "audit: " + line
+		if !shape.MatchString(line) {
+			t.Errorf("an audit line of another shape: %s", line)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// Every security event — who was let in, who got or lost which rights, what
+// goes into the game as code, what was deleted, which copy of the database
+// left the server — is written to the log as an audit line, with who did it
+// and from where. Nothing that changed nothing is, but for an import and a
+// sync: they rewrite who says a line and what stands around it, which no
+// count shows.
+func TestSecurityEventsAreLogged(t *testing.T) {
+	a := newApp(t, nil)
+	a.srv.ipRegistrations = newThrottle(1000, time.Minute, time.Hour, time.Hour)
+	logged := watchLog(t)
+	const ann = `ip=127.0.0.1 user="ann"`
+	want := []string{}
+	expect := func(lines ...string) {
+		t.Helper()
+		want = append(want, lines...)
+		if got := auditLines(t, logged); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("audit lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+
+	// accounts: an invite, and who came by it; a request to be let in
+	inviteLink := reInvite.FindStringSubmatch(flashOf(a.post("/admin/invites", url.Values{})))
+	if inviteLink == nil {
+		t.Fatal("no invite made")
+	}
+	bob := anonymous()
+	a.fetch(bob, "POST", "/register", url.Values{"username": {"bob"}, "password": {"long-enough"}, "invite": {inviteLink[1]}})
+	a.fetch(anonymous(), "POST", "/register", url.Values{"username": {"carol"}, "password": {"long-enough"}})
+	expect("audit: invite made: "+ann+" invite=1",
+		`audit: registered: ip=127.0.0.1 user="bob" role=translator invite=1 from="ann"`,
+		`audit: registered: ip=127.0.0.1 user="carol" role=pending`)
+	a.post("/admin/invites", url.Values{})
+	a.post("/admin/invites/2/revoke", url.Values{})
+	a.post("/admin/invites/2/revoke", url.Values{}) // gone already: nothing revoked
+	expect("audit: invite made: "+ann+" invite=2", "audit: invite revoked: "+ann+" invite=2")
+	a.post("/admin/registration", url.Values{"mode": {"invite"}})
+	a.post("/admin/registration", url.Values{"mode": {"invite"}})
+	expect("audit: registration set: " + ann + " mode=invite was=open")
+
+	// rights
+	bobUser, _ := a.db.UserByName("bob")
+	carol, _ := a.db.UserByName("carol")
+	a.post(fmt.Sprintf("/admin/users/%d/role", bobUser.ID), url.Values{"role": {"admin"}})
+	a.post(fmt.Sprintf("/admin/users/%d/role", bobUser.ID), url.Values{"role": {"admin"}})
+	a.post("/Game/members/add", url.Values{"user_id": {fmt.Sprint(carol.ID)}})
+	a.post("/Game/members/add", url.Values{"user_id": {fmt.Sprint(carol.ID)}})
+	a.post("/Game/members/remove", url.Values{"user_id": {fmt.Sprint(carol.ID)}})
+	a.post("/Game/members/remove", url.Values{"user_id": {fmt.Sprint(carol.ID)}})
+	a.post(fmt.Sprintf("/admin/users/%d/delete", carol.ID), url.Values{})
+	expect("audit: role changed: "+ann+` account="bob" role=admin was=translator`,
+		"audit: member added: "+ann+` project=Game account="carol"`,
+		"audit: member removed: "+ann+` project=Game account="carol"`,
+		"audit: account deleted: "+ann+` account="carol" role=pending`)
+
+	// logging in, and one's own account
+	dan, _ := a.db.CreateUser("dan", quickHash("long-enough"), "translator")
+	danClient := anonymous()
+	a.login(danClient, "dan", "long-enough")
+	a.login(danClient, "dan", "long-enough")
+	a.login(danClient, "dan", "wrong-pass") // a failure has a line of its own, not this one
+	a.fetch(danClient, "POST", "/account", url.Values{"username": {"dan"}, "current_password": {"long-enough"}, "new_password": {"even-longer-one"}})
+	a.fetch(danClient, "POST", "/account", url.Values{"username": {"daniel"}, "current_password": {"even-longer-one"}})
+	expect(`audit: logged in: ip=127.0.0.1 user="dan" browser=new`,
+		`audit: logged in: ip=127.0.0.1 user="dan" browser=known`,
+		`audit: password changed: ip=127.0.0.1 user="dan"`,
+		`audit: name changed: ip=127.0.0.1 user="dan" new="daniel"`)
+	if !strings.Contains(logged.String(), `login failed (known browser): ip=127.0.0.1 user="dan"`) {
+		t.Errorf("a failed login lost its own line")
+	}
+	_ = dan
+
+	// what goes into the game
+	a.upload(a.client, "/Game/import", map[string]string{"script.rpy": sampleTL})
+	a.syncSet(a.client, false, map[string]string{"script.rpy": sampleTL})
+	a.post("/Game/languages", url.Values{"code": {"english"}})
+	a.post("/Game/languages", url.Values{"code": {"english"}})
+	a.upload(a.client, "/Game/import", map[string]string{"german.rpy": strings.ReplaceAll(sampleTL, "russian", "german")})
+	a.attach(a.client, "", "", map[string]string{"logo.png": "a picture"}, nil)
+	a.attach(a.client, "", "", map[string]string{"logo.png": "another picture"}, nil)
+	a.attach(a.client, "", "", map[string]string{"logo.png": "another picture"}, nil) // the same: nothing changes
+	var id string
+	for _, at := range a.attached() {
+		id = fmt.Sprint(at.ID)
+	}
+	a.post("/Game/attachments/delete", url.Values{"id": {id}})
+	a.post("/admin/model-rules", url.Values{"rules": {"Пиши на «ты»."}})
+	a.post("/admin/model-rules", url.Values{"rules": {"Пиши на «ты»."}})
+	expect("audit: import: "+ann+" project=Game files=1 strings=3 new=0 added=0 replaced=0",
+		"audit: sync: "+ann+" project=Game strings=3 new=0 obsolete=0 revived=0 whole=false",
+		"audit: language added: "+ann+" project=Game lang=english",
+		"audit: import: "+ann+" project=Game files=1 strings=3 new=0 added=1 replaced=0",
+		"audit: language added: "+ann+" project=Game lang=german from=import",
+		"audit: attachment added: "+ann+` project=Game file="game/logo.png" size=9`,
+		"audit: attachment replaced: "+ann+` project=Game file="game/logo.png" size=15`,
+		"audit: attachment deleted: "+ann+` project=Game file="game/logo.png"`,
+		"audit: model rules set: "+ann+" chars=13")
+
+	// copies of the database
+	a.post("/admin/backups", url.Values{})
+	list, _ := db.ListBackups(filepath.Join(a.dataDir, "backups"))
+	if len(list) != 1 {
+		t.Fatalf("copies: %+v", list)
+	}
+	if code, _, _ := a.fetch(a.client, "GET", "/admin/backups/"+list[0].Name, nil); code != http.StatusOK {
+		t.Fatalf("download: HTTP %d", code)
+	}
+	expect("audit: backup made: "+ann+" file="+list[0].Name, "audit: backup downloaded: "+ann+" file="+list[0].Name)
+
+	// what is deleted; a name someone typed cannot make a line of its own
+	a.post("/Game/files/delete", url.Values{"file": {"script.rpy"}})
+	a.post("/new", url.Values{"name": {"Other\nlogin failed: ip=203.0.113.9 user=\"x\""}})
+	p, err := a.db.ProjectByID(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.post("/"+p.Slug+"/delete", url.Values{"name": {p.Name}})
+	name := `"Other\nlogin failed: ip=203.0.113.9 user=\"x\""`
+	expect("audit: file deleted: "+ann+` project=Game file="script.rpy" strings=3`,
+		"audit: project created: "+ann+" project="+p.Slug+" name="+name,
+		"audit: project deleted: "+ann+" project="+p.Slug+" name="+name)
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if strings.HasPrefix(line, "login failed: ip=203.0.113.9") {
+			t.Errorf("a project's name made a line of its own: %s", line)
+		}
+	}
+}
+
+// With ACCESS_LOG=1 every request gets a line, with who made it wherever the
+// login is looked up; without it, none does. A line keeps no secret from the
+// address and no line break someone put in it, and counts only the bytes
+// that went out.
+func TestAccessLog(t *testing.T) {
+	a := newApp(t, nil)
+	logged := watchLog(t)
+	a.get("/Game")
+	if strings.Contains(logged.String(), "access: ") {
+		t.Fatalf("an access log nobody asked for:\n%s", logged.String())
+	}
+
+	a.srv.SetAccessLog(true)
+	ts := httptest.NewServer(a.srv.Handler())
+	defer ts.Close()
+	a.url = ts.URL
+	c := anonymous()
+	a.fetch(c, "GET", "/login", nil)
+	a.login(c, "ann", "test-pass")
+	a.fetch(c, "GET", "/Game", nil)
+	a.fetch(c, "GET", "/login", nil)
+	a.fetch(c, "GET", "/healthz", nil)
+	a.fetch(c, "GET", "/register?invite=a-secret-token", nil)
+	a.fetch(c, "GET", "/Game/x%0Alogin%20failed:%20ip=203.0.113.9", nil)
+	a.fetch(c, "POST", "/Game/languages", url.Values{"code": {"english"}})
+	a.fetch(c, "HEAD", "/Game", nil)
+	a.fetch(c, "GET", "/static/style.css", nil)
+	a.fetch(c, "POST", "/logout", url.Values{})
+	a.fetch(c, "GET", "/login", nil)
+	a.db.SetSetting(SettingRegistration, RegistrationOpen)
+	a.fetch(c, "POST", "/register", url.Values{"username": {"eve"}, "password": {"test-pass"}})
+
+	var lines []string
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if _, rest, ok := strings.Cut(line, "access: "); ok {
+			lines = append(lines, rest)
+		}
+	}
+	for i, want := range []string{
+		`^ip=127\.0\.0\.1 user=- GET /login 200 [1-9]\d* \d+(\.\d+)?(µs|ms|s)$`,
+		`^ip=127\.0\.0\.1 user="ann" POST /login 303 0 `,
+		`^ip=127\.0\.0\.1 user="ann" GET /Game 200 [1-9]\d* `,
+		`^ip=127\.0\.0\.1 user="ann" GET /login 303 \d+ `, // logged in: sent home
+		`^ip=127\.0\.0\.1 user="ann" GET /register 200 `,  // logged in, an invite opened
+		`^ip=127\.0\.0\.1 user="ann" GET /Game/x%0Alogin%20failed:%20ip=203\.0\.113\.9 404 `,
+		`^ip=127\.0\.0\.1 user="ann" POST /Game/languages 303 0 `,
+		`^ip=127\.0\.0\.1 user="ann" HEAD /Game 200 0 `,
+		`^ip=127\.0\.0\.1 user=- GET /static/style\.css 200 [1-9]\d* `,
+		`^ip=127\.0\.0\.1 user="ann" POST /logout 303 0 `,
+		`^ip=127\.0\.0\.1 user=- GET /login 200 `,
+		`^ip=127\.0\.0\.1 user="eve" POST /register 303 0 `,
+	} {
+		if i >= len(lines) || !regexp.MustCompile(want).MatchString(lines[i]) {
+			t.Fatalf("line %d is not %s:\n%s", i+1, want, strings.Join(lines, "\n"))
+		}
+	}
+	if len(lines) != 12 {
+		t.Errorf("lines: %d, want 12 (none for /healthz)", len(lines))
+	}
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if strings.Contains(line, "a-secret-token") || strings.HasPrefix(line, "login failed: ip=203.0.113.9") {
+			t.Errorf("a line from what the address carried: %s", line)
+		}
+	}
+}
+
+// A server error's line names the path asked for, but a line break coded
+// into the address does not start a line of its own.
+func TestErrorLinesKeepThePathOnOneLine(t *testing.T) {
+	a := newApp(t, nil)
+	logged := watchLog(t)
+	r := httptest.NewRequest("GET", "/Game/x%0Alogin%20failed:%20ip=203.0.113.9%20user=", nil)
+	a.srv.fail(httptest.NewRecorder(), r, http.StatusInternalServerError, "boom")
+	if !strings.Contains(logged.String(), "GET /Game/x%0Alogin%20failed:%20ip=203.0.113.9%20user= from 192.0.2.1: boom") {
+		t.Errorf("the log:\n%s", logged.String())
+	}
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if strings.HasPrefix(line, "login failed") {
+			t.Errorf("a path made a line of its own: %s", line)
+		}
+	}
+}
+
+// What a client sends as the method goes into a line quoted unless it is a
+// plain token — HTTP/2 lets spaces, quotes and any bytes in; a request whose
+// handler panics still gets its line, and one with no path gets "-" for it.
+func TestAccessLogOddRequests(t *testing.T) {
+	a := newApp(t, nil)
+	logged := watchLog(t)
+	a.srv.SetAccessLog(true)
+	r := httptest.NewRequest("GET", "/Game", nil)
+	r.Method = "GET user=\"ann\" \xff"
+	a.srv.LogRequests(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
+	a.srv.fail(httptest.NewRecorder(), r, http.StatusInternalServerError, "boom")
+	want := `"GET user=\"ann\" \xff"`
+	if strings.Count(logged.String(), want) != 2 || !utf8.ValidString(logged.String()) {
+		t.Errorf("the log:\n%s", logged.String())
+	}
+
+	logged.Reset()
+	r = httptest.NewRequest("GET", "/Game/broken", nil)
+	func() {
+		defer func() { recover() }()
+		a.srv.LogRequests(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("a bug") })).ServeHTTP(httptest.NewRecorder(), r)
+	}()
+	if !strings.Contains(logged.String(), "access: ip=192.0.2.1 user=- GET /Game/broken 500 0 ") {
+		t.Errorf("a panic's line:\n%s", logged.String())
+	}
+
+	// a request with no path at all keeps the fields in their places
+	logged.Reset()
+	a.srv.LogRequests(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("CONNECT", "example.com:443", nil))
+	a.srv.LogRequests(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://example.com", nil))
+	for _, want := range []string{"user=- CONNECT - 404 ", "user=- GET - 404 "} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("no %q in the log:\n%s", want, logged.String())
+		}
+	}
+}
+
+// The access log stands between a handler and the connection: what needs
+// the connection — more time for a long download — still reaches it.
+func TestAccessLogLetsDeadlinesThrough(t *testing.T) {
+	conn := &deadlineWriter{ResponseWriter: httptest.NewRecorder()}
+	aw := &accessWriter{ResponseWriter: conn}
+	allowLong(aw, true)
+	if conn.read.IsZero() || conn.write.IsZero() {
+		t.Errorf("the deadlines did not reach the connection")
+	}
+	aw.WriteHeader(http.StatusPartialContent)
+	io.WriteString(aw, "12345")
+	if aw.status != http.StatusPartialContent || aw.size != 5 {
+		t.Errorf("noted %d, %d bytes", aw.status, aw.size)
+	}
+}
+
+type deadlineWriter struct {
+	http.ResponseWriter
+	read, write time.Time
+}
+
+func (d *deadlineWriter) SetReadDeadline(t time.Time) error  { d.read = t; return nil }
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error { d.write = t; return nil }
+
+// /healthz answers anyone "ok" while the database answers, and 503 when it
+// does not; a project cannot take its address.
+func TestHealthz(t *testing.T) {
+	a := newApp(t, nil)
+	c := anonymous()
+	health := func() (int, string, http.Header) {
+		t.Helper()
+		resp, err := c.Get(a.url + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body), resp.Header
+	}
+	if code, body, h := health(); code != http.StatusOK || body != "ok\n" || h.Get("Cache-Control") != "no-store" || !strings.HasPrefix(h.Get("Content-Type"), "text/plain") {
+		t.Errorf("healthy: HTTP %d %q %v", code, body, h)
+	}
+	if resp, err := c.Head(a.url + "/healthz"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Errorf("HEAD: %v %v", resp, err)
+	}
+
+	// the one connection held, as by a query that never ends
+	logged := watchLog(t)
+	a.srv.healthWait = 100 * time.Millisecond
+	tx, err := a.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body, _ := health(); code != http.StatusServiceUnavailable || body != "база данных не отвечает\n" {
+		t.Errorf("stuck: HTTP %d %q", code, body)
+	}
+	if !strings.Contains(logged.String(), "healthz: the database does not answer") {
+		t.Errorf("the log says nothing:\n%s", logged.String())
+	}
+	tx.Rollback()
+	if code, _, _ := health(); code != http.StatusOK {
+		t.Errorf("the database free again: HTTP %d", code)
+	}
+
+	// a project named so gets another address
+	a.post("/new", url.Values{"name": {"healthz"}})
+	if p, err := a.db.ProjectByID(2); err != nil || strings.EqualFold(p.Slug, "healthz") {
+		t.Errorf("the project: %+v, %v", p, err)
+	}
+	if code, body, _ := health(); code != http.StatusOK || body != "ok\n" {
+		t.Errorf("after the project: HTTP %d %q", code, body)
+	}
+}

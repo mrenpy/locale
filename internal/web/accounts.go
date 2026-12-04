@@ -403,7 +403,8 @@ func (s *Server) noAdmin() bool {
 }
 
 func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
-	if s.sessionUser(r) != nil {
+	if u := s.sessionUser(r); u != nil {
+		noteUser(r, u.Username)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -529,6 +530,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markDevice(w, r, u.ID, u.PassHash)
+	browser := "new" // a login from a browser the account has not used with this password
+	if known {
+		browser = "known"
+	}
+	s.auditAs(r, u.Username, "logged in", "browser="+browser)
+	noteUser(r, u.Username)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -691,6 +698,7 @@ func (s *Server) registerForm(w http.ResponseWriter, r *http.Request) {
 	mode := s.registrationMode()
 	usable := mode != RegistrationClosed && s.db.InviteValid(invite)
 	if u := s.sessionUser(r); u != nil {
+		noteUser(r, u.Username)
 		if invite == "" {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
@@ -804,9 +812,12 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var id int64
+	detail := "role=pending" // waits for an admin
 	if invited {
 		// an invite is the admin's word: the account is let in at once
-		id, err = s.db.CreateInvitedUser(invite, username, string(hash), "translator")
+		var used db.Invite
+		id, used, err = s.db.CreateInvitedUser(invite, username, string(hash), "translator")
+		detail = fmt.Sprintf("role=translator invite=%d from=%s", used.ID, loggedName(used.CreatedBy))
 		if errors.Is(err, db.ErrInviteUsed) {
 			back("Это приглашение только что использовано. Попросите у админа новое.")
 			return
@@ -824,11 +835,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		back("Это имя уже занято.")
 		return
 	}
-	how := "asks to be let in"
-	if invited {
-		how = "by invite"
-	}
-	log.Printf("registered: ip=%s user=%s (%s)", ip, loggedName(username), how)
+	s.auditAs(r, username, "registered", detail)
+	noteUser(r, username)
 	if err := s.startSession(w, id, string(hash)); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
 		return
@@ -852,9 +860,13 @@ func (s *Server) registrationSave(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, "Неизвестный режим регистрации.")
 		return
 	}
+	was := s.registrationMode()
 	if err := s.db.SetSetting(SettingRegistration, mode); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if mode != was {
+		s.audit(r, "registration set", "mode=%s was=%s", mode, was)
 	}
 	s.setFlash(w, "ok", "Регистрация: "+registrationLabel(mode)+".")
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -904,14 +916,15 @@ func (s *Server) inviteCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, err := newToken()
+	var id int64
 	if err == nil {
-		err = s.db.CreateInvite(token, u.ID, inviteTTL)
+		id, err = s.db.CreateInvite(token, u.ID, inviteTTL)
 	}
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf("invite made by %s", u.Username)
+	s.audit(r, "invite made", "invite=%d", id)
 	msg := "Приглашение на 7 дней, для одного человека — отправьте ему ссылку. Она показана один раз:"
 	if s.publicOrigin == "" && loopbackHost(r.Host) {
 		msg = "Приглашение создано, но ссылка ведёт на этот компьютер (" + r.Host + ") и у других не откроется. " +
@@ -935,6 +948,7 @@ func (s *Server) inviteRevoke(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	} else if ok {
+		s.audit(r, "invite revoked", "invite=%d", id)
 		s.setFlash(w, "ok", "Приглашение отозвано: ссылка больше не действует.")
 	} else {
 		s.setFlash(w, "err", "Это приглашение уже использовано или истекло.")

@@ -179,7 +179,9 @@ type listener struct {
 
 // listeners are the servers that serve h as c says. Certificates from Let's
 // Encrypt are kept in autocert/ of the data folder and renewed by themselves.
-func (c netConfig) listeners(h http.Handler, dataDir string) []listener {
+// logged puts a handler behind the access log (web.Server.LogRequests): h
+// is there already, the plain HTTP server of TLS_DOMAIN goes there too.
+func (c netConfig) listeners(h http.Handler, logged func(http.Handler) http.Handler, dataDir string) []listener {
 	if len(c.domains) == 0 {
 		return []listener{{name: "http", hs: web.HTTPServer(c.addr, h)}}
 	}
@@ -199,7 +201,7 @@ func (c netConfig) listeners(h http.Handler, dataDir string) []listener {
 	ls := []listener{{name: "https", hs: https, tls: true, ready: func(ctx context.Context) { c.watchCertificates(ctx, m) }}}
 	if c.httpAddr != "off" { // HTTP_ADDR=off when port 80 is someone else's
 		// answers Let's Encrypt, sends the rest to the public address
-		plain := web.HTTPServer(c.httpAddr, m.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plain := web.HTTPServer(c.httpAddr, logged(m.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				http.Error(w, "Use HTTPS: "+c.web.PublicOrigin, http.StatusBadRequest)
 				return
@@ -211,7 +213,7 @@ func (c netConfig) listeners(h http.Handler, dataDir string) []listener {
 				target = "/"
 			}
 			http.Redirect(w, r, c.web.PublicOrigin+target, http.StatusFound)
-		})))
+		}))))
 		ls = append(ls, listener{name: "http (certificate checks, redirect to https)", hs: plain})
 	}
 	return ls

@@ -50,6 +50,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	accessLog, err := accessLogFrom(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	dbPath := envOr("DB", "data/locale.db")
 
 	// the database: refused if it is gone or not the one its folder had,
@@ -90,6 +94,10 @@ func main() {
 	if err := srv.SetNetwork(nc.web); err != nil {
 		log.Fatal(err)
 	}
+	if accessLog {
+		srv.SetAccessLog(true)
+		log.Printf("access log: on (every request, with who made it)")
+	}
 
 	// How a whole file is given to the model: lines per request, and about
 	// how many tokens of the file go along as context. Unset keeps the defaults.
@@ -121,10 +129,24 @@ func main() {
 		// the website cannot make one: whoever came first would be admin
 		log.Printf("note: there is no admin yet; make one on this machine with:\n\t%s", adminCommand(dbPath))
 	}
-	if err := serve(ctx, nc.listeners(srv.Handler(), dataDir), srv.Close); err != nil {
+	if err := serve(ctx, nc.listeners(srv.Handler(), srv.LogRequests, dataDir), srv.Close); err != nil {
 		log.Fatal(err)
 	}
 	log.Printf("locale stopped")
+}
+
+// accessLogFrom reads ACCESS_LOG: 1 writes a line for every request to the
+// log (README), 0 or nothing does not. Security events are logged either
+// way.
+func accessLogFrom(getenv func(string) string) (bool, error) {
+	switch v := getenv("ACCESS_LOG"); v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("ACCESS_LOG=%q: want 1 to log every request, or 0 not to", v)
+	}
 }
 
 // envInt reads a whole number between lo and hi from the environment; 0 if

@@ -137,7 +137,9 @@ func (s *Server) clientIP(r *http.Request) netip.Addr {
 			}
 			a = ap.Addr()
 		}
-		a = a.Unmap()
+		// an IPv6 zone may be any text, spaces and quotes too: it would make
+		// ip= in a log line look like more fields
+		a = a.Unmap().WithZone("")
 		if !s.trusted(a) {
 			return a
 		}

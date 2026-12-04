@@ -86,10 +86,15 @@ type Server struct {
 	hashSlots chan struct{}
 	hashWait  time.Duration
 
+	healthWait time.Duration // how long /healthz waits for the database (watch.go)
+
 	// what runs on its own, stopped and waited for by Close
 	stop      chan struct{}
 	closeOnce sync.Once
 	bg        sync.WaitGroup
+
+	// every request in the log, with who made it (watch.go)
+	accessLog bool
 
 	// how the server is reached (network.go)
 	secure         bool // over HTTPS
@@ -172,6 +177,7 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
 		backupDir: filepath.Join(dataDir, "backups"),
 		hashSlots: make(chan struct{}, hashSlotCount()), hashWait: hashWait,
+		healthWait:  healthWait,
 		stop:        make(chan struct{}),
 		crossOrigin: http.NewCrossOriginProtection(),
 		jobs:        map[jobKey]*fileJob{},
@@ -278,6 +284,9 @@ func (s *Server) Handler() http.Handler {
 		files.ServeHTTP(w, r)
 	})
 
+	// for monitors: open to anyone, see watch.go
+	mux.HandleFunc("GET /healthz", s.healthz)
+
 	// auth
 	mux.HandleFunc("GET /login", s.loginForm)
 	mux.HandleFunc("POST /login", s.login)
@@ -307,7 +316,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
 	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
 
-	return s.protect(s.limitBodies(mux))
+	return s.LogRequests(s.protect(s.limitBodies(mux)))
 }
 
 // ---------- helpers ----------
@@ -343,6 +352,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
+		noteUser(r, u.Username)
 		if (u.Role == "pending") != (r.URL.Path == "/pending") {
 			if u.Role == "pending" {
 				http.Redirect(w, r, "/pending", http.StatusSeeOther)
@@ -436,7 +446,7 @@ func (s *Server) pageStatus(w http.ResponseWriter, r *http.Request, code int, na
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	// a busy server says so to many at once: that is not a fault worth a line each
 	if code >= 500 && code != http.StatusServiceUnavailable {
-		log.Printf("%s %s from %s: %s", r.Method, r.URL.Path, s.clientIP(r), msg)
+		log.Printf("%s %s from %s: %s", loggedMethod(r), loggedPath(r), s.clientIP(r), msg)
 	}
 	title := "Ошибка"
 	switch code {
@@ -841,6 +851,11 @@ func (s *Server) startSession(w http.ResponseWriter, userID int64, passHash stri
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if s.accessLog { // whose session it was, for the access log
+		if u := s.sessionUser(r); u != nil {
+			noteUser(r, u.Username)
+		}
+	}
 	if c, err := r.Cookie(s.sessionCookie()); err == nil {
 		_ = s.db.DeleteSession(c.Value)
 	}
@@ -920,6 +935,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "project created", "project=%s name=%s", p.Slug, logged(p.Name))
 	http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
 }
 
@@ -1290,7 +1306,8 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	var total db.ImportResult
 	var problems []string
 	imported := 0
-	langs := map[string]bool{} // languages the imported files translate into
+	langs := map[string]bool{}         // languages the imported files translate into
+	had, _ := s.db.ListLanguages(p.ID) // an admin's import adds those it brings
 	take := func(name string, entries []rpy.Entry) {
 		if problem := reservedLanguage(name, entries); problem != "" {
 			problems = append(problems, problem)
@@ -1391,7 +1408,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 			if !contains(known, x.lang) {
 				problem = "в проекте нет языка «" + x.lang + "»: в его папке не нашлось файлов перевода"
 			} else if place, problem = attachPath(x.lang, "", x.place); problem == "" {
-				problem = s.storeAttachment(p, x.lang, place, x.fh, x.data, generated, &used, user.ID, &attached)
+				problem = s.storeAttachment(r, p, x.lang, place, x.fh, x.data, generated, &used, &attached)
 			}
 			if problem != "" {
 				problems = append(problems, x.name+" — "+problem)
@@ -1418,6 +1435,24 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			filled.Add(res)
+		}
+	}
+
+	if imported > 0 {
+		// written for every import, whatever its counts: an admin's brings
+		// what goes into the game as code — who says a line, the statements
+		// around it (see importer) — and nothing counts those
+		s.audit(r, "import", "project=%s files=%d strings=%d new=%d added=%d replaced=%d",
+			p.Slug, imported, total.New+total.Existing, total.New, total.TrAdded, total.TrUpdated)
+		added := make([]string, 0, len(langs))
+		for lang := range langs {
+			if !contains(had, lang) {
+				added = append(added, lang)
+			}
+		}
+		sort.Strings(added)
+		for _, lang := range added {
+			s.audit(r, "language added", "project=%s lang=%s from=import", p.Slug, lang)
 		}
 	}
 
@@ -1737,6 +1772,10 @@ func (s *Server) syncSources(w http.ResponseWriter, r *http.Request) {
 				plural(len(res.Retired), "файла", "файлов", "файлов"), someOf(res.Retired, 4)))
 			break
 		}
+		// written for every sync, whatever its counts: it rewrites who says
+		// a line and the statements around it, and nothing counts those
+		s.audit(r, "sync", "project=%s strings=%d new=%d obsolete=%d revived=%d whole=%t",
+			p.Slug, res.Current, res.New, res.Obsoleted, res.Revived, complete)
 		msg := fmt.Sprintf("Сверка выполнена: в наборе %s. Новых: %d, устарело: %d, вернулось в работу: %d.",
 			plural(res.Current, "строка", "строки", "строк"), res.New, res.Obsoleted, res.Revived)
 		if n := len(res.Retired); n > 0 {
@@ -1951,9 +1990,13 @@ func (s *Server) addLanguage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
 		return
 	}
+	langs, _ := s.db.ListLanguages(p.ID)
 	if err := s.db.EnsureLanguage(p.ID, code, code); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if !contains(langs, code) {
+		s.audit(r, "language added", "project=%s lang=%s", p.Slug, code)
 	}
 	http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: code}, 1), http.StatusSeeOther)
 }
@@ -1964,7 +2007,13 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64); uid > 0 {
-		_ = s.db.AddMember(p.ID, uid)
+		if target, err := s.db.UserByID(uid); err == nil {
+			if added, err := s.db.AddMember(p.ID, uid); err != nil {
+				log.Printf("members %s: %v", p.Slug, err)
+			} else if added {
+				s.audit(r, "member added", "project=%s account=%s", p.Slug, loggedName(target.Username))
+			}
+		}
 	}
 	http.Redirect(w, r, "/"+p.Slug+"#members", http.StatusSeeOther)
 }
@@ -1975,7 +2024,13 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64); uid > 0 {
-		_ = s.db.RemoveMember(p.ID, uid)
+		if target, err := s.db.UserByID(uid); err == nil {
+			if removed, err := s.db.RemoveMember(p.ID, uid); err != nil {
+				log.Printf("members %s: %v", p.Slug, err)
+			} else if removed {
+				s.audit(r, "member removed", "project=%s account=%s", p.Slug, loggedName(target.Username))
+			}
+		}
 	}
 	http.Redirect(w, r, "/"+p.Slug+"#members", http.StatusSeeOther)
 }
@@ -2046,6 +2101,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.audit(r, "file deleted", "project=%s file=%s strings=%d", p.Slug, logged(file), n)
 	s.setFlash(w, "ok", fmt.Sprintf("Файл %s удалён из проекта: %s вместе с переводами.%s",
 		file, plural(n, "строка", "строки", "строк"), s.copyNote()))
 	http.Redirect(w, r, back, http.StatusSeeOther)
@@ -2078,6 +2134,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	for _, hash := range contents {
 		s.dropBlob(hash)
 	}
+	s.audit(r, "project deleted", "project=%s name=%s", p.Slug, logged(p.Name))
 	s.setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -2919,9 +2976,13 @@ func (s *Server) modelRulesSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rules := clip(cleanText(r.PostFormValue("rules")), maxModelRules)
+	was := s.modelRules()
 	if err := s.db.SetSetting(db.SettingModelRules, rules); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if rules != was {
+		s.audit(r, "model rules set", "chars=%d", utf8.RuneCountInString(rules))
 	}
 	if rules == "" {
 		s.setFlash(w, "ok", "Общих указаний для модели больше нет.")
@@ -2945,6 +3006,7 @@ func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {
 		log.Printf("backup: %v", err)
 		s.setFlash(w, "err", "Не удалось сделать копию: "+err.Error())
 	} else {
+		s.audit(r, "backup made", "file=%s", b.Name)
 		s.setFlash(w, "ok", "Копия создана: "+b.Name)
 	}
 	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
@@ -2965,6 +3027,8 @@ func (s *Server) backupDownload(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusNotFound, "Такой копии нет.")
 		return
 	}
+	// every account's password hash and every session goes with it
+	s.audit(r, "backup downloaded", "file=%s", name)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	w.Header().Set("Content-Type", "application/vnd.sqlite3")
 	allowLong(w, false)
@@ -3060,6 +3124,7 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.SetUserRole(id, role); err != nil {
 			s.setFlash(w, "err", err.Error())
 		} else {
+			s.audit(r, "role changed", "account=%s role=%s was=%s", loggedName(target.Username), role, target.Role)
 			s.setFlash(w, "ok", fmt.Sprintf("Роль %s: %s.", target.Username, roleLabel(role)))
 		}
 	}
@@ -3079,6 +3144,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.DeleteUser(id); err != nil {
 			s.setFlash(w, "err", err.Error())
 		} else {
+			s.audit(r, "account deleted", "account=%s role=%s", loggedName(target.Username), target.Role)
 			s.setFlash(w, "ok", "Пользователь "+target.Username+" удалён.")
 		}
 	}
@@ -3174,6 +3240,7 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.markDevice(w, r, u.ID, string(newHash))
+		s.audit(r, "password changed", "")
 	}
 	if username != u.Username {
 		if err := s.db.UpdateUsername(u.ID, username); err != nil {
@@ -3184,6 +3251,7 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 			back("err", msg)
 			return
 		}
+		s.audit(r, "name changed", "new=%s", loggedName(username))
 	}
 	if newHash != nil {
 		back("ok", "Сохранено. Вход на других устройствах завершён.")

@@ -9,7 +9,8 @@ import (
 func TestInvites(t *testing.T) {
 	d := open(t)
 	admin, _ := d.CreateUser("ann", "x", "admin")
-	if err := d.CreateInvite("tok-1", admin, time.Hour); err != nil {
+	first, err := d.CreateInvite("tok-1", admin, time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
 	d.CreateInvite("tok-old", admin, -time.Minute) // ran out already
@@ -23,21 +24,24 @@ func TestInvites(t *testing.T) {
 		t.Errorf("stored: %q", stored)
 	}
 
-	id, err := d.CreateInvitedUser("tok-1", "bob", "x", "translator")
+	id, used, err := d.CreateInvitedUser("tok-1", "bob", "x", "translator")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if used.ID != first || used.CreatedBy != "ann" {
+		t.Errorf("the invite used: %+v, want %d made by ann", used, first)
 	}
 	if u, _ := d.UserByName("bob"); u.Role != "translator" || u.ID != id {
 		t.Errorf("the invited user: %+v", u)
 	}
 	// one invite, one account; a failed attempt leaves no account behind
-	if _, err := d.CreateInvitedUser("tok-1", "carol", "x", "translator"); !errors.Is(err, ErrInviteUsed) {
+	if _, _, err := d.CreateInvitedUser("tok-1", "carol", "x", "translator"); !errors.Is(err, ErrInviteUsed) {
 		t.Errorf("the invite used again: %v", err)
 	}
 	if _, err := d.UserByName("carol"); err == nil {
 		t.Errorf("an account was made with a used invite")
 	}
-	if _, err := d.CreateInvitedUser("tok-old", "carol", "x", "translator"); !errors.Is(err, ErrInviteUsed) {
+	if _, _, err := d.CreateInvitedUser("tok-old", "carol", "x", "translator"); !errors.Is(err, ErrInviteUsed) {
 		t.Errorf("an invite that ran out: %v", err)
 	}
 	// deleting the account does not open its invite again

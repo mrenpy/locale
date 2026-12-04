@@ -33,11 +33,15 @@ func inviteHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateInvite records an invite with the given token, valid for ttl.
-func (d *DB) CreateInvite(token string, createdBy int64, ttl time.Duration) error {
-	_, err := d.Exec(`INSERT INTO invites(token_hash, created_by, expires_at) VALUES(?, ?, ?)`,
+// CreateInvite records an invite with the given token, valid for ttl, and
+// returns its id.
+func (d *DB) CreateInvite(token string, createdBy int64, ttl time.Duration) (int64, error) {
+	res, err := d.Exec(`INSERT INTO invites(token_hash, created_by, expires_at) VALUES(?, ?, ?)`,
 		inviteHash(token), createdBy, time.Now().Add(ttl).Unix())
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 // InviteValid says whether a token opens registration now.
@@ -52,38 +56,40 @@ func (d *DB) InviteValid(token string) bool {
 }
 
 // CreateInvitedUser creates an account with an invite, and uses the invite
-// up, both or neither: two people opening one link get one account.
-func (d *DB) CreateInvitedUser(token, username, passHash, role string) (int64, error) {
+// up, both or neither: two people opening one link get one account. It
+// returns the account's id and the invite used, with who made it.
+func (d *DB) CreateInvitedUser(token, username, passHash, role string) (int64, Invite, error) {
 	tx, err := d.Begin()
 	if err != nil {
-		return 0, err
+		return 0, Invite{}, err
 	}
 	defer tx.Rollback()
-	var inviteID int64
-	err = tx.QueryRow(`SELECT id FROM invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
-		inviteHash(token), time.Now().Unix()).Scan(&inviteID)
+	var in Invite
+	err = tx.QueryRow(`SELECT i.id, COALESCE(u.username, '') FROM invites i LEFT JOIN users u ON u.id = i.created_by
+		WHERE i.token_hash = ? AND i.used_at IS NULL AND i.expires_at > ?`,
+		inviteHash(token), time.Now().Unix()).Scan(&in.ID, &in.CreatedBy)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrInviteUsed
+		return 0, Invite{}, ErrInviteUsed
 	}
 	if err != nil {
-		return 0, err
+		return 0, Invite{}, err
 	}
 	res, err := tx.Exec(`INSERT INTO users(username, pass_hash, role) VALUES(?,?,?)`, username, passHash, role)
 	if err != nil {
-		return 0, err
+		return 0, Invite{}, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return 0, err
+		return 0, Invite{}, err
 	}
-	res, err = tx.Exec(`UPDATE invites SET used_by = ?, used_at = datetime('now') WHERE id = ? AND used_at IS NULL`, id, inviteID)
+	res, err = tx.Exec(`UPDATE invites SET used_by = ?, used_at = datetime('now') WHERE id = ? AND used_at IS NULL`, id, in.ID)
 	if err != nil {
-		return 0, err
+		return 0, Invite{}, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, ErrInviteUsed
+		return 0, Invite{}, ErrInviteUsed
 	}
-	return id, tx.Commit()
+	return id, in, tx.Commit()
 }
 
 // OpenInvites lists the invites that can still be used, newest first, and

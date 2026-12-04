@@ -288,6 +288,7 @@ func TestClientAddress(t *testing.T) {
 		{"127.0.0.1:5000", []string{"6.6.6.6", "198.51.100.2"}, "198.51.100.2"}, // the header given twice
 		{"127.0.0.1:5000", []string{"[2001:db8::5]:443"}, "2001:db8::5"},        // with a port
 		{"127.0.0.1:5000", []string{"::ffff:198.51.100.2"}, "198.51.100.2"},     // IPv4 written as IPv6
+		{"127.0.0.1:5000", []string{`fe80::1%x user="root"`}, "fe80::1"},        // a zone is any text: left out of ip= in the log
 		{"127.0.0.1:5000", []string{"garbage"}, "127.0.0.1"},                    // unreadable: the proxy itself
 		{"127.0.0.1:5000", nil, "127.0.0.1"},                                    // a request from this machine
 	} {

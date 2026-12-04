@@ -16,6 +16,7 @@ import (
 var reservedSlugs = map[string]bool{
 	"login": true, "register": true, "logout": true, "pending": true, "account": true,
 	"admin": true, "static": true, "projects": true, "new": true, "favicon.ico": true,
+	"healthz": true,
 }
 
 // ReservedLanguages are names a language may not have: in an address they

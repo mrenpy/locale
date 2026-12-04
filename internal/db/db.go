@@ -2,6 +2,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -59,6 +60,13 @@ func Open(path string) (*DB, error) {
 	}
 	d.DeleteExpiredSessions()
 	return d, nil
+}
+
+// Healthy reads from the database within ctx: it fails if the one
+// connection is not free in time, or the file cannot be read.
+func (d *DB) Healthy(ctx context.Context) error {
+	var n int
+	return d.QueryRowContext(ctx, `SELECT COUNT(*) FROM meta`).Scan(&n)
 }
 
 func (d *DB) migrate() error {
@@ -679,14 +687,24 @@ func (d *DB) CanAccessProject(userID, projectID int64, isAdmin bool) (bool, erro
 	return n > 0, err
 }
 
-func (d *DB) AddMember(projectID, userID int64) error {
-	_, err := d.Exec(`INSERT OR IGNORE INTO project_members(project_id, user_id, role) VALUES(?,?, 'translator')`, projectID, userID)
-	return err
+// AddMember lets a user into a project; false if they were in it already.
+func (d *DB) AddMember(projectID, userID int64) (bool, error) {
+	res, err := d.Exec(`INSERT OR IGNORE INTO project_members(project_id, user_id, role) VALUES(?,?, 'translator')`, projectID, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
-func (d *DB) RemoveMember(projectID, userID int64) error {
-	_, err := d.Exec(`DELETE FROM project_members WHERE project_id = ? AND user_id = ?`, projectID, userID)
-	return err
+// RemoveMember takes a user out of a project; false if they were not in it.
+func (d *DB) RemoveMember(projectID, userID int64) (bool, error) {
+	res, err := d.Exec(`DELETE FROM project_members WHERE project_id = ? AND user_id = ?`, projectID, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (d *DB) ListMembers(projectID int64) ([]User, error) {

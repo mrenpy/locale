@@ -136,6 +136,21 @@ func env(vars map[string]string) func(string) string {
 	return func(k string) string { return vars[k] }
 }
 
+// The access log is off unless ACCESS_LOG=1; a value that means neither
+// stops the server, rather than leaving the owner guessing.
+func TestAccessLogSetting(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "0": false, "1": true} {
+		if on, err := accessLogFrom(env(map[string]string{"ACCESS_LOG": v})); err != nil || on != want {
+			t.Errorf("ACCESS_LOG=%q: %v, %v", v, on, err)
+		}
+	}
+	for _, v := range []string{"yes", "true", "on", " 1"} {
+		if _, err := accessLogFrom(env(map[string]string{"ACCESS_LOG": v})); err == nil || !strings.Contains(err.Error(), "ACCESS_LOG") {
+			t.Errorf("ACCESS_LOG=%q: %v", v, err)
+		}
+	}
+}
+
 func TestNetworkSettings(t *testing.T) {
 	// nothing set: plain HTTP on :8080, as at home
 	c, err := netConfigFrom(env(nil))
@@ -261,7 +276,14 @@ func TestOwnHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "locale over "+r.Proto) })
-	ls := c.listeners(app, dataDir)
+	var logged []string // what went through the access log besides app, which has its own
+	accessLog := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			logged = append(logged, r.Method+" "+r.URL.Path)
+			h.ServeHTTP(w, r)
+		})
+	}
+	ls := c.listeners(app, accessLog, dataDir)
 	if len(ls) != 2 || !ls[0].tls || ls[1].tls || ls[0].hs.Addr != httpsAddr || ls[1].hs.Addr != httpAddr {
 		t.Fatalf("listeners: %+v", ls)
 	}
@@ -330,10 +352,15 @@ func TestOwnHTTPS(t *testing.T) {
 			t.Errorf("request line %q: to %q", target, loc)
 		}
 	}
+	// what plain HTTP answers goes to the access log too: Let's Encrypt's
+	// checks are seen there; HTTPS is not logged twice
+	if want := "GET /Game/russian|POST /login|GET |GET |GET *"; strings.Join(logged, "|") != want {
+		t.Errorf("access log: %q, want %q", strings.Join(logged, "|"), want)
+	}
 
 	// port 80 may be someone else's: HTTPS alone then
 	c.httpAddr = "off"
-	if ls := c.listeners(app, t.TempDir()); len(ls) != 1 || ls[0].name != "https" {
+	if ls := c.listeners(app, accessLog, t.TempDir()); len(ls) != 1 || ls[0].name != "https" {
 		t.Errorf("with HTTP_ADDR=off: %+v", ls)
 	}
 }
