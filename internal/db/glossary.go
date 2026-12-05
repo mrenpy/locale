@@ -17,7 +17,7 @@ type Term struct {
 // Glossary returns the terms of a project for a language, in alphabetical
 // order regardless of case.
 func (d *DB) Glossary(projectID int64, lang string) ([]Term, error) {
-	rows, err := d.Query(`SELECT term, translation, note FROM glossary
+	rows, err := d.read.Query(`SELECT term, translation, note FROM glossary
 		WHERE project_id = ? AND language = ? ORDER BY ulower(term), term`, projectID, lang)
 	if err != nil {
 		return nil, err

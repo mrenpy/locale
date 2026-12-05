@@ -91,6 +91,6 @@ func (d *DB) MachineCount(projectID int64, lang, file string) (int, error) {
 		args = append(args, file)
 	}
 	var n int
-	err := d.QueryRow(q, args...).Scan(&n)
+	err := d.read.QueryRow(q, args...).Scan(&n)
 	return n, err
 }

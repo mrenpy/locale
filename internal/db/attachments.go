@@ -56,7 +56,7 @@ func scanAttachment(row interface{ Scan(...any) error }) (Attachment, error) {
 // Attachments lists the files of a project: its own first, then each
 // language's, by path.
 func (d *DB) Attachments(projectID int64) ([]Attachment, error) {
-	rows, err := d.Query(`SELECT `+attachmentColumns+` FROM attachments a
+	rows, err := d.read.Query(`SELECT `+attachmentColumns+` FROM attachments a
 		LEFT JOIN users u ON u.id = a.added_by
 		WHERE a.project_id = ? ORDER BY a.language, a.path_key`, projectID)
 	if err != nil {

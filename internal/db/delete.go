@@ -34,7 +34,7 @@ type SourceFile struct {
 // first. Unlike FileStats it counts obsolete strings as well: a file the game
 // has dropped altogether is still a file of the project.
 func (d *DB) SourceFiles(projectID int64) ([]SourceFile, error) {
-	rows, err := d.Query(`SELECT ref_file, MIN(ref_rank), COUNT(*) FROM strings
+	rows, err := d.read.Query(`SELECT ref_file, MIN(ref_rank), COUNT(*) FROM strings
 		WHERE project_id = ? AND ref_file != '' GROUP BY ref_file ORDER BY MIN(ref_rank), ref_file`, projectID)
 	if err != nil {
 		return nil, err

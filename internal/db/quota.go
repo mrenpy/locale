@@ -78,7 +78,7 @@ type Usage struct {
 // SuggestionsOn returns who asked for suggestions on day and how many, most
 // first.
 func (d *DB) SuggestionsOn(day string) ([]Usage, error) {
-	rows, err := d.Query(`SELECT u.username, u.role, m.requests FROM model_usage m JOIN users u ON u.id = m.user_id
+	rows, err := d.read.Query(`SELECT u.username, u.role, m.requests FROM model_usage m JOIN users u ON u.id = m.user_id
 		WHERE m.day = ? AND m.requests > 0 ORDER BY m.requests DESC, u.username`, day)
 	if err != nil {
 		return nil, err

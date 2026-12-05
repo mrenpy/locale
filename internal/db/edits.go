@@ -23,10 +23,10 @@ type Edit struct {
 // "" for all), newest first and at most limit, and how many there are.
 func (d *DB) UserEdits(userID int64, since string, limit int) ([]Edit, int, error) {
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM translation_history WHERE user_id = ? AND created_at >= ?`, userID, since).Scan(&total); err != nil {
+	if err := d.read.QueryRow(`SELECT COUNT(*) FROM translation_history WHERE user_id = ? AND created_at >= ?`, userID, since).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := d.Query(`SELECT h.id, h.string_id, h.language, h.text, h.status, h.source, h.created_at, p.name, p.slug, s.num
+	rows, err := d.read.Query(`SELECT h.id, h.string_id, h.language, h.text, h.status, h.source, h.created_at, p.name, p.slug, s.num
 		FROM translation_history h JOIN strings s ON s.id = h.string_id JOIN projects p ON p.id = s.project_id
 		WHERE h.user_id = ? AND h.created_at >= ? ORDER BY h.id DESC LIMIT ?`, userID, since, limit)
 	if err != nil {

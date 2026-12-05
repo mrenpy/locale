@@ -37,9 +37,23 @@ func init() {
 }
 
 type DB struct {
+	// DB is the one connection everything goes through but the reads in
+	// read: every write, and every read that leads to one. A single
+	// connection keeps writes serialized; never run a query on it while
+	// another result set or a transaction of it is still open — it waits
+	// for ever.
 	*sql.DB
+	// read is a pool of connections that cannot write, for the heavy reads of
+	// pages — lists, counts, history, the editor's neighbours and memory,
+	// export. They run side by side and do not wait for a long write, such as
+	// an import or a model's file: with WAL a reader sees the database as it
+	// was when its query began, everything committed and nothing else.
+	read   *sql.DB
 	idMade bool // this Open gave the database its identity (identity.go)
 }
+
+// readConns is how many reads of pages run at once (see DB.read).
+const readConns = 4
 
 func Open(path string) (*DB, error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
@@ -47,21 +61,39 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A single connection keeps writes serialized; never run a query while
-	// another result set is still open.
 	raw.SetMaxOpenConns(1)
 	d := &DB{DB: raw}
 	if err := d.migrate(); err != nil {
+		raw.Close()
 		return nil, err
 	}
 	if err := d.ensureID(); err != nil { // see identity.go
+		raw.Close()
 		return nil, err
 	}
 	if err := d.recheckIfRulesChanged(); err != nil {
+		raw.Close()
 		return nil, err
 	}
 	d.DeleteExpiredSessions()
+	// opened last: the file is a database in WAL by now
+	d.read, err = sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(1)", path))
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	d.read.SetMaxOpenConns(readConns)
+	d.read.SetMaxIdleConns(readConns)
 	return d, nil
+}
+
+// Close closes the pool of reads and the one connection.
+func (d *DB) Close() error {
+	var err error
+	if d.read != nil {
+		err = d.read.Close()
+	}
+	return errors.Join(err, d.DB.Close())
 }
 
 // Healthy reads from the database within ctx: it fails if the one
@@ -719,7 +751,7 @@ func (d *DB) Speakers(projectID int64) ([]Speaker, error) {
 		return nil, err
 	}
 	// with MIN(id), SQLite takes source_text from that same (first) row
-	rows, err := d.Query(`SELECT speaker, COUNT(*), MIN(id), source_text FROM strings
+	rows, err := d.read.Query(`SELECT speaker, COUNT(*), MIN(id), source_text FROM strings
 		WHERE project_id = ? AND kind = 'dialog' AND speaker != '' AND obsolete = 0 GROUP BY speaker ORDER BY MIN(id)`, projectID)
 	if err != nil {
 		return nil, err
@@ -846,7 +878,7 @@ func (d *DB) EnsureLanguage(projectID int64, code, name string) error {
 }
 
 func (d *DB) ListLanguages(projectID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT code FROM languages WHERE project_id = ? ORDER BY code`, projectID)
+	rows, err := d.read.Query(`SELECT code FROM languages WHERE project_id = ? ORDER BY code`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -938,7 +970,7 @@ func (f FileProgress) Short() string {
 // FileStats returns per-file progress for a language plus the project total.
 func (d *DB) FileStats(projectID int64, lang string) ([]FileProgress, Progress, error) {
 	var total Progress
-	rows, err := d.Query(`SELECT s.ref_file, s.ref_rank, COUNT(*),
+	rows, err := d.read.Query(`SELECT s.ref_file, s.ref_rank, COUNT(*),
 		COALESCE(SUM(CASE WHEN COALESCE(t.text,'') != '' AND t.status != 'approved' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN COALESCE(t.text,'') != '' AND t.status = 'approved' THEN 1 ELSE 0 END),0)
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
@@ -970,10 +1002,10 @@ type LangProgress struct {
 // LanguageProgress returns progress for every language of a project.
 func (d *DB) LanguageProgress(projectID int64) ([]LangProgress, int, error) {
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM strings WHERE project_id = ? AND obsolete = 0`, projectID).Scan(&total); err != nil {
+	if err := d.read.QueryRow(`SELECT COUNT(*) FROM strings WHERE project_id = ? AND obsolete = 0`, projectID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := d.Query(`SELECT l.code,
+	rows, err := d.read.Query(`SELECT l.code,
 		COALESCE(SUM(CASE WHEN t.text != '' AND t.status != 'approved' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN t.text != '' AND t.status = 'approved' THEN 1 ELSE 0 END),0)
 		FROM languages l
@@ -1353,7 +1385,7 @@ func (d *DB) ObsoleteCount(projectID int64, file string) (int, error) {
 		args = append(args, file)
 	}
 	var n int
-	err := d.QueryRow(q, args...).Scan(&n)
+	err := d.read.QueryRow(q, args...).Scan(&n)
 	return n, err
 }
 
@@ -1683,7 +1715,7 @@ func (d *DB) IssueCounts(projectID int64, lang, file string) (errors, warnings i
 		q += ` AND s.ref_file = ?`
 		args = append(args, file)
 	}
-	err = d.QueryRow(q, args...).Scan(&errors, &warnings)
+	err = d.read.QueryRow(q, args...).Scan(&errors, &warnings)
 	return
 }
 
@@ -1735,7 +1767,7 @@ const versionCols = `h.id, h.string_id, h.language, h.text, h.status, h.source, 
 
 // History returns the versions of a translation, newest first.
 func (d *DB) History(stringID int64, lang string, limit int) ([]Version, error) {
-	rows, err := d.Query(`SELECT `+versionCols+` WHERE h.string_id = ? AND h.language = ? ORDER BY h.id DESC LIMIT ?`,
+	rows, err := d.read.Query(`SELECT `+versionCols+` WHERE h.string_id = ? AND h.language = ? ORDER BY h.id DESC LIMIT ?`,
 		stringID, lang, limit)
 	if err != nil {
 		return nil, err
@@ -1815,7 +1847,7 @@ func (f Filter) from(projectID int64) (string, []any) {
 }
 
 func (d *DB) stringRows(query string, args ...any) ([]StringRow, error) {
-	rows, err := d.Query(query, args...)
+	rows, err := d.read.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1837,7 +1869,7 @@ func (d *DB) stringRows(query string, args ...any) ([]StringRow, error) {
 func (d *DB) ListStrings(projectID int64, f Filter, page, perPage int) ([]StringRow, int, error) {
 	from, args := f.from(projectID)
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*)`+from, args...).Scan(&total); err != nil {
+	if err := d.read.QueryRow(`SELECT COUNT(*)`+from, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := d.stringRows(`SELECT `+stringCols+`, `+transCols+from+` ORDER BY `+stringOrder+` LIMIT ? OFFSET ?`,
@@ -1861,13 +1893,13 @@ func (d *DB) Navigate(s *String, f Filter) (Nav, error) {
 	var n Nav
 	from, args := f.from(s.ProjectID)
 
-	err := d.QueryRow(`SELECT COUNT(*),
+	err := d.read.QueryRow(`SELECT COUNT(*),
 		COALESCE(SUM(`+stringKey+` < (?,?,?,?)),0),
 		COALESCE(SUM(s.id = ?),0)`+from, append(append(s.key(), s.ID), args...)...).Scan(&n.Total, &n.Pos, &n.In)
 	if err != nil {
 		return n, err
 	}
-	err = d.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` < (?,?,?,?)
+	err = d.read.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` < (?,?,?,?)
 		ORDER BY `+stringOrderDesc+` LIMIT 1`, append(args, s.key()...)...).Scan(&n.Prev)
 	if err != nil && err != sql.ErrNoRows {
 		return n, err
@@ -1880,7 +1912,7 @@ func (d *DB) Navigate(s *String, f Filter) (Nav, error) {
 func (d *DB) NextMatch(s *String, f Filter) (int, error) {
 	from, args := f.from(s.ProjectID)
 	var num int
-	err := d.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` > (?,?,?,?)
+	err := d.read.QueryRow(`SELECT s.num`+from+` AND `+stringKey+` > (?,?,?,?)
 		ORDER BY `+stringOrder+` LIMIT 1`, append(args, s.key()...)...).Scan(&num)
 	if err == sql.ErrNoRows {
 		return 0, nil
@@ -1892,7 +1924,7 @@ func (d *DB) NextMatch(s *String, f Filter) (int, error) {
 func (d *DB) FirstMatch(projectID int64, f Filter) (int, error) {
 	from, args := f.from(projectID)
 	var num int
-	err := d.QueryRow(`SELECT s.num`+from+` ORDER BY `+stringOrder+` LIMIT 1`, args...).Scan(&num)
+	err := d.read.QueryRow(`SELECT s.num`+from+` ORDER BY `+stringOrder+` LIMIT 1`, args...).Scan(&num)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1964,7 +1996,7 @@ func (d *DB) FindSuggestions(s *String, lang string, limit int) ([]Suggestion, e
 	if lang == "" || s.SourceText == "" {
 		return nil, nil
 	}
-	rows, err := d.Query(`SELECT t.text, s.id, s.project_id, p.name, p.slug, s.num
+	rows, err := d.read.Query(`SELECT t.text, s.id, s.project_id, p.name, p.slug, s.num
 		FROM strings s
 		JOIN projects p ON p.id = s.project_id
 		JOIN translations t ON t.string_id = s.id AND t.language = ?
@@ -2065,7 +2097,7 @@ type ExportRow struct {
 // AllStringsForExport returns the strings of a project that are in the game,
 // each with its translation into lang, in script order.
 func (d *DB) AllStringsForExport(projectID int64, lang string) ([]ExportRow, error) {
-	rows, err := d.Query(`SELECT `+stringCols+`, COALESCE(t.text,'')
+	rows, err := d.read.Query(`SELECT `+stringCols+`, COALESCE(t.text,'')
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 ORDER BY `+stringOrder, lang, projectID)
 	if err != nil {
