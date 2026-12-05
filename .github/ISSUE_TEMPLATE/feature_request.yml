@@ -1,0 +1,22 @@
+name: Предложение
+description: Новая возможность или улучшение
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает
+      description: Что в работе над переводом сейчас неудобно или невозможно.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы работать
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: Как вы справляетесь сейчас
+      description: Обходной путь или другой инструмент, если есть.

@@ -1,0 +1,66 @@
+name: Ошибка
+description: Что-то работает не так, как описано в README
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что сообщаете. **Об уязвимости — не сюда:** как сообщить о ней, не публикуя, — в [SECURITY.md](https://github.com/mrenpy/locale/blob/main/SECURITY.md).
+
+        Issue видят все: уберите из текста и журнала ключи API, пароли, ссылки-приглашения и ссылки для нового пароля.
+  - type: input
+    id: version
+    attributes:
+      label: Версия
+      description: Страница «Сервер», `.\locale.exe --version` или `./locale --version`. Если собирали из исходников — коммит.
+      placeholder: v0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Система, где запущен locale
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Другая
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Как открывают locale
+      options:
+        - Дома или в своей сети, по HTTP
+        - За прокси (Caddy, nginx…)
+        - Свой HTTPS (TLS_DOMAIN)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что вы сделали, что ожидали и что получилось вместо этого.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      placeholder: |
+        1. Импортировать папку tl…
+        2. Открыть строку…
+        3. …
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал сервера
+      description: Строки журнала вокруг ошибки — вставятся как есть, оформлять не нужно.
+      render: text
+  - type: input
+    id: browser
+    attributes:
+      label: Браузер
+      description: Если ошибка в интерфейсе.
+      placeholder: Firefox, Chrome, Edge, Safari — и версия
