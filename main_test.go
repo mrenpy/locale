@@ -514,3 +514,53 @@ func TestAccountCommands(t *testing.T) {
 		t.Errorf("quoted for a shell: %s", q)
 	}
 }
+
+// "totp-off" takes codes from an account whose phone is lost, with its
+// recovery codes, and ends its sessions; an admin is told codes come back
+// at the next login over HTTPS.
+func TestTOTPOffCommand(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data", "locale.db")
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		_, err := command(args, dbPath, strings.NewReader("long-enough\n"), &out)
+		return out.String(), err
+	}
+	if _, err := run("adduser", "-admin", "ann"); err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := openData(dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ann, _ := d.UserByName("ann")
+	d.SetTOTP(ann.ID, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", 1, []string{"h1", "h2"})
+	d.CreateSession("ann-session", ann.ID, time.Hour, true)
+	d.Close()
+
+	if out, err := run("totp-off", "ann"); err != nil || !strings.Contains(out, "Вход с кодом для ann выключен") || !strings.Contains(out, "Админу") {
+		t.Fatalf("totp-off: %v\n%s", err, out)
+	}
+	d, _, err = openData(dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if u, _ := d.UserByName("ann"); u.TOTP {
+		t.Errorf("codes still on")
+	}
+	if n, _ := d.RecoveryCodesLeft(ann.ID); n != 0 {
+		t.Errorf("recovery codes left: %d", n)
+	}
+	if _, err := d.UserBySession("ann-session"); err == nil {
+		t.Errorf("a session outlived totp-off")
+	}
+	if out, err := run("totp-off", "ann"); err != nil || !strings.Contains(out, "и так выключен") {
+		t.Errorf("totp-off twice: %v\n%s", err, out)
+	}
+	if _, err := run("totp-off", "nobody"); err == nil || !strings.Contains(err.Error(), "пользователя nobody нет") {
+		t.Errorf("totp-off for nobody: %v", err)
+	}
+	if _, err := run("totp-off"); err == nil || !strings.Contains(err.Error(), "totp-off ИМЯ") {
+		t.Errorf("totp-off without a name: %v", err)
+	}
+}

@@ -251,6 +251,8 @@ kbd {
 
 .auth { max-width: 380px; margin: 7vh auto 0; }
 .auth .card { padding: 28px; }
+/* cards one above another on the account pages */
+.auth .card + .card { margin-top: 14px; }
 .auth h1 { font-size: 20px; letter-spacing: -.01em; margin-bottom: 4px; }
 .auth .lead { color: var(--text-2); margin-bottom: 20px; }
 .auth .foot { margin-top: 18px; color: var(--text-2); font-size: 13px; text-align: center; }
@@ -534,6 +536,8 @@ mark.new { background: var(--appr-bg); color: var(--appr); border-radius: 3px; p
 .fold .form { margin-top: 10px; }
 .fold .field { font-weight: 400; color: var(--text-2); }
 .steps { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+/* the QR code an authenticator app scans: dark on white whatever the theme */
+.qr { display: block; width: 220px; height: 220px; margin: 12px auto; border-radius: 6px; }
 
 .history { margin-top: 22px; }
 .history summary {

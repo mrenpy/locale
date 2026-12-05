@@ -106,7 +106,7 @@ func (s *Server) limitBodies(next http.Handler) http.Handler {
 			return
 		}
 		limit := int64(maxForm)
-		if r.URL.Path == "/login" || r.URL.Path == "/register" {
+		if r.URL.Path == "/login" || r.URL.Path == "/login/code" || r.URL.Path == "/register" {
 			limit = maxAnonForm
 		}
 		if kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); strings.HasPrefix(kind, "multipart/") {

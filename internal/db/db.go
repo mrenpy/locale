@@ -189,6 +189,11 @@ CREATE TABLE IF NOT EXISTS invites(
   used_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   used_at TEXT
 );
+CREATE TABLE IF NOT EXISTS recovery_codes(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  hash TEXT NOT NULL,
+  PRIMARY KEY(user_id, hash)
+);
 `); err != nil {
 		return err
 	}
@@ -217,6 +222,17 @@ CREATE TABLE IF NOT EXISTS invites(
 		// when someone asked through the website to be let in; cleared once
 		// an admin sets the role (see CreateApplicant)
 		{"users", "applied_at", "TEXT"},
+		// the secret of codes from an authenticator app ('' — none), and the
+		// latest period a code was taken for: a code works once (see totp.go)
+		{"users", "totp_secret", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "totp_step", "INTEGER NOT NULL DEFAULT 0"},
+		// how many times codes were turned on, off or moved to a new phone:
+		// browser marks are signed with it, so each change makes every
+		// browser a stranger (see web.deviceProof)
+		{"users", "codes_epoch", "INTEGER NOT NULL DEFAULT 0"},
+		// when the password was last given in this session, Unix seconds:
+		// some actions ask for it again (see ConfirmSession)
+		{"sessions", "confirmed_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err
@@ -284,7 +300,15 @@ type User struct {
 	Role      string // pending | translator | admin
 	CreatedAt string
 	AppliedAt string // when they asked to be let in, if they wait for an answer; "" otherwise (ListUsers only)
+	TOTP      bool   // logs in with a code from an app too (UserByName and UserBySession only)
+	// TOTPSecret is the secret of those codes, "" without them, and
+	// CodesEpoch how many times they changed (UserByName only; see Codes)
+	TOTPSecret string
+	CodesEpoch int64
 }
+
+// Codes is what UserByName read of the user's codes.
+func (u *User) Codes() Codes { return Codes{Secret: u.TOTPSecret, Epoch: u.CodesEpoch} }
 
 func (d *DB) CountUsers() (int, error) {
 	var n int
@@ -308,8 +332,9 @@ func (d *DB) CreateUser(username, passHash, role string) (int64, error) {
 
 func (d *DB) UserByName(username string) (*User, error) {
 	var u User
-	err := d.QueryRow(`SELECT id, username, pass_hash, role, created_at FROM users WHERE username = ?`, username).
-		Scan(&u.ID, &u.Username, &u.PassHash, &u.Role, &u.CreatedAt)
+	err := d.QueryRow(`SELECT id, username, pass_hash, role, created_at, totp_secret, codes_epoch FROM users WHERE username = ?`, username).
+		Scan(&u.ID, &u.Username, &u.PassHash, &u.Role, &u.CreatedAt, &u.TOTPSecret, &u.CodesEpoch)
+	u.TOTP = u.TOTPSecret != ""
 	return &u, err
 }
 
@@ -395,25 +420,37 @@ func (d *DB) users(query string, args ...any) ([]User, error) {
 // it was being checked.
 var ErrPasswordChanged = errors.New("the password changed meanwhile")
 
+// ErrNeedsCode is returned when a login would open a session, but the
+// account's codes are not, any more, the ones it was checked against:
+// turned on, moved to a new phone or turned off meanwhile.
+var ErrNeedsCode = errors.New("the codes changed meanwhile")
+
 // OpenSession opens a session for a user whose password was just checked
-// against passHash — if that is still the password. A new password ends
-// every session (EndOtherSessions), also from another process ("locale
-// passwd"); a login checked against the old one in the meantime must not
-// open a session after that.
-func (d *DB) OpenSession(token string, userID int64, passHash string, ttl time.Duration, secure bool) error {
+// against passHash, and whose code — if any — against the secret totp, ""
+// for a login with the password alone: if they are still the account's. A
+// new password, and codes turned on or moved to a new phone, end every
+// other session (EndOtherSessions); a login checked against the old ones in
+// the meantime must not open a session after that.
+func (d *DB) OpenSession(token string, userID int64, passHash, totp string, ttl time.Duration, secure bool) error {
 	d.DeleteExpiredSessions()
-	res, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure)
-		SELECT ?, id, ?, ? FROM users WHERE id = ? AND pass_hash = ?`,
-		token, time.Now().Add(ttl).Unix(), secure, userID, passHash)
+	// the password was just given: the session starts confirmed
+	now := time.Now()
+	res, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at)
+		SELECT ?, id, ?, ?, ? FROM users WHERE id = ? AND pass_hash = ? AND totp_secret = ?`,
+		token, now.Add(ttl).Unix(), secure, now.Unix(), userID, passHash, totp)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil {
 		return err
-	} else if n == 0 {
-		return ErrPasswordChanged
+	} else if n > 0 {
+		return nil
 	}
-	return nil
+	var same bool
+	if err := d.QueryRow(`SELECT pass_hash = ? FROM users WHERE id = ?`, passHash, userID).Scan(&same); err == nil && same {
+		return ErrNeedsCode
+	}
+	return ErrPasswordChanged
 }
 
 // ChangePassword sets a new password if the old one is still oldHash, and
@@ -430,8 +467,9 @@ func (d *DB) ChangePassword(id int64, oldHash, newHash string) (bool, error) {
 // CreateSession opens a session; secure says it was opened over HTTPS.
 func (d *DB) CreateSession(token string, userID int64, ttl time.Duration, secure bool) error {
 	d.DeleteExpiredSessions()
-	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure) VALUES(?,?,?,?)`,
-		token, userID, time.Now().Add(ttl).Unix(), secure)
+	now := time.Now()
+	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at) VALUES(?,?,?,?,?)`,
+		token, userID, now.Add(ttl).Unix(), secure, now.Unix())
 	return err
 }
 
@@ -457,11 +495,26 @@ func (d *DB) EndOtherSessions(userID int64, keep string) error {
 func (d *DB) UserBySession(token string) (*User, error) {
 	var u User
 	err := d.QueryRow(`
-		SELECT u.id, u.username, u.role, u.created_at FROM sessions s
+		SELECT u.id, u.username, u.role, u.created_at, u.totp_secret != '' FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token = ? AND s.expires_at > ?`, token, time.Now().Unix()).
-		Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt)
+		Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &u.TOTP)
 	return &u, err
+}
+
+// ConfirmSession notes that the password was given again in this session
+// now (see ConfirmedAt).
+func (d *DB) ConfirmSession(token string, at time.Time) error {
+	_, err := d.Exec(`UPDATE sessions SET confirmed_at = ? WHERE token = ?`, at.Unix(), token)
+	return err
+}
+
+// ConfirmedAt is when the password was last given in a session: at login,
+// or again before an action that asks for it.
+func (d *DB) ConfirmedAt(token string) (time.Time, error) {
+	var at int64
+	err := d.QueryRow(`SELECT confirmed_at FROM sessions WHERE token = ?`, token).Scan(&at)
+	return time.Unix(at, 0), err
 }
 
 func (d *DB) DeleteSession(token string) error {

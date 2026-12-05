@@ -314,6 +314,10 @@ func (s *Server) attachPage(w http.ResponseWriter, r *http.Request) {
 		"URL":        "/" + p.Slug + "/attachments",
 		"DeleteURL":  "/" + p.Slug + "/attachments/delete",
 		"BackURL":    projectURL(p.Slug, db.Filter{Lang: scope}, 1),
+		// changes ask for the password again (twofactor.go): said before the
+		// files are picked, not after they were sent
+		"Confirmed":  s.isConfirmed(r),
+		"ConfirmURL": confirmURL(r.URL.RequestURI(), false),
 	})
 }
 
@@ -416,7 +420,12 @@ func (s *Server) attachUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	back := attachURL(p.Slug, "")
+	// the page's language comes in the address: the body is not read yet
+	back := attachURL(p.Slug, r.URL.Query().Get("lang"))
+	// what runs in the game: the password again, before the files are read
+	if !s.confirmed(w, r, back) {
+		return
+	}
 	allowLong(w, true)
 	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
@@ -556,6 +565,9 @@ func (s *Server) attachDownload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) attachDelete(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.project(w, r, true)
 	if !ok {
+		return
+	}
+	if !s.confirmed(w, r, attachURL(p.Slug, "")) {
 		return
 	}
 	a, ok := s.attachment(w, r, p, r.FormValue("id"))

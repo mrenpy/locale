@@ -1,0 +1,17 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Подтвердите пароль</h1>
+    <p class="lead">{{if .Again}}Для этого действия нужен пароль.{{else}}Нужен пароль.{{end}} После подтверждения он не понадобится {{plural .Minutes "минуту" "минуты" "минут"}}{{if .Again}} — повторите действие{{end}}.</p>
+    <p class="muted small">Так защищены скачивание копии базы, изменение вложений, смена ролей, удаление аккаунтов и проектов: если кто-то сел за оставленный открытым браузер, без пароля он этого не сделает. Поэтому не сохраняйте пароль этого сайта в браузере.</p>
+    <form method="post" action="/account/confirm" class="form">
+      <input type="hidden" name="next" value="{{.Next}}">
+      {{if .Again}}<input type="hidden" name="again" value="1">{{end}}
+      <label class="field">Пароль
+        <input class="input" name="password" type="password" autocomplete="current-password" required autofocus>
+      </label>
+      <button class="btn primary block">Подтвердить</button>
+    </form>
+  </div>
+</div>
+{{end}}

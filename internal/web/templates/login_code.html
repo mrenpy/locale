@@ -1,0 +1,16 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Код для входа</h1>
+    <p class="lead">Пароль верный. Теперь введите код из приложения для аккаунта <b>{{.Name}}</b>.</p>
+    <form method="post" action="/login/code" class="form">
+      <label class="field">Код из приложения
+        <input class="input" name="code" autocomplete="one-time-code" required autofocus maxlength="40" spellcheck="false">
+        <small>Шесть цифр; приложение меняет их каждые 30 секунд. Нет телефона — введите один из кодов восстановления: он сработает один раз.</small>
+      </label>
+      <button class="btn primary block">Войти</button>
+    </form>
+  </div>
+  <p class="foot"><a href="/login">Войти под другим именем</a></p>
+</div>
+{{end}}

@@ -163,6 +163,26 @@ func TestSecurityEventsAreLogged(t *testing.T) {
 			t.Errorf("a project's name made a line of its own: %s", line)
 		}
 	}
+
+	// codes from an app: on, new recovery codes, a new phone, off; and a
+	// login with them
+	secret, _ := a.turnOnCodes(a.client, "test-pass")
+	tick(t)
+	recovery := reRecovery.FindAllString(flashOf(a.post("/account/totp", url.Values{"do": {"codes"}, "code": {codeOf(t, secret)}, "password": {"test-pass"}})), -1)
+	if len(recovery) == 0 {
+		t.Fatal("no new recovery codes")
+	}
+	fresh := secretOn(t, a.get("/account/totp"))
+	tick(t)
+	a.post("/account/totp", url.Values{"do": {"replace"}, "new_code": {codeOf(t, fresh)}, "code": {recovery[0]}, "password": {"test-pass"}})
+	expect("audit: totp on: "+ann, "audit: recovery codes renewed: "+ann, "audit: totp replaced: "+ann)
+	c := anonymous()
+	a.login(c, "ann", "test-pass")
+	tick(t)
+	a.fetch(c, "POST", "/login/code", url.Values{"code": {codeOf(t, fresh)}})
+	tick(t)
+	a.post("/account/totp", url.Values{"do": {"off"}, "code": {codeOf(t, fresh)}, "password": {"test-pass"}})
+	expect("audit: logged in: "+ann+" browser=new code=app", "audit: totp off: "+ann)
 }
 
 // With ACCESS_LOG=1 every request gets a line, with who made it wherever the

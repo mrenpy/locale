@@ -322,8 +322,10 @@ var dummyHash = sync.OnceValue(func() []byte {
 // A browser an account's password was given in is known to the account: it
 // keeps a signed cookie saying so, one for each account it knows. The
 // cookie carries the browser's own random name, and its signature covers
-// the password's hash: a new password — on the Account page, or with
-// "locale passwd" — makes every browser a stranger again.
+// the password's hash and, with codes from an app on, their secret (see
+// deviceProof): a new password — on the Account page, or with "locale
+// passwd" — and codes turned on, off or moved to a new phone make every
+// browser a stranger again.
 //
 // A known browser goes past the address's and the account's locks — whoever
 // holds its mark knew the password — and has a lock of its own, which no
@@ -338,14 +340,28 @@ func (s *Server) deviceCookie(userID int64) string {
 	return name
 }
 
-func (s *Server) deviceSig(userID int64, nonce, passHash string) string {
+// deviceProof is what a browser's mark is signed with besides its name: the
+// account's password hash and, once codes were ever turned on, how many
+// times they changed and their secret. An account that never had codes
+// signs with the hash alone, as before codes existed: the marks made then
+// stay good; turning codes on, off or moving them to a new phone makes
+// every mark a stranger's.
+func deviceProof(passHash string, c db.Codes) string {
+	if c.Epoch == 0 && c.Secret == "" {
+		return passHash
+	}
+	return fmt.Sprintf("%s|codes:%d:%s", passHash, c.Epoch, c.Secret)
+}
+
+func (s *Server) deviceSig(userID int64, nonce, proof string) string {
 	m := hmac.New(sha256.New, s.deviceKey)
-	fmt.Fprintf(m, "device:%d:%s:%s", userID, nonce, passHash)
+	fmt.Fprintf(m, "device:%d:%s:%s", userID, nonce, proof)
 	return hex.EncodeToString(m.Sum(nil))[:32]
 }
 
 // knownDevice says whether this browser is known to u, and by what name.
-func (s *Server) knownDevice(r *http.Request, userID int64, passHash string) (string, bool) {
+// proof is the account's deviceProof.
+func (s *Server) knownDevice(r *http.Request, userID int64, proof string) (string, bool) {
 	c, err := r.Cookie(s.deviceCookie(userID))
 	if err != nil {
 		return "", false
@@ -354,13 +370,13 @@ func (s *Server) knownDevice(r *http.Request, userID int64, passHash string) (st
 	if !ok || len(nonce) != 32 {
 		return "", false
 	}
-	return nonce, hmac.Equal([]byte(sig), []byte(s.deviceSig(userID, nonce, passHash)))
+	return nonce, hmac.Equal([]byte(sig), []byte(s.deviceSig(userID, nonce, proof)))
 }
 
-// markDevice makes this browser known to an account with this password
-// hash; a browser known already keeps its name.
-func (s *Server) markDevice(w http.ResponseWriter, r *http.Request, userID int64, passHash string) {
-	nonce, known := s.knownDevice(r, userID, passHash)
+// markDevice makes this browser known to an account whose deviceProof is
+// proof; a browser known already keeps its name.
+func (s *Server) markDevice(w http.ResponseWriter, r *http.Request, userID int64, proof string) {
+	nonce, known := s.knownDevice(r, userID, proof)
 	if !known {
 		b := make([]byte, 16)
 		if _, err := rand.Read(b); err != nil {
@@ -368,7 +384,7 @@ func (s *Server) markDevice(w http.ResponseWriter, r *http.Request, userID int64
 		}
 		nonce = hex.EncodeToString(b)
 	}
-	http.SetCookie(w, s.cookie(s.deviceCookie(userID), nonce+"."+s.deviceSig(userID, nonce, passHash), int(deviceTTL.Seconds())))
+	http.SetCookie(w, s.cookie(s.deviceCookie(userID), nonce+"."+s.deviceSig(userID, nonce, proof), int(deviceTTL.Seconds())))
 }
 
 // deviceKey is what a known browser's attempts are counted by.
@@ -432,7 +448,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce, known := "", false
 	if u != nil {
-		nonce, known = s.knownDevice(r, u.ID, u.PassHash)
+		nonce, known = s.knownDevice(r, u.ID, deviceProof(u.PassHash, u.Codes()))
 	}
 	failed := func() {
 		// a known browser's own typos are not someone knocking: fail2ban
@@ -518,9 +534,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	giveBack()
+	// with codes from an app, the code comes next (twofactor.go)
+	if u.TOTP {
+		s.halfLogIn(w, r, u, nonce, known)
+		return
+	}
 	// the session is opened only if the password checked is still the
 	// account's: a new one may have been set meanwhile, and ended them all
-	switch err := s.startSession(w, u.ID, u.PassHash); {
+	switch err := s.startSession(w, u.ID, u.PassHash, ""); {
+	case errors.Is(err, db.ErrNeedsCode):
+		// codes were turned on while the password was checked: the code
+		// next, and the browser a stranger — its mark predates the codes
+		s.halfLogIn(w, r, u, "", false)
+		return
 	case errors.Is(err, db.ErrPasswordChanged):
 		s.setFlash(w, "err", "Пароль этого аккаунта только что сменили. Войдите с новым паролем.")
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -529,7 +555,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
 		return
 	}
-	s.markDevice(w, r, u.ID, u.PassHash)
+	s.markDevice(w, r, u.ID, deviceProof(u.PassHash, u.Codes()))
 	browser := "new" // a login from a browser the account has not used with this password
 	if known {
 		browser = "known"
@@ -837,11 +863,11 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAs(r, username, "registered", detail)
 	noteUser(r, username)
-	if err := s.startSession(w, id, string(hash)); err != nil {
+	if err := s.startSession(w, id, string(hash), ""); err != nil {
 		s.fail(w, r, http.StatusInternalServerError, "ошибка сессии: "+err.Error())
 		return
 	}
-	s.markDevice(w, r, id, string(hash))
+	s.markDevice(w, r, id, deviceProof(string(hash), db.Codes{}))
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -973,6 +999,8 @@ func (s *Server) StartHousekeeping() {
 			_, _ = s.db.OpenInvites() // forgets the ones that ran out
 			s.db.DeleteExpiredSessions()
 			s.guesses.tidy(time.Now())
+			s.halfLogins.tidy(time.Now())
+			s.setup.tidy(time.Now())
 			select {
 			case <-s.stop:
 				return

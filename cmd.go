@@ -53,13 +53,14 @@ func usage() string {
   %-30s запустить сервер
   %-30s создать пользователя; с -admin — админа
   %-30s задать пользователю новый пароль (его входы завершатся)
+  %-30s выключить вход с кодом (потерян телефон); его входы завершатся
   %-30s целая копия — база и вложения — в папку, чтобы унести её с сервера
   %-30s показать версию
 
 Пароль спрашивается в консоли. Если ввод не из консоли, пароль — первая строка ввода.
 База — та же, что у сервера: DB (по умолчанию data/locale.db от папки, где запускают).
 Имя, которое начинается с «-», пишут после «--»: %s adduser -- -имя
-`, p, p+" adduser [-admin] ИМЯ", p+" passwd ИМЯ", p+" backup ПАПКА", p+" --version", p)
+`, p, p+" adduser [-admin] ИМЯ", p+" passwd ИМЯ", p+" totp-off ИМЯ", p+" backup ПАПКА", p+" --version", p)
 }
 
 // command runs the command args name, if they name one. It returns false
@@ -96,6 +97,14 @@ func command(args []string, dbPath string, in io.Reader, out io.Writer) (bool, e
 			return true, fmt.Errorf("укажите имя: %s passwd ИМЯ", self())
 		}
 		return true, setPassword(dbPath, args[1], in, out)
+	case "totp-off":
+		if len(args) == 3 && args[1] == "--" {
+			args = args[1:]
+		}
+		if len(args) != 2 {
+			return true, fmt.Errorf("укажите имя: %s totp-off ИМЯ", self())
+		}
+		return true, totpOff(dbPath, args[1], out)
 	case "backup":
 		if len(args) != 2 {
 			return true, fmt.Errorf("укажите папку: %s backup ПАПКА", self())
@@ -457,6 +466,37 @@ func setPassword(dbPath, name string, in io.Reader, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "Пароль пользователя %s изменён, его входы завершены.\n", u.Username)
+	return nil
+}
+
+// totpOff takes codes from an app away from an account: its phone is lost,
+// and so are its recovery codes. Its sessions end; an admin of a server
+// over HTTPS turns codes on again at the next login.
+func totpOff(dbPath, name string, out io.Writer) error {
+	d, err := openDB(dbPath, out)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	u, err := d.UserByName(name)
+	if err != nil {
+		return fmt.Errorf("пользователя %s нет", name)
+	}
+	had, err := d.ClearTOTP(u.ID)
+	if err != nil {
+		return err
+	}
+	if !had {
+		fmt.Fprintf(out, "У пользователя %s вход с кодом и так выключен.\n", u.Username)
+		return nil
+	}
+	if err := d.EndOtherSessions(u.ID, ""); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Вход с кодом для %s выключен, коды восстановления больше не действуют, его входы завершены.\n", u.Username)
+	if u.Role == "admin" {
+		fmt.Fprintln(out, "Админу на сервере с HTTPS при следующем входе придётся включить его снова — с новым телефоном.")
+	}
 	return nil
 }
 

@@ -108,6 +108,11 @@ type Server struct {
 	guesses                                          *guesses
 	deviceKey                                        []byte
 
+	// the second step of logging in (twofactor.go)
+	halfLogins *halfLogins
+	codeLogins *throttle
+	setup      *setupSecrets
+
 	// runs of the model over whole files, see translate.go
 	jobsMu        sync.Mutex
 	jobs          map[jobKey]*fileJob
@@ -196,6 +201,11 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	s.deviceLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
 	s.guesses = newGuesses()
 	s.ipRegistrations = newThrottle(10, 10*time.Minute, 6*time.Hour, 24*time.Hour)
+	// wrong codes from an app: 5 for an account, or for a browser known to
+	// it, then waits as for passwords
+	s.halfLogins = newHalfLogins()
+	s.setup = newSetupSecrets()
+	s.codeLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
 	if s.deviceKey, err = loadDeviceKey(database); err != nil {
 		return nil, fmt.Errorf("device key: %w", err)
 	}
@@ -290,6 +300,8 @@ func (s *Server) Handler() http.Handler {
 	// auth
 	mux.HandleFunc("GET /login", s.loginForm)
 	mux.HandleFunc("POST /login", s.login)
+	mux.HandleFunc("GET /login/code", s.loginCodeForm)
+	mux.HandleFunc("POST /login/code", s.loginCode)
 	mux.HandleFunc("GET /register", s.registerForm)
 	mux.HandleFunc("POST /register", s.register)
 	mux.HandleFunc("POST /logout", s.logout)
@@ -315,6 +327,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /admin/users/{id}/delete", s.requireAuth(http.HandlerFunc(s.deleteUser)))
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
 	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
+	mux.Handle("GET /account/totp", s.requireAuth(http.HandlerFunc(s.totpPage)))
+	mux.Handle("POST /account/totp", s.requireAuth(http.HandlerFunc(s.totpSave)))
+	mux.Handle("GET /account/confirm", s.requireAuth(http.HandlerFunc(s.confirmPage)))
+	mux.Handle("POST /account/confirm", s.requireAuth(http.HandlerFunc(s.confirmSave)))
 
 	return s.LogRequests(s.protect(s.limitBodies(mux)))
 }
@@ -353,6 +369,11 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		noteUser(r, u.Username)
+		// an admin over HTTPS turns codes on before anything else
+		if s.mustUseCodes(u) && !u.TOTP && r.URL.Path != "/account/totp" {
+			http.Redirect(w, r, "/account/totp", http.StatusSeeOther)
+			return
+		}
 		if (u.Role == "pending") != (r.URL.Path == "/pending") {
 			if u.Role == "pending" {
 				http.Redirect(w, r, "/pending", http.StatusSeeOther)
@@ -836,14 +857,16 @@ func toolURL(slug, lang, tool string) string {
 // ---------- auth ----------
 
 // startSession logs this browser in to an account whose password was just
-// checked against passHash — if that is still its password: a new one ends
-// every session (db.ErrPasswordChanged).
-func (s *Server) startSession(w http.ResponseWriter, userID int64, passHash string) error {
+// checked against passHash, and its code against the secret totp ("" for
+// a login with the password alone) — if they are still the account's: a new
+// password ends every session (db.ErrPasswordChanged), and so do codes
+// turned on, off or moved meanwhile (db.ErrNeedsCode).
+func (s *Server) startSession(w http.ResponseWriter, userID int64, passHash, totp string) error {
 	token, err := newToken()
 	if err != nil {
 		return err
 	}
-	if err := s.db.OpenSession(token, userID, passHash, sessionTTL, s.secure); err != nil {
+	if err := s.db.OpenSession(token, userID, passHash, totp, sessionTTL, s.secure); err != nil {
 		return err
 	}
 	http.SetCookie(w, s.cookie(s.sessionCookie(), token, int(sessionTTL.Seconds())))
@@ -1394,9 +1417,14 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		extras = append(extras, extra{fh, name, lang, place, data})
 	}
 	var attached attachCount
-	notAllowed := 0
-	if len(extras) > 0 && !s.isAdmin(user) {
+	notAllowed, unconfirmed := 0, 0
+	switch {
+	case len(extras) > 0 && !s.isAdmin(user):
 		notAllowed, extras = len(extras), nil // scripts are code: attachments are an admin's to add
+	case len(extras) > 0 && !s.isConfirmed(r):
+		// attachments ask for the password again (twofactor.go), here as on
+		// their own page; the translations are taken all the same
+		unconfirmed, extras = len(extras), nil
 	}
 	if len(extras) > 0 {
 		known, _ := s.db.ListLanguages(p.ID)
@@ -1511,6 +1539,9 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	if notAllowed > 0 {
 		parts = append(parts, fmt.Sprintf("Файлов, которые не перевод строк, в папке %d: вложения добавляет только админ, они не взяты.", notAllowed))
+	}
+	if unconfirmed > 0 {
+		parts = append(parts, fmt.Sprintf("Файлов, которые не перевод строк, в папке %d: они стали бы вложениями, а для этого нужно подтвердить пароль — на странице вложений. Затем импортируйте папку снова.", unconfirmed))
 	}
 	if len(mixed) > 0 {
 		parts = append(parts, "В "+strings.Join(mixed, ", ")+" рядом с переводом строк есть блоки python или style: при экспорте locale собирает такой файл из строк, и эти блоки в него не попадут. Вынесите их в отдельный файл и добавьте его во вложения.")
@@ -2116,6 +2147,9 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := "/" + p.Slug
+	if !s.confirmed(w, r, back) {
+		return
+	}
 	if typed := strings.TrimSpace(r.FormValue("name")); !strings.EqualFold(typed, p.Name) {
 		s.setFlash(w, "err", "Проект не удалён: для подтверждения нужно ввести его название — "+p.Name+".")
 		http.Redirect(w, r, back, http.StatusSeeOther)
@@ -3017,6 +3051,10 @@ func (s *Server) backupDownload(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
 		return
 	}
+	// every account's password hash goes with it: the password again
+	if !s.confirmed(w, r, "/admin/server") {
+		return
+	}
 	name := r.PathValue("name")
 	path := filepath.Join(s.backupDir, name)
 	if !db.IsBackupName(name) { // also keeps the path inside the backup directory
@@ -3094,6 +3132,11 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
 		return
 	}
+	// giving and taking rights asks for the password again; keeping a
+	// request waiting does not
+	if r.FormValue("keep") == "" && !s.confirmed(w, r, "/admin/users") {
+		return
+	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	role := r.FormValue("role")
 	target, err := s.db.UserByID(id)
@@ -3135,6 +3178,9 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	u := s.currentUser(r)
 	if !s.isAdmin(u) {
 		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
+		return
+	}
+	if !s.confirmed(w, r, "/admin/users") {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -3188,6 +3234,8 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 		back("err", problem)
 		return
 	}
+	// the password was given: actions that ask for it again need it not now
+	_ = s.db.ConfirmSession(s.sessionToken(r), time.Now())
 	// a new name must not be the password either
 	if newPass == "" && strings.EqualFold(current, username) {
 		back("err", "Имя пользователя не должно совпадать с паролем.")
@@ -3239,7 +3287,8 @@ func (s *Server) accountSave(w http.ResponseWriter, r *http.Request) {
 				log.Printf("account %s: ending other sessions: %v", u.Username, err)
 			}
 		}
-		s.markDevice(w, r, u.ID, string(newHash))
+		codes, _ := s.db.Codes(u.ID)
+		s.markDevice(w, r, u.ID, deviceProof(string(newHash), codes))
 		s.audit(r, "password changed", "")
 	}
 	if username != u.Username {

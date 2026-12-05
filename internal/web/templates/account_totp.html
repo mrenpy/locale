@@ -1,0 +1,103 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Вход с кодом</h1>
+    {{if .On}}
+    <p class="lead"><span class="badge st-approved">включён</span> При входе после пароля нужен код из приложения на телефоне.</p>
+    <p class="muted small">Кодов восстановления осталось: {{.Left}}. Каждый действует один раз вместо кода из приложения — если телефона нет под рукой или он потерян.</p>
+    {{else}}
+    {{if .Must}}<p class="lead">Админам на этом сервере вход с кодом обязателен. Включите его, чтобы продолжить работу.</p>
+    {{else}}<p class="lead">После пароля при входе нужен будет код из приложения на телефоне — тогда одного пароля, если его узнают, мало.</p>{{end}}
+    {{end}}
+  </div>
+
+  {{if not .On}}
+  <div class="card">
+    <h3>Включить</h3>
+    {{template "totp-new" .}}
+    <form method="post" action="/account/totp" class="form">
+      <input type="hidden" name="do" value="on">
+      <label class="field">Код из приложения
+        <input class="input" name="new_code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" required>
+      </label>
+      <label class="field">Пароль
+        <input class="input" name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button class="btn primary block">Включить вход с кодом</button>
+    </form>
+    <p class="hint">Вход на других устройствах завершится. Затем вы увидите 10 кодов восстановления — сохраните их.</p>
+  </div>
+  {{else}}
+  <div class="card">
+    <details class="fold">
+      <summary>Новый телефон</summary>
+      <p class="muted small">Прежний телефон перестанет подходить. Нужен код из него — или, если он потерян, один из кодов восстановления.</p>
+      {{template "totp-new" .}}
+      <form method="post" action="/account/totp" class="form">
+        <input type="hidden" name="do" value="replace">
+        <label class="field">Код из нового приложения
+          <input class="input" name="new_code" autocomplete="off" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" required>
+        </label>
+        <label class="field">Код из прежнего приложения или код восстановления
+          <input class="input" name="code" autocomplete="one-time-code" maxlength="40" required spellcheck="false">
+        </label>
+        <label class="field">Пароль
+          <input class="input" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn primary block">Подключить новый телефон</button>
+      </form>
+    </details>
+  </div>
+
+  <div class="card">
+    <details class="fold">
+      <summary>Новые коды восстановления</summary>
+      <p class="muted small">Прежние коды перестанут действовать.</p>
+      <form method="post" action="/account/totp" class="form">
+        <input type="hidden" name="do" value="codes">
+        <label class="field">Код из приложения
+          <input class="input" name="code" autocomplete="one-time-code" maxlength="40" required spellcheck="false">
+        </label>
+        <label class="field">Пароль
+          <input class="input" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn block">Сделать новые коды</button>
+      </form>
+    </details>
+  </div>
+
+  {{if not .Must}}
+  <div class="card">
+    <details class="fold">
+      <summary>Выключить вход с кодом</summary>
+      <form method="post" action="/account/totp" class="form">
+        <input type="hidden" name="do" value="off">
+        <label class="field">Код из приложения или код восстановления
+          <input class="input" name="code" autocomplete="one-time-code" maxlength="40" required spellcheck="false">
+        </label>
+        <label class="field">Пароль
+          <input class="input" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn block danger">Выключить</button>
+      </form>
+    </details>
+  </div>
+  {{end}}
+  {{end}}
+  <p class="foot"><a href="/account">Аккаунт</a></p>
+</div>
+{{end}}
+
+{{/* a new secret: the QR code for the app, and the same key as text */}}
+{{define "totp-new"}}
+<ol class="steps small">
+  <li>Поставьте на телефон приложение для кодов: Google Authenticator, Microsoft Authenticator, Aegis, 2FAS или любое другое с TOTP.</li>
+  <li>Отсканируйте в нём этот QR-код — или введите ключ вручную.</li>
+  <li>Введите ниже шесть цифр, которые покажет приложение.</li>
+</ol>
+<svg class="qr" viewBox="-4 -4 {{add .QRSize 8}} {{add .QRSize 8}}" width="220" height="220" role="img" aria-label="QR-код для приложения" shape-rendering="crispEdges">
+  <rect x="-4" y="-4" width="{{add .QRSize 8}}" height="{{add .QRSize 8}}" fill="#fff"/>
+  {{range .QRRuns}}<rect x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="1" fill="#000"/>{{end}}
+</svg>
+<p class="muted small">Ключ: <code class="mono">{{.Spaced}}</code></p>
+{{end}}

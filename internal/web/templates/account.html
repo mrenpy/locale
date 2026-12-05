@@ -16,5 +16,11 @@
       <button class="btn primary block">Сохранить</button>
     </form>
   </div>
+  <div class="card">
+    <h3>Вход с кодом</h3>
+    {{if .User.TOTP}}<p><span class="badge st-approved">включён</span> <span class="muted small">после пароля — код из приложения на телефоне</span></p>
+    {{else}}<p class="muted small">Выключен. С ним при входе после пароля нужен код из приложения на телефоне — одного пароля, если его узнают, будет мало.</p>{{end}}
+    <a class="btn block" href="/account/totp">{{if .User.TOTP}}Телефон и коды восстановления{{else}}Включить вход с кодом{{end}}</a>
+  </div>
 </div>
 {{end}}

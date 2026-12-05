@@ -11,7 +11,8 @@
   {{if .IsAdmin}}
   <section class="card card-pad">
     <h3>Добавить файлы</h3>
-    <form method="post" action="{{.URL}}" enctype="multipart/form-data" class="attach-form">
+    {{if not .Confirmed}}<p class="hint">Вложения уходят в игру кодом, поэтому перед их изменением нужно <a href="{{.ConfirmURL}}">подтвердить пароль</a>.</p>{{end}}
+    <form method="post" action="{{.URL}}{{with .Scope}}?lang={{.}}{{end}}" enctype="multipart/form-data" class="attach-form">
       <label class="field">Куда
         <select class="input" name="scope">
           <option value="">Проект — в game/</option>

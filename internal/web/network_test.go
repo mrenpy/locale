@@ -82,7 +82,9 @@ func TestSecurityHeaders(t *testing.T) {
 // __Host- prefix; a cookie by the plain name no longer logs anyone in.
 func TestCookiesOverHTTPS(t *testing.T) {
 	a := newApp(t, nil)
-	login := url.Values{"username": {"ann"}, "password": {"test-pass"}}
+	// a translator: an admin over HTTPS would be sent to turn codes on first
+	a.translator()
+	login := url.Values{"username": {"bob"}, "password": {"test-pass"}}
 
 	// plain HTTP, as at home: the plain name, no Secure
 	resp, _ := a.send(anonymous(), "POST", "/login", nil, login)
@@ -131,7 +133,8 @@ func TestCookiesOverHTTPS(t *testing.T) {
 // could be read on the way: it ends at the first request over HTTPS.
 func TestLoginsFromBeforeHTTPSEnd(t *testing.T) {
 	a := newApp(t, nil)
-	resp, _ := a.send(anonymous(), "POST", "/login", nil, url.Values{"username": {"ann"}, "password": {"test-pass"}})
+	a.translator() // not an admin, who over HTTPS turns codes on first
+	resp, _ := a.send(anonymous(), "POST", "/login", nil, url.Values{"username": {"bob"}, "password": {"test-pass"}})
 	old := ""
 	for _, c := range resp.Cookies() {
 		if c.Name == "sid" {
@@ -151,7 +154,7 @@ func TestLoginsFromBeforeHTTPSEnd(t *testing.T) {
 		t.Errorf("the old session still works: HTTP %d", resp.StatusCode)
 	}
 	// logins over HTTPS live on through restarts over HTTPS
-	resp, _ = a.send(anonymous(), "POST", "/login", nil, url.Values{"username": {"ann"}, "password": {"test-pass"}})
+	resp, _ = a.send(anonymous(), "POST", "/login", nil, url.Values{"username": {"bob"}, "password": {"test-pass"}})
 	fresh := ""
 	for _, c := range resp.Cookies() {
 		if c.Name == "__Host-sid" {
