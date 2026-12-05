@@ -55,7 +55,7 @@ func TestRequestBodyLimits(t *testing.T) {
 	// no account needed to try these: a name and a password, or a code, fit
 	// in 16 KB
 	big := url.Values{"username": {strings.Repeat("a", 20<<10)}, "password": {"x"}}.Encode()
-	for _, path := range []string{"/login", "/login/code", "/register"} {
+	for _, path := range []string{"/login", "/login/code", "/register", "/reset"} {
 		if code, _, page := a.postRaw(anonymous(), path, form, strings.NewReader(big)); code != http.StatusRequestEntityTooLarge || !strings.Contains(page, "Слишком большой запрос") {
 			t.Errorf("%s with 20 KB: HTTP %d", path, code)
 		}

@@ -138,10 +138,12 @@ jobs:
           # locale down: Caddy's error log has the request, but no invite key
           sudo systemctl stop locale
           test "$(curl -ks -o /dev/null -w '%{http_code}' -H 'Referer: https://localhost:8443/register?invite=REFERERKEY' 'https://localhost:8443/register?invite=ADDRESSKEY')" = 502
+          test "$(curl -ks -o /dev/null -w '%{http_code}' 'https://localhost:8443/reset?key=RESETKEY')" = 502
           sleep 1
           cat caddy.log
           grep -F '"logger":"http.log.error"' caddy.log | grep -F '"uri":"/register' | grep -F '"status":502'
-          if grep -E 'ADDRESSKEY|REFERERKEY' caddy.log; then exit 1; fi
+          grep -F '"logger":"http.log.error"' caddy.log | grep -F '"uri":"/reset' | grep -F '"status":502'
+          if grep -E 'ADDRESSKEY|REFERERKEY|RESETKEY' caddy.log; then exit 1; fi
           sudo systemctl start locale
           ./caddy stop
 

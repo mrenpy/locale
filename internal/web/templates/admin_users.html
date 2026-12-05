@@ -41,6 +41,9 @@
         <td class="muted small nowrap"><time datetime="{{isotime .CreatedAt}}" data-local="date">{{.CreatedAt}}</time></td>
         <td class="right">
           {{if ne .ID $.Me}}
+          <form method="post" action="/admin/users/{{.ID}}/reset" data-confirm="Сделать ссылку, по которой {{.Username}} задаст новый пароль? Прежняя ссылка для этого аккаунта, если была, перестанет действовать.">
+            <button class="linkbtn">ссылка для пароля</button>
+          </form>
           <form method="post" action="/admin/users/{{.ID}}/delete" data-confirm="Удалить пользователя {{.Username}}? Отменить это нельзя.">
             <button class="linkbtn">удалить</button>
           </form>

@@ -41,7 +41,8 @@ const (
 	pendingCap  = 20                  // accounts that may wait for approval at once
 	pendingKept = 14 * 24 * time.Hour // and for how long
 	deviceTTL   = 365 * 24 * time.Hour
-	checkTries  = 5 // wrong current passwords in a row that end a session (see guesses)
+	checkTries  = 5              // wrong current passwords in a row that end a session (see guesses)
+	resetTTL    = 24 * time.Hour // how long a link to set a new password works
 )
 
 // Registration modes, a server setting.
@@ -982,6 +983,115 @@ func (s *Server) inviteRevoke(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
+// ---------- links to set a new password ----------
+
+// A forgotten password is an admin's to help with: they make a link for the
+// account, give it to its owner, and the owner sets a new password through
+// it. The link works once, for resetTTL, and a newer one replaces it. Codes
+// from an app stay as they were: whoever got hold of the link still needs
+// the phone (or a recovery code, or "locale totp-off" on the server).
+
+func (s *Server) resetCreate(w http.ResponseWriter, r *http.Request) {
+	u := s.currentUser(r)
+	if !s.isAdmin(u) {
+		s.fail(w, r, http.StatusForbidden, "Управлять пользователями могут только админы.")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	target, err := s.db.UserByID(id)
+	if err != nil {
+		s.setFlash(w, "err", "Такого пользователя нет.")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	// one's own password is changed with the old one, on the account page: a
+	// link would let a session someone took over shut its owner out
+	if target.ID == u.ID {
+		s.setFlash(w, "err", "Свой пароль меняют на странице «Аккаунт», с нынешним паролем.")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	token, err := newToken()
+	if err == nil {
+		_, err = s.db.CreateReset(token, target.ID, u.ID, resetTTL)
+	}
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "reset link made", "account=%s", loggedName(target.Username))
+	msg := fmt.Sprintf("Ссылка, по которой %s задаст новый пароль: на сутки, один раз; прежняя ссылка для этого аккаунта больше не действует. Отправьте ссылку владельцу аккаунта — она показана один раз:", target.Username)
+	if s.publicOrigin == "" && loopbackHost(r.Host) {
+		msg = "Ссылка создана, но ведёт на этот компьютер (" + r.Host + ") и у других не откроется. " +
+			"Откройте locale по адресу, который знают коллеги, и создайте ссылку там — или задайте PUBLIC_URL. Ссылка показана один раз:"
+	}
+	s.setFlashLink(w, "ok", msg, s.publicBase(r)+resetURL(token))
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// resetURL is the address of the link with this key. The key travels in
+// the query: the access log leaves queries out, and Caddy's error log cuts
+// "key" out (deploy/linux/Caddyfile).
+func resetURL(key string) string { return "/reset?key=" + url.QueryEscape(key) }
+
+func (s *Server) resetForm(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("key")
+	u, err := s.db.ResetUser(key)
+	if err != nil && !errors.Is(err, db.ErrResetUsed) {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	data := map[string]any{"Title": "Новый пароль", "MinPassword": minPassword}
+	if u != nil {
+		data["Name"], data["Key"] = u.Username, key
+	}
+	s.page(w, r, "reset", data)
+}
+
+func (s *Server) resetSave(w http.ResponseWriter, r *http.Request) {
+	key := r.FormValue("key")
+	password := r.FormValue("password")
+	u, err := s.db.ResetUser(key)
+	if errors.Is(err, db.ErrResetUsed) {
+		s.setFlash(w, "err", "Ссылка уже не действует: её использовали, срок вышел или её заменили новой. Попросите админа сделать новую.")
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	} else if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if problem := PasswordProblem(password, u.Username); problem != "" {
+		s.setFlash(w, "err", problem)
+		http.Redirect(w, r, resetURL(key), http.StatusSeeOther)
+		return
+	}
+	release, ok := s.passwordSlot(w, r)
+	if !ok {
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	release()
+	if err != nil {
+		s.setFlash(w, "err", "Новый пароль слишком длинный.")
+		http.Redirect(w, r, resetURL(key), http.StatusSeeOther)
+		return
+	}
+	// the password, the link used up and every session ended, at once: a
+	// second request with the same link finds it used
+	u, err = s.db.UseReset(key, string(hash))
+	if errors.Is(err, db.ErrResetUsed) {
+		s.setFlash(w, "err", "Ссылка уже не действует: по ней только что задали пароль.")
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	} else if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.auditAs(r, u.Username, "password reset", "")
+	s.setFlash(w, "ok", "Пароль изменён, все прежние входы завершены. Войдите с новым паролем.")
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
 // StartHousekeeping makes the server clear out, once an hour, the requests
 // to be let in that nobody answered for two weeks, and the invites that ran
 // out. Accounts an admin set to wait are theirs to keep.
@@ -997,6 +1107,7 @@ func (s *Server) StartHousekeeping() {
 					plural(n, "account", "accounts", "accounts"))
 			}
 			_, _ = s.db.OpenInvites() // forgets the ones that ran out
+			_ = s.db.DeleteOldResets()
 			s.db.DeleteExpiredSessions()
 			s.guesses.tidy(time.Now())
 			s.halfLogins.tidy(time.Now())

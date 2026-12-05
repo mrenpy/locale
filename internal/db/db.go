@@ -191,6 +191,15 @@ CREATE TABLE IF NOT EXISTS invites(
   used_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   used_at TEXT
 );
+CREATE TABLE IF NOT EXISTS password_resets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at INTEGER NOT NULL,
+  used_at TEXT
+);
 CREATE TABLE IF NOT EXISTS recovery_codes(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   hash TEXT NOT NULL,

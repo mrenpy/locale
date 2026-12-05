@@ -1,0 +1,23 @@
+{{define "content"}}
+<div class="auth">
+  <div class="card">
+    <h1>Новый пароль</h1>
+    {{if .Name}}
+    <p class="lead">Задайте новый пароль для аккаунта <b>{{.Name}}</b>. Все прежние входы в него завершатся.</p>
+    <form method="post" action="/reset" class="form">
+      <input type="hidden" name="key" value="{{.Key}}">
+      <input type="text" name="username" value="{{.Name}}" autocomplete="username" hidden>
+      <label class="field">Новый пароль
+        <input class="input" name="password" type="password" autocomplete="new-password" minlength="{{.MinPassword}}" required autofocus>
+        <small>Не короче {{.MinPassword}} символов и не такой, как имя. Если включён вход с кодом, он остаётся: после пароля понадобится код из приложения.</small>
+      </label>
+      <button class="btn primary block">Задать пароль</button>
+    </form>
+    {{else}}
+    <p class="lead">Ссылка не действует: её уже использовали, срок вышел или её заменили новой.</p>
+    <p class="muted small">Попросите админа сделать новую ссылку на странице «Пользователи».</p>
+    {{end}}
+  </div>
+  <p class="foot"><a href="/login">Вход</a></p>
+</div>
+{{end}}

@@ -33,8 +33,8 @@ const (
 	// full archive of a project with its attachments.
 	longTransfer = time.Hour
 
-	// Request bodies. The forms of /login and /register hold a name and a
-	// password; the largest form of the rest is the context page with its
+	// Request bodies. The forms of /login, /register and /reset hold a name
+	// or a key and a password; the largest form of the rest is the context page with its
 	// notes, characters and a glossary. Uploads set their own limits.
 	maxAnonForm = 16 << 10
 	maxForm     = 4 << 20
@@ -106,7 +106,7 @@ func (s *Server) limitBodies(next http.Handler) http.Handler {
 			return
 		}
 		limit := int64(maxForm)
-		if r.URL.Path == "/login" || r.URL.Path == "/login/code" || r.URL.Path == "/register" {
+		if r.URL.Path == "/login" || r.URL.Path == "/login/code" || r.URL.Path == "/register" || r.URL.Path == "/reset" {
 			limit = maxAnonForm
 		}
 		if kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); strings.HasPrefix(kind, "multipart/") {

@@ -183,6 +183,11 @@ func TestSecurityEventsAreLogged(t *testing.T) {
 	tick(t)
 	a.post("/account/totp", url.Values{"do": {"off"}, "code": {codeOf(t, fresh)}, "password": {"test-pass"}})
 	expect("audit: logged in: "+ann+" browser=new code=app", "audit: totp off: "+ann)
+
+	// a link to set a new password, and the password set through it
+	key := a.resetLink("2")
+	a.fetch(anonymous(), "POST", "/reset", url.Values{"key": {key}, "password": {"bob-new-pass"}})
+	expect("audit: reset link made: "+ann+` account="bob"`, `audit: password reset: ip=127.0.0.1 user="bob"`)
 }
 
 // With ACCESS_LOG=1 every request gets a line, with who made it wherever the

@@ -4,8 +4,9 @@
 # ваш домен, тот же, что в PUBLIC_URL. После правки:
 #   sudo systemctl reload caddy
 #
-# Ключи приглашений бывают в адресе (/register?invite=…) и в заголовке
-# Referer, и в журналы они попадать не должны. Поэтому журнала запросов
+# Ключи приглашений и ссылок для нового пароля бывают в адресе
+# (/register?invite=…, /reset?key=…) и в заголовке Referer, и в журналы
+# они попадать не должны. Поэтому журнала запросов
 # здесь нет: его пишет сам locale (ACCESS_LOG=1) — без ключей и с тем, кто
 # вошёл. А из журнала ошибок Caddy (sudo journalctl -u caddy), куда запрос
 # попадает, например, пока locale перезапускается, ключ и Referer
@@ -15,6 +16,7 @@
 		format filter {
 			request>uri query {
 				delete invite
+				delete key
 			}
 			request>headers>Referer delete
 		}
