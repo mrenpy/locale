@@ -125,6 +125,8 @@ func TestSecurityEventsAreLogged(t *testing.T) {
 	a.post("/Game/attachments/delete", url.Values{"id": {id}})
 	a.post("/admin/model-rules", url.Values{"rules": {"Пиши на «ты»."}})
 	a.post("/admin/model-rules", url.Values{"rules": {"Пиши на «ты»."}})
+	a.post("/admin/model-quota", url.Values{"quota": {"50"}})
+	a.post("/admin/model-quota", url.Values{"quota": {"50"}})
 	expect("audit: import: "+ann+" project=Game files=1 strings=3 new=0 added=0 replaced=0",
 		"audit: sync: "+ann+" project=Game strings=3 new=0 obsolete=0 revived=0 whole=false",
 		"audit: language added: "+ann+" project=Game lang=english",
@@ -133,7 +135,8 @@ func TestSecurityEventsAreLogged(t *testing.T) {
 		"audit: attachment added: "+ann+` project=Game file="game/logo.png" size=9`,
 		"audit: attachment replaced: "+ann+` project=Game file="game/logo.png" size=15`,
 		"audit: attachment deleted: "+ann+` project=Game file="game/logo.png"`,
-		"audit: model rules set: "+ann+" chars=13")
+		"audit: model rules set: "+ann+" chars=13",
+		"audit: model quota set: "+ann+" daily=50 was=200")
 
 	// copies of the database
 	a.post("/admin/backups", url.Values{})

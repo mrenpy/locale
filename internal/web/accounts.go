@@ -1108,6 +1108,7 @@ func (s *Server) StartHousekeeping() {
 			}
 			_, _ = s.db.OpenInvites() // forgets the ones that ran out
 			_ = s.db.DeleteOldResets()
+			_ = s.db.DeleteOldUsage()
 			s.db.DeleteExpiredSessions()
 			s.guesses.tidy(time.Now())
 			s.halfLogins.tidy(time.Now())

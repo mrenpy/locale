@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/netip"
@@ -320,6 +321,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /admin/server", s.requireAuth(http.HandlerFunc(s.adminServer)))
 	mux.Handle("POST /admin/backups", s.requireAuth(http.HandlerFunc(s.backupNow)))
 	mux.Handle("POST /admin/model-rules", s.requireAuth(http.HandlerFunc(s.modelRulesSave)))
+	mux.Handle("POST /admin/model-quota", s.requireAuth(http.HandlerFunc(s.modelQuotaSave)))
 	mux.Handle("GET /admin/backups/{name}", s.requireAuth(http.HandlerFunc(s.backupDownload)))
 	mux.Handle("GET /admin/users", s.requireAuth(http.HandlerFunc(s.adminUsers)))
 	mux.Handle("POST /admin/registration", s.requireAuth(http.HandlerFunc(s.registrationSave)))
@@ -2443,11 +2445,33 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// counted before the model is asked (see db.TakeSuggestion); admins have
+	// no limit: running the model over whole files is theirs anyway
+	day, quota := db.Today(), 0
+	if !s.isAdmin(u) {
+		quota, _ = s.db.SuggestQuota()
+	}
+	took, err := s.db.TakeSuggestion(u.ID, day, quota)
+	if err != nil {
+		log.Printf("suggest string %d (%s): count: %v", row.ID, f.Lang, err)
+		reply("Не удалось получить ответ модели.")
+		return
+	}
+	if !took {
+		reply(quotaProblem(quota, time.Now()))
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), llmTimeout)
 	defer cancel()
 	res, err := s.llm.Suggest(ctx, req)
 	if err != nil {
 		log.Printf("suggest string %d (%s): %v", row.ID, f.Lang, err)
+		if turnedAway(err) {
+			if err := s.db.GiveBackSuggestion(u.ID, day); err != nil {
+				log.Printf("suggest string %d (%s): give back: %v", row.ID, f.Lang, err)
+			}
+		}
 		reply(suggestProblem(err))
 		return
 	}
@@ -2461,6 +2485,38 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply("")
+}
+
+// turnedAway tells a request the API refused, or that never reached it, as
+// far as the error shows: it does not count against the day's limit. A
+// connection lost halfway through the answer looks the same and is given
+// back too: rare, and nothing a translator can bring about. A request that
+// timed out, met an overloaded API or was given up on counts: the model may
+// have done the work all the same, and the limit would not hold if dropping
+// requests halfway were free.
+func turnedAway(err error) bool {
+	var e *llm.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Kind {
+	case llm.KindAuth, llm.KindRateLimit, llm.KindRequest, llm.KindNetwork, llm.KindTooLong:
+		return true
+	}
+	return false
+}
+
+// quotaProblem tells a translator that the day's suggestions are spent, and
+// when there will be new ones.
+func quotaProblem(quota int, now time.Time) string {
+	now = now.UTC()
+	left := now.Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now)
+	in := plural(int(math.Ceil(left.Hours())), "час", "часа", "часов")
+	if left < time.Hour {
+		in = plural(int(math.Ceil(left.Minutes())), "минуту", "минуты", "минут")
+	}
+	return fmt.Sprintf("На сегодня подсказки модели закончились: переводчику — %s в сутки. Новые будут через %s, в полночь по UTC. Лимит задаёт админ на странице «Сервер».",
+		plural(quota, "подсказка", "подсказки", "подсказок"), in)
 }
 
 // suggestProblem says in the user's words why the model gave no answer.
@@ -2999,6 +3055,15 @@ func (s *Server) adminServer(w http.ResponseWriter, r *http.Request) {
 	if s.llm != nil {
 		model = s.llm.Describe()
 	}
+	quota, _ := s.db.SuggestQuota()
+	usage, err := s.db.SuggestionsOn(db.Today())
+	if err != nil {
+		log.Printf("model usage: %v", err)
+	}
+	more := 0
+	if len(usage) > usageShown {
+		usage, more = usage[:usageShown], len(usage)-usageShown
+	}
 	s.page(w, r, "admin_server", map[string]any{
 		"Title":     "Сервер",
 		"Section":   "server",
@@ -3008,8 +3073,47 @@ func (s *Server) adminServer(w http.ResponseWriter, r *http.Request) {
 		"Model":     model,
 		"Rules":     s.modelRules(),
 		"RulesMax":  maxModelRules,
+		"Quota":     quota,
+		"QuotaMax":  maxSuggestQuota,
+		"Usage":     usage,
+		"UsageMore": more,
 		"Version":   s.version,
 	})
+}
+
+// Limits of the model's suggestions on the Server page.
+const (
+	maxSuggestQuota = 100000 // suggestions a day; more is no limit, and 0 says so
+	usageShown      = 10     // people listed with today's count, the rest summed up
+)
+
+// modelQuotaSave sets how many suggestions of the model a translator may ask
+// for a day (see db.TakeSuggestion).
+func (s *Server) modelQuotaSave(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("quota")))
+	if err != nil || n < 0 || n > maxSuggestQuota {
+		s.setFlash(w, "err", fmt.Sprintf("Лимит — число от 0 до %d; 0 — без ограничения.", maxSuggestQuota))
+		http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
+		return
+	}
+	was, _ := s.db.SuggestQuota()
+	if err := s.db.SetSuggestQuota(n); err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n != was {
+		s.audit(r, "model quota set", "daily=%d was=%d", n, was)
+	}
+	if n == 0 {
+		s.setFlash(w, "ok", "Подсказки модели больше не ограничены.")
+	} else {
+		s.setFlash(w, "ok", fmt.Sprintf("Лимит сохранён: переводчику — %s модели в сутки.", plural(n, "подсказка", "подсказки", "подсказок")))
+	}
+	http.Redirect(w, r, "/admin/server", http.StatusSeeOther)
 }
 
 // modelRulesSave stores what the model is told in every project. Admins

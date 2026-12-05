@@ -200,6 +200,12 @@ CREATE TABLE IF NOT EXISTS password_resets(
   expires_at INTEGER NOT NULL,
   used_at TEXT
 );
+CREATE TABLE IF NOT EXISTS model_usage(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  requests INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, day)
+);
 CREATE TABLE IF NOT EXISTS recovery_codes(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   hash TEXT NOT NULL,

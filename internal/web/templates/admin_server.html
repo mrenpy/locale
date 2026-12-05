@@ -24,6 +24,14 @@
       <div class="form-foot"><button class="btn primary">Сохранить указания</button></div>
       {{if not .Model}}<p class="hint">Модель сейчас выключена: указания сохранятся и начнут действовать, когда её включат.</p>{{end}}
     </form>
+
+    <form method="post" action="/admin/model-quota" class="rules-form">
+      <label class="field" for="quota">Подсказок в сутки на переводчика</label>
+      <p class="muted small">Сколько раз за сутки (по UTC) переводчик может попросить у модели подсказку в редакторе. Каждый запрос оплачивается — лимит не даст одному человеку или тому, кто завладел его аккаунтом, потратить всё за день. 0 — без ограничения. Админов лимит не касается.</p>
+      <input class="input" type="number" id="quota" name="quota" min="0" max="{{.QuotaMax}}" value="{{.Quota}}" required style="max-width:160px">
+      <div class="form-foot"><button class="btn">Сохранить лимит</button></div>
+      {{if .Usage}}<p class="muted small">Сегодня: {{range $i, $u := .Usage}}{{if $i}}, {{end}}{{$u.User}} — {{$u.Requests}}{{end}}{{if .UsageMore}} и ещё {{plural .UsageMore "человек" "человека" "человек"}}{{end}}.</p>{{end}}
+    </form>
   </section>
 
   <section class="card">
