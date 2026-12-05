@@ -3,8 +3,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,6 +232,9 @@ CREATE TABLE IF NOT EXISTS recovery_codes(
 		// browser marks are signed with it, so each change makes every
 		// browser a stranger (see web.deviceProof)
 		{"users", "codes_epoch", "INTEGER NOT NULL DEFAULT 0"},
+		// sessions are kept by their token's hash; earlier versions kept the
+		// token itself, and hashSessions hashes those once
+		{"sessions", "hashed", "INTEGER NOT NULL DEFAULT 0"},
 		// when the password was last given in this session, Unix seconds:
 		// some actions ask for it again (see ConfirmSession)
 		{"sessions", "confirmed_at", "INTEGER NOT NULL DEFAULT 0"},
@@ -270,6 +275,9 @@ WHERE t.text != '' AND NOT EXISTS (
 		return err
 	}
 	if err := d.fillNumbers(); err != nil {
+		return err
+	}
+	if err := d.hashSessions(); err != nil {
 		return err
 	}
 	_, err = d.Exec(`
@@ -435,9 +443,9 @@ func (d *DB) OpenSession(token string, userID int64, passHash, totp string, ttl 
 	d.DeleteExpiredSessions()
 	// the password was just given: the session starts confirmed
 	now := time.Now()
-	res, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at)
-		SELECT ?, id, ?, ?, ? FROM users WHERE id = ? AND pass_hash = ? AND totp_secret = ?`,
-		token, now.Add(ttl).Unix(), secure, now.Unix(), userID, passHash, totp)
+	res, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at, hashed)
+		SELECT ?, id, ?, ?, ?, 1 FROM users WHERE id = ? AND pass_hash = ? AND totp_secret = ?`,
+		sessionHash(token), now.Add(ttl).Unix(), secure, now.Unix(), userID, passHash, totp)
 	if err != nil {
 		return err
 	}
@@ -468,8 +476,8 @@ func (d *DB) ChangePassword(id int64, oldHash, newHash string) (bool, error) {
 func (d *DB) CreateSession(token string, userID int64, ttl time.Duration, secure bool) error {
 	d.DeleteExpiredSessions()
 	now := time.Now()
-	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at) VALUES(?,?,?,?,?)`,
-		token, userID, now.Add(ttl).Unix(), secure, now.Unix())
+	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at, hashed) VALUES(?,?,?,?,?,1)`,
+		sessionHash(token), userID, now.Add(ttl).Unix(), secure, now.Unix())
 	return err
 }
 
@@ -488,7 +496,7 @@ func (d *DB) EndPlainSessions() (int, error) {
 // EndOtherSessions ends a user's sessions but the one given: after a change
 // of password, a session someone else may hold must not outlive it.
 func (d *DB) EndOtherSessions(userID int64, keep string) error {
-	_, err := d.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, keep)
+	_, err := d.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, sessionHash(keep))
 	return err
 }
 
@@ -497,7 +505,7 @@ func (d *DB) UserBySession(token string) (*User, error) {
 	err := d.QueryRow(`
 		SELECT u.id, u.username, u.role, u.created_at, u.totp_secret != '' FROM sessions s
 		JOIN users u ON u.id = s.user_id
-		WHERE s.token = ? AND s.expires_at > ?`, token, time.Now().Unix()).
+		WHERE s.token = ? AND s.expires_at > ?`, sessionHash(token), time.Now().Unix()).
 		Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &u.TOTP)
 	return &u, err
 }
@@ -505,7 +513,7 @@ func (d *DB) UserBySession(token string) (*User, error) {
 // ConfirmSession notes that the password was given again in this session
 // now (see ConfirmedAt).
 func (d *DB) ConfirmSession(token string, at time.Time) error {
-	_, err := d.Exec(`UPDATE sessions SET confirmed_at = ? WHERE token = ?`, at.Unix(), token)
+	_, err := d.Exec(`UPDATE sessions SET confirmed_at = ? WHERE token = ?`, at.Unix(), sessionHash(token))
 	return err
 }
 
@@ -513,13 +521,54 @@ func (d *DB) ConfirmSession(token string, at time.Time) error {
 // or again before an action that asks for it.
 func (d *DB) ConfirmedAt(token string) (time.Time, error) {
 	var at int64
-	err := d.QueryRow(`SELECT confirmed_at FROM sessions WHERE token = ?`, token).Scan(&at)
+	err := d.QueryRow(`SELECT confirmed_at FROM sessions WHERE token = ?`, sessionHash(token)).Scan(&at)
 	return time.Unix(at, 0), err
 }
 
 func (d *DB) DeleteSession(token string) error {
-	_, err := d.Exec(`DELETE FROM sessions WHERE token = ?`, token)
+	_, err := d.Exec(`DELETE FROM sessions WHERE token = ?`, sessionHash(token))
 	return err
+}
+
+// sessionHash is how a session is kept: by its token's hash, as invites
+// are. The database, and every copy of it, then holds nothing a browser
+// could log in with.
+func sessionHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// hashSessions keeps the sessions of earlier versions, stored by the token
+// itself, by its hash: they go on working, and are hashed once only.
+func (d *DB) hashSessions() error {
+	rows, err := d.Query(`SELECT token FROM sessions WHERE hashed = 0`)
+	if err != nil {
+		return err
+	}
+	var tokens []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			rows.Close()
+			return err
+		}
+		tokens = append(tokens, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(tokens) == 0 {
+		return err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, t := range tokens {
+		if _, err := tx.Exec(`UPDATE sessions SET token = ?, hashed = 1 WHERE token = ? AND hashed = 0`, sessionHash(t), t); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (d *DB) DeleteExpiredSessions() {

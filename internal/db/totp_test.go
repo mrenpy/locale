@@ -1,6 +1,7 @@
 package db
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -125,5 +126,48 @@ func TestSessionsNeedTheCodeOnceItIsOn(t *testing.T) {
 	}
 	if _, err := d.UserBySession("a"); err == nil {
 		t.Errorf("a session opened without the code")
+	}
+}
+
+// A session is kept by its token's hash: the database, and a copy of it,
+// hold no token a browser could log in with. Sessions of earlier versions,
+// kept by the token itself, are hashed at the next start — once — and go
+// on working.
+func TestSessionsAreKeptByHash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := d.CreateUser("ann", "hash", "admin")
+	if err := d.OpenSession("new-token", id, "hash", "", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	d.QueryRow(`SELECT token FROM sessions`).Scan(&stored)
+	if stored != sessionHash("new-token") {
+		t.Errorf("a session kept as %q", stored)
+	}
+	// a session as an earlier version kept it
+	if _, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure) VALUES('old-token', ?, ?, 1)`, id, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	for i := 0; i < 2; i++ { // the second start hashes nothing again
+		d, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range []string{"old-token", "new-token"} {
+			if _, err := d.UserBySession(token); err != nil {
+				t.Errorf("start %d: the session %s is lost: %v", i+1, token, err)
+			}
+		}
+		var plain int
+		d.QueryRow(`SELECT COUNT(*) FROM sessions WHERE token IN ('old-token', 'new-token')`).Scan(&plain)
+		if plain != 0 {
+			t.Errorf("start %d: %d tokens kept as they are", i+1, plain)
+		}
+		d.Close()
 	}
 }
