@@ -2,8 +2,6 @@ package db
 
 import (
 	"database/sql"
-
-	"locale/internal/qa"
 )
 
 // What one person changed in translations, and undoing it: for an admin
@@ -88,8 +86,8 @@ func (d *DB) RevertEdits(userID int64, since string, byID int64) (reverted, left
 			left++
 			continue
 		}
-		var source string
-		if err := tx.QueryRow(`SELECT source_text FROM strings WHERE id = ?`, k.id).Scan(&source); err != nil {
+		var kind, source string
+		if err := tx.QueryRow(`SELECT kind, source_text FROM strings WHERE id = ?`, k.id).Scan(&kind, &source); err != nil {
 			return 0, 0, err
 		}
 		status := back.Status
@@ -102,7 +100,7 @@ func (d *DB) RevertEdits(userID int64, since string, byID int64) (reverted, left
 			ON CONFLICT(string_id, language) DO UPDATE SET
 				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = excluded.machine,
 				updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-			k.id, k.lang, back.Text, status, qa.Verdict(source, back.Text), machine, byID); err != nil {
+			k.id, k.lang, back.Text, status, verdict(kind, source, back.Text), machine, byID); err != nil {
 			return 0, 0, err
 		}
 		if err := addVersion(tx, k.id, k.lang, back.Text, status, byID, SourceRevert, machine); err != nil {

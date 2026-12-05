@@ -524,6 +524,163 @@ func TestStoredChecks(t *testing.T) {
 	counts("1 errors, 1 warnings")
 }
 
+const percentTL = `# game/script.rpy:10
+translate russian p_line:
+
+    # e "I am sure."
+    e ""
+
+translate russian strings:
+
+    # game/screens.rpy:5
+    old "Volume: full"
+    new ""
+`
+
+// Ren'Py formats a line of dialogue with % and shows an interface string as
+// written, so a translation that ends in a single percent sign is an error
+// for the first and clean for the second. Every way a translation gets
+// written checks it as what its string is.
+func TestEveryWriteChecksAPercentSignByTheKindOfString(t *testing.T) {
+	d := open(t)
+	pid, _ := d.CreateProject("Game")
+	ann, _ := d.CreateUser("ann", "x", "admin")
+	bob, _ := d.CreateUser("bob", "x", "translator")
+	importTL(t, d, pid, percentTL, false)
+	var line, label int64
+	if err := d.QueryRow(`SELECT id FROM strings WHERE project_id = ? AND kind = 'dialog'`, pid).Scan(&line); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT id FROM strings WHERE project_id = ? AND kind = 'strings'`, pid).Scan(&label); err != nil {
+		t.Fatal(err)
+	}
+	const saidLine, saidLabel = "Уверена на 100%", "Громкость: 100%"
+	write := func(lineText, labelText string, by int64) {
+		t.Helper()
+		if err := d.SetTranslation(line, "russian", lineText, "translated", by, SourceEdit); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetTranslation(label, "russian", labelText, "translated", by, SourceEdit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := func(id int64) (text string, verdict int) {
+		t.Helper()
+		if err := d.QueryRow(`SELECT text, qa FROM translations WHERE string_id = ? AND language = 'russian'`, id).Scan(&text, &verdict); err != nil {
+			t.Fatal(err)
+		}
+		return text, verdict
+	}
+	verdicts := func(step string, wantLine int) {
+		t.Helper()
+		lineText, lineQA := stored(line)
+		labelText, labelQA := stored(label)
+		if lineText != saidLine || labelText != saidLabel {
+			t.Fatalf("%s: texts %q and %q", step, lineText, labelText)
+		}
+		if lineQA != wantLine || labelQA != 0 {
+			t.Errorf("%s: dialogue %d, interface %d; want %d and 0", step, lineQA, labelQA, wantLine)
+		}
+	}
+
+	// typed in the editor
+	write(saidLine, saidLabel, ann)
+	verdicts("save", 2)
+
+	// brought by a file
+	write("", "", ann)
+	translated := strings.Replace(percentTL, `e ""`, `e "`+saidLine+`"`, 1)
+	translated = strings.Replace(translated, `new ""`, `new "`+saidLabel+`"`, 1)
+	importTL(t, d, pid, translated, false)
+	verdicts("import", 2)
+
+	// checked again by newer rules
+	if _, err := d.Exec(`UPDATE translations SET qa = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecheckAll(); err != nil {
+		t.Fatal(err)
+	}
+	verdicts("recheck", 2)
+
+	// the source changes under the translation: a line whose original has
+	// the same single % is from a game that does not format its dialogue
+	importTL(t, d, pid, strings.Replace(percentTL, `"I am sure."`, `"I am 100% sure."`, 1), false)
+	verdicts("source with a percent sign", 0)
+	importTL(t, d, pid, percentTL, false)
+	verdicts("source without one", 2)
+
+	// written by a model
+	write("", "", ann)
+	if n, _, err := d.SaveMachineTranslations("russian", []MachineLine{{line, saidLine}, {label, saidLabel}}, ann); err != nil || n != 2 {
+		t.Fatalf("model: %d written, %v", n, err)
+	}
+	verdicts("model", 2)
+
+	// search and replace
+	write("Уверена на сто", "Громкость: сто", ann)
+	if n, _, err := d.ApplyReplace(pid, "russian", ReplaceOptions{Find: "сто", Replace: "100%"}, ann); err != nil || n != 2 {
+		t.Fatalf("replace: %d changed, %v", n, err)
+	}
+	verdicts("replace", 2)
+
+	// brought back by undoing someone's edits
+	write("Уверена", "Громкость", bob)
+	if n, _, err := d.RevertEdits(bob, "", ann); err != nil || n != 2 {
+		t.Fatalf("revert: %d brought back, %v", n, err)
+	}
+	verdicts("revert", 2)
+
+	// filled in from another project: only an interface string is, and it
+	// is checked as one
+	other, _ := d.CreateProject("Other")
+	importTL(t, d, other, percentTL, false)
+	if res, err := d.AutoFill(other, "russian", ann); err != nil || res.Memory != 1 {
+		t.Fatalf("autofill: %+v, %v", res, err)
+	}
+	var filled int64
+	if err := d.QueryRow(`SELECT id FROM strings WHERE project_id = ? AND kind = 'strings'`, other).Scan(&filled); err != nil {
+		t.Fatal(err)
+	}
+	if text, verdict := stored(filled); text != saidLabel || verdict != 0 {
+		t.Errorf("autofill: %q with verdict %d", text, verdict)
+	}
+}
+
+// The release before the checks knew the percent sign stored its verdicts as
+// rules "1". A database it wrote is checked again when it is opened: a line
+// of dialogue it called clean is an error now.
+func TestDatabaseOfTheReleaseBeforeThePercentRulesIsCheckedAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := d.CreateProject("Game")
+	translated := strings.Replace(percentTL, `e ""`, `e "Уверена на 100%"`, 1)
+	translated = strings.Replace(translated, `new ""`, `new "Громкость: 100%"`, 1)
+	importTL(t, d, pid, translated, false)
+	if _, err := d.Exec(`UPDATE translations SET qa = 0; UPDATE meta SET value = '1' WHERE key = 'qa_version'`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	d, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for kind, want := range map[string]int{"dialog": 2, "strings": 0} {
+		var verdict int
+		if err := d.QueryRow(`SELECT t.qa FROM translations t JOIN strings s ON s.id = t.string_id WHERE s.kind = ?`, kind).Scan(&verdict); err != nil {
+			t.Fatal(err)
+		}
+		if verdict != want {
+			t.Errorf("%s: verdict %d after the upgrade, want %d", kind, verdict, want)
+		}
+	}
+}
+
 func TestLikeness(t *testing.T) {
 	cases := []struct {
 		a, b     string

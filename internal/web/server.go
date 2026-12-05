@@ -1158,7 +1158,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	for i, sr := range rows {
 		list[i] = row{StringRow: sr, URL: stringURL(p.Slug, sr.Num, f), Who: describe(chars, sr.Speaker)}
 		if sr.QA != qa.None {
-			for _, issue := range qa.Check(sr.SourceText, sr.Text) {
+			for _, issue := range qa.Check(sr.SourceText, sr.Text, sr.Kind == rpy.KindDialog) {
 				// on an approved translation only what breaks the game is
 				// still said: the rest was seen and meant
 				if issue.IsError() || sr.Status != "approved" {

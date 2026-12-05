@@ -1,6 +1,7 @@
 // Package qa checks a translation against its source for the mistakes that
 // show up in the game: markup Ren'Py cannot read, variables it does not know,
-// tags left open — and for lesser slips such as a lost line break.
+// tags left open, a percent sign Python takes for a format — and for lesser
+// slips such as a lost line break.
 //
 // The same rules run in the browser while the translator types (app.js,
 // function check). When they change here, change them there, and bump Version.
@@ -16,7 +17,7 @@ import (
 // Version names the rule set. The verdict for each translation is stored in
 // the database; when Version differs from the one stored there, the server
 // checks everything again on start.
-const Version = "1"
+const Version = "2"
 
 // Severity says how much an issue matters.
 type Severity int
@@ -37,14 +38,27 @@ type Issue struct {
 // IsError reports whether the issue is one the game would trip over.
 func (i Issue) IsError() bool { return i.Severity == Error }
 
+// placeholder matches a placeholder of Python's % formatting: %(name)s with
+// the flags, width and precision Python takes after the name, and the bare
+// %s %d %i %f. The space flag is left out: "100%(max) score" is prose.
+const placeholder = `%\(\w+\)[#0\-+]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa]|%[sdif]`
+
 // TokenPattern matches the pieces of Ren'Py markup inside a text: doubled
 // {{ [[ %% (literal characters), text tags {b}, interpolations [name] — one
-// level of brackets inside is allowed, as in [items[0]] — and printf-style
-// placeholders. app.js has the same expression.
-const TokenPattern = `\{\{|\[\[|%%|\{[^{}\n]*\}|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]|%\(\w+\)[sdif]|%[sdif]`
+// level of brackets inside is allowed, as in [items[0]] — and the
+// placeholders of Python's % formatting. app.js has the same expression.
+const TokenPattern = `\{\{|\[\[|%%|\{[^{}\n]*\}|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]|` + placeholder
 
 // Token is TokenPattern, compiled.
 var Token = regexp.MustCompile(TokenPattern)
+
+// PercentPattern matches what Python's % formatting can read in a text: %%
+// and the placeholders. Python formats a line before Ren'Py looks for tags in
+// it, so this is matched against the whole text, inside tags as well. app.js
+// has the same expression.
+const PercentPattern = `%%|` + placeholder
+
+var percent = regexp.MustCompile(PercentPattern)
 
 // Tags that stand alone, with nothing to close.
 var selfClosing = map[string]bool{
@@ -55,13 +69,26 @@ var selfClosing = map[string]bool{
 type markup struct {
 	tags    map[string]int // "{b}" as written -> times seen
 	vars    map[string]int // variable of an interpolation ("name" for [name!t]) -> times seen
-	printf  map[string]int
+	printf  map[string]int // "%(name)s" as written -> times seen
 	balance map[string]int // tag name -> opened minus closed
 	stray   map[string]int // "{" or "[" that begin nothing
+
+	// what Python's % formatting meets in the text, inside tags as well
+	formats []string        // placeholders as written
+	names   map[string]bool // what they stand for (see formatName)
+	lone    int             // % that begin nothing Python can read
 }
 
 func parse(s string) markup {
-	m := markup{map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}}
+	m := markup{tags: map[string]int{}, vars: map[string]int{}, printf: map[string]int{},
+		balance: map[string]int{}, stray: map[string]int{}, names: map[string]bool{}}
+	for _, tok := range percent.FindAllString(s, -1) {
+		if tok != "%%" {
+			m.formats = append(m.formats, tok)
+			m.names[formatName(tok)] = true
+		}
+	}
+	m.lone = strings.Count(percent.ReplaceAllString(s, ""), "%")
 	for _, tok := range Token.FindAllString(s, -1) {
 		switch {
 		case tok == "{{" || tok == "[[" || tok == "%%":
@@ -91,6 +118,15 @@ func parse(s string) markup {
 	return m
 }
 
+// formatName returns what a placeholder stands for: the variable "name" for
+// %(name)s, whatever its format, and the placeholder itself for a bare %s.
+func formatName(tok string) string {
+	if strings.HasPrefix(tok, "%(") {
+		return tok[2:strings.Index(tok, ")")]
+	}
+	return tok
+}
+
 // tagName returns the name of a text tag: "color" for {color=#f00}, "b" for
 // {/b} (closing), "=big" for the style tag {=big}.
 func tagName(tok string) (name string, closing bool) {
@@ -115,7 +151,17 @@ func varName(tok string) string {
 
 // Check returns what is wrong with target as a translation of source, most
 // serious first. An empty translation has no issues: it is simply not done.
-func Check(source, target string) []Issue {
+//
+// say tells a line of dialogue from an interface string. Ren'Py puts every
+// line of dialogue through Python's % formatting before it shows it
+// (renpy.say, while config.old_substitutions is on, as it is unless a game
+// turns it off): there %(name)s is a variable, %% is a percent sign, and any
+// other % stops the game or prints garbage. The translation of an interface
+// string — a menu choice, the text of a screen — Ren'Py shows as written: a
+// menu choice is formatted before its translation is looked up. A game's own
+// code may format such a string, which cannot be told from here: there a
+// placeholder lost or added is a remark, as for any markup.
+func Check(source, target string, say bool) []Issue {
 	if target == "" {
 		return nil
 	}
@@ -134,6 +180,31 @@ func Check(source, target string) []Issue {
 				what = "переменной"
 			}
 			add(Error, "stray", "Скобка %s без пары: Ren'Py примет её за начало %s. Чтобы показать саму скобку, удвойте её: %s%s", c, what, c, c)
+		}
+	}
+	// a source with a % of its own that begins nothing comes from a game
+	// that has turned the formatting off, or the line would not show there
+	// either: its translation is shown as written too
+	foreign := map[string]bool{}
+	if say && src.lone == 0 {
+		if dst.lone > 0 {
+			add(Error, "stray", "Одиночный знак %%: в реплике Ren'Py примет его за начало подстановки, и игра остановится с ошибкой или покажет мусор. Чтобы показать сам знак, удвойте его: %%%%")
+		}
+		// a variable the game does not have is shown as <name unbound>, or
+		// raises an exception if a number is asked for; a bare %s shows the
+		// repr of an object; the same variable in another format mostly works
+		for _, tok := range dst.formats {
+			if !src.names[formatName(tok)] {
+				foreign[tok] = true
+			}
+		}
+		if len(foreign) > 0 {
+			var list []string
+			for tok := range foreign {
+				list = append(list, tok)
+			}
+			sort.Strings(list)
+			add(Error, "unknown_printf", "Подстановки нет в оригинале: %s. Вместо неё игра покажет мусор или остановится с ошибкой; если это просто знак процента, удвойте его: %%%%", strings.Join(list, " "))
 		}
 	}
 	var unknown []string
@@ -179,7 +250,12 @@ func Check(source, target string) []Issue {
 		sort.Strings(missing)
 		add(Warning, "missing", "В переводе не хватает: %s", strings.Join(missing, " "))
 	}
-	extra := append(lacking(dst.tags, src.tags), lacking(dst.printf, src.printf)...)
+	extra := lacking(dst.tags, src.tags)
+	for _, tok := range lacking(dst.printf, src.printf) {
+		if !foreign[tok] { // or it is an error, above
+			extra = append(extra, tok)
+		}
+	}
 	if len(extra) > 0 {
 		sort.Strings(extra)
 		add(Warning, "extra", "Нет в оригинале: %s", strings.Join(extra, " "))
@@ -226,5 +302,5 @@ func Worst(issues []Issue) Severity {
 	return worst
 }
 
-// Verdict is Worst(Check(source, target)).
-func Verdict(source, target string) Severity { return Worst(Check(source, target)) }
+// Verdict is Worst(Check(source, target, say)).
+func Verdict(source, target string, say bool) Severity { return Worst(Check(source, target, say)) }

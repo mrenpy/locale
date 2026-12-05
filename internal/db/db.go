@@ -1200,7 +1200,7 @@ func upsertString(tx *sql.Tx, projectID int64, e rpy.Entry) (id int64, isNew, wa
 		}
 		if err == nil && oldSource != e.Source {
 			// the translations were checked against the old source
-			err = recheckString(tx, id, e.Source)
+			err = recheckString(tx, id, e.Kind, e.Source)
 		}
 		return id, false, wasObsolete, err
 	case sql.ErrNoRows:
@@ -1538,7 +1538,7 @@ func importTranslation(tx *sql.Tx, id int64, e rpy.Entry, overwrite bool, userID
 			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
 			updated_by = NULL, updated_at = excluded.updated_at`
 	store := func() error {
-		if _, err := tx.Exec(upsert, id, e.Lang, e.Target, qa.Verdict(e.Source, e.Target)); err != nil {
+		if _, err := tx.Exec(upsert, id, e.Lang, e.Target, verdict(e.Kind, e.Source, e.Target)); err != nil {
 			return err
 		}
 		return addHistory(tx, id, e.Lang, e.Target, "translated", userID, SourceImport)
@@ -1581,8 +1581,8 @@ func (d *DB) SetTranslation(stringID int64, lang, text, status string, userID in
 		return err
 	}
 	defer tx.Rollback()
-	var sourceText string
-	if err := tx.QueryRow(`SELECT source_text FROM strings WHERE id = ?`, stringID).Scan(&sourceText); err != nil {
+	var kind, sourceText string
+	if err := tx.QueryRow(`SELECT kind, source_text FROM strings WHERE id = ?`, stringID).Scan(&kind, &sourceText); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO translations(string_id, language, text, status, qa, updated_by, updated_at)
@@ -1590,7 +1590,7 @@ func (d *DB) SetTranslation(stringID int64, lang, text, status string, userID in
 		ON CONFLICT(string_id, language) DO UPDATE SET
 			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
 			updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-		stringID, lang, text, status, qa.Verdict(sourceText, text), userID); err != nil {
+		stringID, lang, text, status, verdict(kind, sourceText, text), userID); err != nil {
 		return err
 	}
 	if err := addHistory(tx, stringID, lang, text, status, userID, source); err != nil {
@@ -1607,8 +1607,15 @@ const (
 	StatusWarnings = "warnings" // lesser slips
 )
 
+// verdict is what the checks say about text as a translation of a string of
+// this kind: Ren'Py formats a line of dialogue with %, and an interface
+// string it does not (see qa.Check).
+func verdict(kind, source, text string) qa.Severity {
+	return qa.Verdict(source, text, kind == rpy.KindDialog)
+}
+
 // recheckString checks all translations of one string against a new source.
-func recheckString(tx *sql.Tx, stringID int64, source string) error {
+func recheckString(tx *sql.Tx, stringID int64, kind, source string) error {
 	rows, err := tx.Query(`SELECT language, text FROM translations WHERE string_id = ? AND text != ''`, stringID)
 	if err != nil {
 		return err
@@ -1628,7 +1635,7 @@ func recheckString(tx *sql.Tx, stringID int64, source string) error {
 	}
 	for lang, text := range texts {
 		if _, err := tx.Exec(`UPDATE translations SET qa = ? WHERE string_id = ? AND language = ?`,
-			qa.Verdict(source, text), stringID, lang); err != nil {
+			verdict(kind, source, text), stringID, lang); err != nil {
 			return err
 		}
 	}
@@ -1658,7 +1665,7 @@ func (d *DB) RecheckAll() error {
 		lang string
 		qa   qa.Severity
 	}
-	rows, err := d.Query(`SELECT t.string_id, t.language, s.source_text, t.text, t.qa
+	rows, err := d.Query(`SELECT t.string_id, t.language, s.kind, s.source_text, t.text, t.qa
 		FROM translations t JOIN strings s ON s.id = t.string_id WHERE t.text != ''`)
 	if err != nil {
 		return err
@@ -1666,13 +1673,13 @@ func (d *DB) RecheckAll() error {
 	var changed []item
 	for rows.Next() {
 		var it item
-		var source, text string
+		var kind, source, text string
 		var stored qa.Severity
-		if err := rows.Scan(&it.id, &it.lang, &source, &text, &stored); err != nil {
+		if err := rows.Scan(&it.id, &it.lang, &kind, &source, &text, &stored); err != nil {
 			rows.Close()
 			return err
 		}
-		if it.qa = qa.Verdict(source, text); it.qa != stored {
+		if it.qa = verdict(kind, source, text); it.qa != stored {
 			changed = append(changed, it)
 		}
 	}

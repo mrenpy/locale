@@ -3,7 +3,6 @@ package db
 import (
 	"database/sql"
 
-	"locale/internal/qa"
 	"locale/internal/rpy"
 )
 
@@ -109,7 +108,7 @@ func (d *DB) AutoFill(projectID int64, lang string, userID int64) (AutoFillResul
 			ON CONFLICT(string_id, language) DO UPDATE SET
 				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
 				updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-			it.id, lang, text, qa.Verdict(it.source, text), user); err != nil {
+			it.id, lang, text, verdict(it.kind, it.source, text), user); err != nil {
 			return res, err
 		}
 		if err := addHistory(tx, it.id, lang, text, "translated", userID, SourceAuto); err != nil {

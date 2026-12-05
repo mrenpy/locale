@@ -164,18 +164,36 @@
   // The checks under the field are the ones the server stores a verdict for:
   // parse() and check() mirror internal/qa/qa.go — same rules, same wording.
   // Change them together.
-  var TOKEN = /\{\{|\[\[|%%|\{[^{}\n]*\}|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]|%\(\w+\)[sdif]|%[sdif]/g;
+  var TOKEN = /\{\{|\[\[|%%|\{[^{}\n]*\}|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]|%\(\w+\)[#0\-+]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa]|%[sdif]/g;
+  // what Python's % formatting can read in a text: it formats a line before
+  // Ren'Py looks for tags in it, so this is matched inside tags as well
+  var PERCENT = /%%|%\(\w+\)[#0\-+]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa]|%[sdif]/g;
   var SELF_CLOSING = ['w', 'p', 'nw', 'fast', 'done', 'clear', 'space', 'vspace', 'image'];
+  // a line of dialogue: the game puts it through Python's % formatting, so a
+  // percent sign there must be doubled or begin a placeholder of the source
+  var say = form.hasAttribute('data-say');
 
   function bump(map, key, by) { map[key] = (map[key] || 0) + by; }
   function count(s, sub) { return s.split(sub).length - 1; }
+  // what a placeholder stands for: the variable "name" for %(name)s, whatever
+  // its format, and the placeholder itself for a bare %s
+  function formatName(tok) { return tok[1] === '(' ? tok.slice(2, tok.indexOf(')')) : tok; }
 
   // What markup a text carries: tags and printf placeholders as written,
   // variables by name ("name" for [name!t]), how many times each tag is opened
-  // minus closed, and brackets that begin nothing.
+  // minus closed, brackets that begin nothing — and what Python's % formatting
+  // meets in it: the placeholders, what they stand for, and the percent signs
+  // that begin nothing.
   function parse(s) {
     var m = { tags: Object.create(null), vars: Object.create(null), printf: Object.create(null),
-              balance: Object.create(null), stray: Object.create(null) };
+              balance: Object.create(null), stray: Object.create(null),
+              formats: [], names: Object.create(null), lone: 0 };
+    (s.match(PERCENT) || []).forEach(function (tok) {
+      if (tok === '%%') return;
+      m.formats.push(tok);
+      m.names[formatName(tok)] = true;
+    });
+    m.lone = count(s.replace(PERCENT, ''), '%');
     (s.match(TOKEN) || []).forEach(function (tok) {
       if (tok === '{{' || tok === '[[' || tok === '%%') return;
       if (tok[0] === '{') {
@@ -280,6 +298,22 @@
           '. Чтобы показать саму скобку, удвойте её: ' + c + c);
       }
     });
+    // a source with a % of its own that begins nothing comes from a game that
+    // has turned the formatting off: its translation is shown as written too
+    var foreign = [];
+    if (say && !src.lone) {
+      if (dst.lone) {
+        note(true, 'Одиночный знак %: в реплике Ren\'Py примет его за начало подстановки, и игра остановится с ошибкой ' +
+          'или покажет мусор. Чтобы показать сам знак, удвойте его: %%');
+      }
+      foreign = dst.formats.filter(function (p, i, all) {
+        return !src.names[formatName(p)] && all.indexOf(p) === i;
+      }).sort();
+      if (foreign.length) {
+        note(true, 'Подстановки нет в оригинале: ' + foreign.join(' ') +
+          '. Вместо неё игра покажет мусор или остановится с ошибкой; если это просто знак процента, удвойте его: %%');
+      }
+    }
     var unknown = Object.keys(dst.vars).filter(function (v) { return !src.vars[v]; })
       .map(function (v) { return '[' + v + ']'; }).sort();
     if (unknown.length) {
@@ -300,7 +334,9 @@
       .concat(lacking(src.vars, dst.vars).map(function (v) { return '[' + v + ']'; }))
       .concat(lacking(src.printf, dst.printf)).sort();
     if (missing.length) note(false, 'В переводе не хватает:', missing);
-    var extra = lacking(dst.tags, src.tags).concat(lacking(dst.printf, src.printf)).sort();
+    var extra = lacking(dst.tags, src.tags).concat(lacking(dst.printf, src.printf).filter(function (p) {
+      return foreign.indexOf(p) < 0; // or it is an error, above
+    })).sort();
     if (extra.length) note(false, 'Нет в оригинале: ' + extra.join(' '));
 
     var have = count(value, '\n'), want = count(source, '\n');

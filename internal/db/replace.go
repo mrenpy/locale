@@ -129,7 +129,7 @@ func (d *DB) ApplyReplace(projectID int64, lang string, o ReplaceOptions, userID
 		// only if the text is still the one the replacement was computed for
 		res, err := tx.Exec(`UPDATE translations SET text = ?, qa = ?, updated_by = ?, updated_at = datetime('now')
 			WHERE string_id = ? AND language = ? AND text = ?`,
-			h.After, qa.Verdict(h.SourceText, h.After), userID, h.ID, lang, h.Before)
+			h.After, verdict(h.Kind, h.SourceText, h.After), userID, h.ID, lang, h.Before)
 		if err != nil {
 			return 0, 0, err
 		}

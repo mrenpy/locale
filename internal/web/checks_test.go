@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"locale/internal/qa"
 )
 
 func TestChecksInListAndExport(t *testing.T) {
@@ -84,5 +86,62 @@ func TestChecksInListAndExport(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("editor within the errors list: HTTP %d", resp.StatusCode)
+	}
+}
+
+// A percent sign that begins nothing stops the game in a line of dialogue
+// and is plain text in an interface string: the list of errors has the first
+// and not the second, and the editor is told which of the two it shows.
+func TestSinglePercentIsAnErrorInDialogueOnly(t *testing.T) {
+	a := newApp(t, nil)
+	a.upload(a.client, "/Game/import", map[string]string{"screens.rpy": `translate russian strings:
+
+    # game/screens.rpy:5
+    old "Volume: full"
+    new ""
+`})
+	// string 2 is a line of dialogue, string 4 the text of a screen; the
+	// double space earns the second a remark, so the list says what it
+	// finds in it
+	a.post("/Game/russian/2/save", url.Values{"text": {"Эй… {i}Эмм{/i}… на 100%"}, "action": {"save"}})
+	a.post("/Game/russian/4/save", url.Values{"text": {"Громкость:  100%"}, "action": {"save"}})
+
+	errors := a.get("/Game/russian?status=errors")
+	if !strings.Contains(errors, "Одиночный знак %") || !strings.Contains(errors, "Umm") {
+		t.Errorf("the line of dialogue is not among the errors")
+	}
+	if strings.Contains(errors, "Volume: full") {
+		t.Errorf("the interface string is among the errors")
+	}
+	remarks := a.get("/Game/russian?status=warnings")
+	if !strings.Contains(remarks, "Volume: full") || !strings.Contains(remarks, "Есть двойной пробел") {
+		t.Errorf("the interface string is not among the remarks")
+	}
+	if strings.Contains(remarks, "Одиночный знак %") {
+		t.Errorf("a percent sign in an interface string is called an error")
+	}
+
+	if page := a.get("/Game/russian/2"); !strings.Contains(page, `id="editor"`) || !strings.Contains(page, " data-say") {
+		t.Errorf("the editor is not told that string 2 is a line of dialogue")
+	}
+	if page := a.get("/Game/russian/4"); !strings.Contains(page, "Volume: full") || strings.Contains(page, " data-say") {
+		t.Errorf("the editor takes string 4 for a line of dialogue")
+	}
+}
+
+// The editor finds markup with the patterns the server checks it with:
+// app.js carries copies of qa.TokenPattern and qa.PercentPattern.
+func TestEditorHasTheTokenPatternOfTheChecks(t *testing.T) {
+	js, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"var TOKEN = /" + qa.TokenPattern + "/g;",
+		"var PERCENT = /" + qa.PercentPattern + "/g;",
+	} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("app.js lacks a pattern of the checks:\n%s", want)
+		}
 	}
 }

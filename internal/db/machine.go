@@ -2,8 +2,6 @@ package db
 
 import (
 	"database/sql"
-
-	"locale/internal/qa"
 )
 
 // Translations a model writes when it is given a whole file (see package
@@ -48,8 +46,8 @@ func (d *DB) SaveMachineTranslations(lang string, lines []MachineLine, userID in
 		if l.Text == "" {
 			continue
 		}
-		var source string
-		switch err := tx.QueryRow(`SELECT source_text FROM strings WHERE id = ? AND obsolete = 0`, l.StringID).Scan(&source); err {
+		var kind, source string
+		switch err := tx.QueryRow(`SELECT kind, source_text FROM strings WHERE id = ? AND obsolete = 0`, l.StringID).Scan(&kind, &source); err {
 		case nil:
 		case sql.ErrNoRows:
 			gone++
@@ -69,7 +67,7 @@ func (d *DB) SaveMachineTranslations(lang string, lines []MachineLine, userID in
 			ON CONFLICT(string_id, language) DO UPDATE SET
 				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 1,
 				updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-			l.StringID, lang, l.Text, qa.Verdict(source, l.Text), user); err != nil {
+			l.StringID, lang, l.Text, verdict(kind, source, l.Text), user); err != nil {
 			return 0, 0, err
 		}
 		if err := addHistory(tx, l.StringID, lang, l.Text, "translated", userID, SourceMachine); err != nil {
