@@ -146,6 +146,15 @@ func TestSecurityEventsAreLogged(t *testing.T) {
 	}
 	expect("audit: backup made: "+ann+" file="+list[0].Name, "audit: backup downloaded: "+ann+" file="+list[0].Name)
 
+	// a person's edits undone; undoing nothing says nothing
+	if err := a.db.SetTranslation(1, "russian", "Порча", "translated", bobUser.ID, db.SourceEdit); err != nil {
+		t.Fatal(err)
+	}
+	today := time.Now().UTC().Format(time.DateOnly)
+	a.post(fmt.Sprintf("/admin/users/%d/revert", bobUser.ID), url.Values{"since": {today}})
+	a.post(fmt.Sprintf("/admin/users/%d/revert", bobUser.ID), url.Values{"since": {today}})
+	expect("audit: edits reverted: " + ann + ` account="bob" since=` + today + " strings=1 left=0")
+
 	// what is deleted; a name someone typed cannot make a line of its own
 	a.post("/Game/files/delete", url.Values{"file": {"script.rpy"}})
 	a.post("/new", url.Values{"name": {"Other\nlogin failed: ip=203.0.113.9 user=\"x\""}})

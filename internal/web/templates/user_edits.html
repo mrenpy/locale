@@ -1,0 +1,44 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <p class="crumbs"><a href="/admin/users">Пользователи</a></p>
+    <h1>Правки {{.Target.Username}}</h1>
+    <p class="muted">{{if .Since}}С {{.Since}} (UTC){{else}}За всё время{{end}}: {{plural .Total "версия перевода" "версии перевода" "версий перевода"}}{{if lt .Shown .Total}}, здесь — последние {{.Shown}}{{end}}.</p>
+  </div>
+</div>
+
+<section class="card card-pad">
+  <form method="get" class="inline-form" style="align-items:center">
+    <label class="muted small nowrap" for="since">С какого дня (UTC)</label>
+    <input class="input" type="date" id="since" name="since" value="{{.Since}}" max="{{.Today}}" style="max-width:200px">
+    <button class="btn">Показать</button>
+  </form>
+  {{if and .Since .Total}}
+  <form method="post" action="/admin/users/{{.Target.ID}}/revert" class="mt" data-confirm="Откатить правки {{.Target.Username}} с {{.Since}}? Переводы, которые потом меняли другие, останутся как есть.">
+    <input type="hidden" name="since" value="{{.Since}}">
+    <button class="btn danger">Откатить правки с {{.Since}}</button>
+  </form>
+  <p class="hint">Каждый перевод, где последняя версия — от {{.Target.Username}}, вернётся к версии до этих правок: к чужой или к той, что была до {{.Since}}. Переводы, начатые с нуля, снова станут пустыми. Откат попадёт в историю каждой строки новой версией, и его тоже можно вернуть назад. {{if .Backups}}Перед откатом делается копия базы.{{else}}Автокопии базы выключены.{{end}}</p>
+  {{else if not .Since}}
+  <p class="hint">Выберите день, чтобы увидеть правки с него и откатить их.</p>
+  {{end}}
+</section>
+
+{{if .Edits}}
+<div class="card table-wrap mt">
+  <table class="table">
+    <thead><tr><th>Когда</th><th>Где</th><th>Текст</th><th>Как</th></tr></thead>
+    <tbody>
+    {{range .Edits}}
+      <tr>
+        <td class="muted small nowrap"><time datetime="{{isotime .CreatedAt}}" data-local>{{.CreatedAt}} UTC</time></td>
+        <td class="nowrap"><a href="{{.URL}}">{{.Project}} · {{.Language}} · № {{.Num}}</a></td>
+        <td>{{if .Text}}{{trunc .Text 120}}{{else}}<span class="faint">пусто</span>{{end}}</td>
+        <td class="muted small">{{status .Status}}{{with .How}} · {{.}}{{end}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+{{end}}

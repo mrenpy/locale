@@ -247,6 +247,9 @@ CREATE TABLE IF NOT EXISTS recovery_codes(
 		// when the password was last given in this session, Unix seconds:
 		// some actions ask for it again (see ConfirmSession)
 		{"sessions", "confirmed_at", "INTEGER NOT NULL DEFAULT 0"},
+		// whether a version is a model's text nobody has checked: undoing
+		// someone's edits brings the mark back with the text (see RevertEdits)
+		{"translation_history", "machine", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err
@@ -266,6 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_strings_order ON strings(project_id, ref_rank, re
 -- browsers submit textarea line breaks as CRLF; older versions stored them as is
 UPDATE translations SET text = replace(replace(text, char(13,10), char(10)), char(13), char(10))
 WHERE instr(text, char(13)) > 0;
+UPDATE translation_history SET machine = 1 WHERE source = 'machine' AND machine = 0;
 -- translations made before history was kept get their current text as the first version
 INSERT INTO translation_history(string_id, language, text, status, user_id, source, created_at)
 SELECT t.string_id, t.language, t.text, t.status, t.updated_by, 'initial', COALESCE(t.updated_at, datetime('now'))
@@ -1688,6 +1692,7 @@ const (
 	SourceReplace = "replace" // changed by a search-and-replace over the project
 	SourceMachine = "machine" // written by a model translating a file
 	SourceAuto    = "auto"    // filled in from what was known already, see autofill.go
+	SourceRevert  = "revert"  // someone's edits undone by an admin, see edits.go
 )
 
 // Version is one state a translation has been in. Every change of text or
@@ -1704,12 +1709,18 @@ type Version struct {
 }
 
 func addHistory(tx *sql.Tx, stringID int64, lang, text, status string, userID int64, source string) error {
+	return addVersion(tx, stringID, lang, text, status, userID, source, source == SourceMachine)
+}
+
+// addVersion is addHistory for a version whose text may be a model's without
+// a model having written it just now: one brought back by undoing edits.
+func addVersion(tx *sql.Tx, stringID int64, lang, text, status string, userID int64, source string, machine bool) error {
 	var user any
 	if userID > 0 {
 		user = userID
 	}
-	_, err := tx.Exec(`INSERT INTO translation_history(string_id, language, text, status, user_id, source)
-		VALUES(?,?,?,?,?,?)`, stringID, lang, text, status, user, source)
+	_, err := tx.Exec(`INSERT INTO translation_history(string_id, language, text, status, user_id, source, machine)
+		VALUES(?,?,?,?,?,?,?)`, stringID, lang, text, status, user, source, machine)
 	return err
 }
 

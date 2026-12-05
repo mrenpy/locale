@@ -13,7 +13,7 @@
       <tr>
         <td>
           <div class="user-cell">
-            <span class="avatar">{{initial .Username}}</span>{{.Username}}
+            <span class="avatar">{{initial .Username}}</span><a href="/admin/users/{{.ID}}/edits" title="Правки {{.Username}}">{{.Username}}</a>
             {{if eq .ID $.Me}}<span class="badge">вы</span>{{end}}
             {{if eq .Role "pending"}}<span class="badge st-untranslated">ждёт одобрения</span>{{end}}
           </div>
@@ -44,7 +44,7 @@
           <form method="post" action="/admin/users/{{.ID}}/reset" data-confirm="Сделать ссылку, по которой {{.Username}} задаст новый пароль? Прежняя ссылка для этого аккаунта, если была, перестанет действовать.">
             <button class="linkbtn">ссылка для пароля</button>
           </form>
-          <form method="post" action="/admin/users/{{.ID}}/delete" data-confirm="Удалить пользователя {{.Username}}? Отменить это нельзя.">
+          <form method="post" action="/admin/users/{{.ID}}/delete" data-confirm="Удалить пользователя {{.Username}}? Отменить это нельзя. Если нужно откатить его правки, сделайте это до удаления: потом разом их не откатить.">
             <button class="linkbtn">удалить</button>
           </form>
           {{end}}

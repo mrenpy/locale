@@ -328,6 +328,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /admin/users/{id}/role", s.requireAuth(http.HandlerFunc(s.setRole)))
 	mux.Handle("POST /admin/users/{id}/delete", s.requireAuth(http.HandlerFunc(s.deleteUser)))
 	mux.Handle("POST /admin/users/{id}/reset", s.requireAuth(http.HandlerFunc(s.resetCreate)))
+	mux.Handle("GET /admin/users/{id}/edits", s.requireAuth(http.HandlerFunc(s.userEdits)))
+	mux.Handle("POST /admin/users/{id}/revert", s.requireAuth(http.HandlerFunc(s.revertEdits)))
 	mux.Handle("GET /account", s.requireAuth(http.HandlerFunc(s.accountForm)))
 	mux.Handle("POST /account", s.requireAuth(http.HandlerFunc(s.accountSave)))
 	mux.Handle("GET /account/totp", s.requireAuth(http.HandlerFunc(s.totpPage)))
@@ -2904,6 +2906,11 @@ func versionAuthor(v db.Version) string {
 			return "автоподстановка · " + v.User
 		}
 		return "автоподстановка"
+	case db.SourceRevert:
+		if v.User != "" {
+			return v.User + " · откат правок"
+		}
+		return "откат правок"
 	}
 	if v.User != "" {
 		return v.User
@@ -3175,6 +3182,128 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// ---------- a person's edits ----------
+
+// editsShown is how many of a person's versions their page lists.
+const editsShown = 300
+
+// editsSince reads the day a person's page starts from, "ГГГГ-ММ-ДД" in
+// UTC, as a time.DateTime; "" with ok for none given, !ok for one that is
+// not a day.
+func editsSince(day string) (since string, ok bool) {
+	if day == "" {
+		return "", true
+	}
+	t, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return "", false
+	}
+	return t.Format(time.DateTime), true
+}
+
+func editsURL(id int64, day string) string {
+	v := url.Values{}
+	if day != "" {
+		v.Set("since", day)
+	}
+	return withQuery("/admin/users/"+strconv.FormatInt(id, 10)+"/edits", v)
+}
+
+// userEdits lists what one person changed in translations, newest first,
+// and offers to undo it.
+func (s *Server) userEdits(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	target, err := s.db.UserByID(id)
+	if err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такого пользователя нет.")
+		return
+	}
+	day := r.URL.Query().Get("since")
+	since, ok := editsSince(day)
+	if !ok {
+		day, since = "", ""
+	}
+	edits, total, err := s.db.UserEdits(id, since, editsShown)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	type row struct {
+		db.Edit
+		URL string
+		How string // how the version was made, when not in the editor
+	}
+	rows := make([]row, len(edits))
+	for i, e := range edits {
+		rows[i] = row{Edit: e, URL: stringURL(e.Slug, e.Num, db.Filter{Lang: e.Language})}
+		if e.Source != db.SourceEdit {
+			rows[i].How = versionAuthor(db.Version{Source: e.Source})
+		}
+	}
+	s.page(w, r, "user_edits", map[string]any{
+		"Title":   "Правки · " + target.Username,
+		"Section": "users",
+		"Target":  target,
+		"Edits":   rows,
+		"Total":   total,
+		"Shown":   len(rows),
+		"Since":   day,
+		"Today":   time.Now().UTC().Format(time.DateOnly),
+		"Backups": s.backupKeep > 0,
+	})
+}
+
+// revertEdits undoes what one person changed since a day (see
+// db.RevertEdits). A copy of the database is made first.
+func (s *Server) revertEdits(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(s.currentUser(r)) {
+		s.fail(w, r, http.StatusForbidden, "Эта страница только для админов.")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	target, err := s.db.UserByID(id)
+	if err != nil {
+		s.fail(w, r, http.StatusNotFound, "Такого пользователя нет.")
+		return
+	}
+	day := r.FormValue("since")
+	since, ok := editsSince(day)
+	back := editsURL(id, day)
+	if !ok || since == "" {
+		s.setFlash(w, "err", "Выберите день, с которого откатить правки.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if s.backupKeep > 0 {
+		if err := s.backupIfOlder(backupBeforeBulk); err != nil {
+			s.setFlash(w, "err", "Не удалось сделать копию базы перед откатом, поэтому ничего не изменено: "+err.Error())
+			http.Redirect(w, r, back, http.StatusSeeOther)
+			return
+		}
+	}
+	reverted, left, err := s.db.RevertEdits(id, since, s.currentUser(r).ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if reverted > 0 {
+		s.audit(r, "edits reverted", "account=%s since=%s strings=%d left=%d", loggedName(target.Username), day, reverted, left)
+	}
+	msg := fmt.Sprintf("Правки %s с %s откачены: %s.", target.Username, day, plural(reverted, "перевод", "перевода", "переводов"))
+	if reverted == 0 {
+		msg = fmt.Sprintf("Откатывать нечего: с %s нет переводов, где последняя версия — от %s.", day, target.Username)
+	}
+	if left > 0 {
+		msg += " " + fmt.Sprintf("Не тронуто: %s — их потом меняли другие или их уже откатили.", plural(left, "перевод", "перевода", "переводов"))
+	}
+	s.setFlash(w, "ok", msg)
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
