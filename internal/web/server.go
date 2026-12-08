@@ -90,9 +90,11 @@ type Server struct {
 	healthWait time.Duration // how long /healthz waits for the database (watch.go)
 
 	// what runs on its own, stopped and waited for by Close
-	stop      chan struct{}
-	closeOnce sync.Once
-	bg        sync.WaitGroup
+	stop       chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	closeOnce  sync.Once
+	bg         sync.WaitGroup
 
 	// every request in the log, with who made it (watch.go)
 	accessLog bool
@@ -178,6 +180,7 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		}
 		tmpls[name] = t
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	s := &Server{
 		db: database, tmpls: tmpls, dataDir: dataDir,
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
@@ -185,6 +188,8 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		hashSlots: make(chan struct{}, hashSlotCount()), hashWait: hashWait,
 		healthWait:  healthWait,
 		stop:        make(chan struct{}),
+		stopCtx:     stopCtx,
+		stopCancel:  stopCancel,
 		crossOrigin: http.NewCrossOriginProtection(),
 		jobs:        map[jobKey]*fileJob{},
 		batchLines:  fileBatchLines, contextTokens: fileContextTokens,
@@ -230,7 +235,7 @@ func (s *Server) StartBackups(keep int) {
 		tick := time.NewTicker(backupCheck)
 		defer tick.Stop()
 		for {
-			s.backupIfOlder(backupEvery)
+			s.backupIfOlderCtx(s.stopCtx, backupEvery)
 			select {
 			case <-s.stop:
 				return
@@ -244,8 +249,15 @@ func (s *Server) StartBackups(keep int) {
 // failure is logged here and returned for those who must not go on without
 // a copy; the rest carry on.
 func (s *Server) backupIfOlder(age time.Duration) error {
+	return s.backupIfOlderCtx(s.stopCtx, age)
+}
+
+func (s *Server) backupIfOlderCtx(ctx context.Context, age time.Duration) error {
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	list, err := db.ListBackups(s.backupDir)
 	if err != nil {
 		log.Printf("backup: %v", err)
@@ -254,7 +266,7 @@ func (s *Server) backupIfOlder(age time.Duration) error {
 	if len(list) > 0 && time.Since(list[0].Time) < age {
 		return nil
 	}
-	b, err := s.db.Backup(s.backupDir, s.backupKeep)
+	b, err := s.db.BackupContext(ctx, s.backupDir, s.backupKeep)
 	if err != nil {
 		log.Printf("backup: %v", err)
 		return err
@@ -355,13 +367,24 @@ func (s *Server) currentUser(r *http.Request) *db.User {
 
 func (s *Server) isAdmin(u *db.User) bool { return u != nil && u.Role == "admin" }
 
+// isReadOnly reports whether r is a safe read-only request that never writes
+// to the database, so its lookups may use the read pool (db.DB.read).
+func isReadOnly(r *http.Request) bool {
+	return r.Method == http.MethodGet || r.Method == http.MethodHead
+}
+
 // sessionUser returns the logged-in user, or nil.
 func (s *Server) sessionUser(r *http.Request) *db.User {
 	cookie, err := r.Cookie(s.sessionCookie())
 	if err != nil || cookie.Value == "" {
 		return nil
 	}
-	u, err := s.db.UserBySession(cookie.Value)
+	var u *db.User
+	if isReadOnly(r) {
+		u, err = s.db.UserBySessionRead(cookie.Value)
+	} else {
+		u, err = s.db.UserBySession(cookie.Value)
+	}
 	if err != nil {
 		return nil
 	}
@@ -717,7 +740,7 @@ func (s *Server) legacy(w http.ResponseWriter, r *http.Request) {
 		notFound()
 		return
 	}
-	if ok, err := s.db.CanAccessProject(u.ID, id, s.isAdmin(u)); err != nil || !ok {
+	if ok, err := s.db.CanAccessProjectRead(u.ID, id, s.isAdmin(u)); err != nil || !ok {
 		notFound()
 		return
 	}
@@ -973,10 +996,21 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 // failure it has already written the response.
 func (s *Server) project(w http.ResponseWriter, r *http.Request, adminOnly bool) (*db.Project, bool) {
 	u := s.currentUser(r)
-	p, err := s.db.ProjectBySlug(r.PathValue("project"))
+	var p *db.Project
+	var err error
+	if isReadOnly(r) {
+		p, err = s.db.ProjectBySlugRead(r.PathValue("project"))
+	} else {
+		p, err = s.db.ProjectBySlug(r.PathValue("project"))
+	}
 	if err == nil {
 		var member bool
-		if member, err = s.db.CanAccessProject(u.ID, p.ID, s.isAdmin(u)); err == nil && !member {
+		if isReadOnly(r) {
+			member, err = s.db.CanAccessProjectRead(u.ID, p.ID, s.isAdmin(u))
+		} else {
+			member, err = s.db.CanAccessProject(u.ID, p.ID, s.isAdmin(u))
+		}
+		if err == nil && !member {
 			err = sql.ErrNoRows
 		}
 	}
@@ -1135,7 +1169,16 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	chars, _ := s.db.Characters(p.ID)
+	// the "Context" box and row speaker labels share one Speakers lookup
+	speakers, _ := s.db.Speakers(p.ID)
+	chars := make(map[string]db.Character, len(speakers))
+	named := 0
+	for _, sp := range speakers {
+		chars[sp.Code] = sp.Character
+		if sp.Name != "" {
+			named++
+		}
+	}
 	// A list that has been narrowed down — a tab of translations, or a search —
 	// can be acted on a page at a time: every row with a translation gets a
 	// box, and the ticked ones are approved or, by an admin, lose their
@@ -1181,15 +1224,6 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			v.Set("page", strconv.Itoa(page))
 		}
 		return withQuery(toolURL(p.Slug, f.Lang, action), v)
-	}
-
-	// the "Context" box: how many of the speakers have been given a name
-	speakers, _ := s.db.Speakers(p.ID)
-	named := 0
-	for _, sp := range speakers {
-		if sp.Name != "" {
-			named++
-		}
 	}
 
 	data := map[string]any{
@@ -2203,7 +2237,12 @@ func (s *Server) stringCtx(w http.ResponseWriter, r *http.Request) (*db.Project,
 		s.fail(w, r, http.StatusNotFound, "Такой страницы нет.")
 		return nil, nil, f, nil, false
 	}
-	row, err := s.db.StringByNum(p.ID, num)
+	var row *db.String
+	if isReadOnly(r) {
+		row, err = s.db.StringByNumRead(p.ID, num)
+	} else {
+		row, err = s.db.StringByNum(p.ID, num)
+	}
 	if err != nil {
 		s.fail(w, r, http.StatusNotFound, fmt.Sprintf("В проекте «%s» нет строки № %d.", p.Name, num))
 		return nil, nil, f, nil, false
@@ -2217,7 +2256,7 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := s.currentUser(r)
-	tr, err := s.db.TranslationFor(row.ID, f.Lang)
+	tr, err := s.db.TranslationForRead(row.ID, f.Lang)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
@@ -3151,7 +3190,7 @@ func (s *Server) backupNow(w http.ResponseWriter, r *http.Request) {
 	b, err := func() (db.BackupFile, error) {
 		s.backupMu.Lock()
 		defer s.backupMu.Unlock() // a panic in the copy must not leave every later copy waiting
-		return s.db.Backup(s.backupDir, s.backupKeep)
+		return s.db.BackupContext(r.Context(), s.backupDir, s.backupKeep)
 	}()
 	if err != nil {
 		log.Printf("backup: %v", err)

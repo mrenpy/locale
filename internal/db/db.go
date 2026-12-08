@@ -9,7 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,8 +55,16 @@ type DB struct {
 // readConns is how many reads of pages run at once (see DB.read).
 const readConns = 4
 
+// sqliteURI turns a filesystem path into a SQLite file: URI with query
+// parameters. Special URI characters (%, ?, #) in the path are percent-encoded
+// so a folder such as "C#" neither truncates the path nor drops the pragmas.
+func sqliteURI(path, query string) string {
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(filepath.ToSlash(path))
+	return "file:" + escaped + "?" + query
+}
+
 func Open(path string) (*DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
+	dsn := sqliteURI(path, "_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate")
 	raw, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -77,7 +85,7 @@ func Open(path string) (*DB, error) {
 	}
 	d.DeleteExpiredSessions()
 	// opened last: the file is a database in WAL by now
-	d.read, err = sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(1)", path))
+	d.read, err = sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(15000)&_pragma=query_only(1)"))
 	if err != nil {
 		raw.Close()
 		return nil, err
@@ -96,11 +104,11 @@ func (d *DB) Close() error {
 	return errors.Join(err, d.DB.Close())
 }
 
-// Healthy reads from the database within ctx: it fails if the one
-// connection is not free in time, or the file cannot be read.
+// Healthy reads from the database through the read pool within ctx, so a long
+// write such as VACUUM INTO or an import does not cause false failures.
 func (d *DB) Healthy(ctx context.Context) error {
 	var n int
-	return d.QueryRowContext(ctx, `SELECT COUNT(*) FROM meta`).Scan(&n)
+	return d.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM meta`).Scan(&n)
 }
 
 func (d *DB) migrate() error {
@@ -459,7 +467,7 @@ func (d *DB) ListUsers() ([]User, error) {
 }
 
 func (d *DB) users(query string, args ...any) ([]User, error) {
-	rows, err := d.Query(query, args...)
+	rows, err := d.read.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -551,14 +559,24 @@ func (d *DB) EndOtherSessions(userID int64, keep string) error {
 	return err
 }
 
-func (d *DB) UserBySession(token string) (*User, error) {
+func userBySession(q *sql.DB, token string) (*User, error) {
 	var u User
-	err := d.QueryRow(`
+	err := q.QueryRow(`
 		SELECT u.id, u.username, u.role, u.created_at, u.totp_secret != '' FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token = ? AND s.expires_at > ?`, sessionHash(token), time.Now().Unix()).
 		Scan(&u.ID, &u.Username, &u.Role, &u.CreatedAt, &u.TOTP)
 	return &u, err
+}
+
+func (d *DB) UserBySession(token string) (*User, error) {
+	return userBySession(d.DB, token)
+}
+
+// UserBySessionRead looks up the session through the read pool; use only on
+// read-only requests that will not decide on a write from the result.
+func (d *DB) UserBySessionRead(token string) (*User, error) {
+	return userBySession(d.read, token)
 }
 
 // ConfirmSession notes that the password was given again in this session
@@ -694,7 +712,7 @@ func SpeakerCode(speaker string) string {
 
 // Characters returns what is known about the project's characters by code.
 func (d *DB) Characters(projectID int64) (map[string]Character, error) {
-	rows, err := d.Query(`SELECT code, name, note FROM characters WHERE project_id = ?`, projectID)
+	rows, err := d.read.Query(`SELECT code, name, note FROM characters WHERE project_id = ?`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -815,7 +833,7 @@ func (d *DB) ListProjects(userID int64, isAdmin bool) ([]Project, error) {
 }
 
 func (d *DB) projects(query string, args ...any) ([]Project, error) {
-	rows, err := d.Query(query, args...)
+	rows, err := d.read.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -831,13 +849,23 @@ func (d *DB) projects(query string, args ...any) ([]Project, error) {
 	return out, rows.Err()
 }
 
-func (d *DB) CanAccessProject(userID, projectID int64, isAdmin bool) (bool, error) {
+func canAccessProject(q *sql.DB, userID, projectID int64, isAdmin bool) (bool, error) {
 	if isAdmin {
 		return true, nil
 	}
 	var n int
-	err := d.QueryRow(`SELECT COUNT(*) FROM project_members WHERE project_id = ? AND user_id = ?`, projectID, userID).Scan(&n)
+	err := q.QueryRow(`SELECT COUNT(*) FROM project_members WHERE project_id = ? AND user_id = ?`, projectID, userID).Scan(&n)
 	return n > 0, err
+}
+
+func (d *DB) CanAccessProject(userID, projectID int64, isAdmin bool) (bool, error) {
+	return canAccessProject(d.DB, userID, projectID, isAdmin)
+}
+
+// CanAccessProjectRead checks project membership through the read pool; use
+// only on read-only requests.
+func (d *DB) CanAccessProjectRead(userID, projectID int64, isAdmin bool) (bool, error) {
+	return canAccessProject(d.read, userID, projectID, isAdmin)
 }
 
 // AddMember lets a user into a project; false if they were in it already.
@@ -1966,9 +1994,9 @@ func (d *DB) StringByID(id int64) (*String, error) {
 	return &s, nil
 }
 
-func (d *DB) TranslationFor(stringID int64, lang string) (*Translation, error) {
+func translationFor(q *sql.DB, stringID int64, lang string) (*Translation, error) {
 	var t Translation
-	err := d.QueryRow(`SELECT t.text, t.status, COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(u.username,''), t.machine
+	err := q.QueryRow(`SELECT t.text, t.status, COALESCE(t.updated_by,0), COALESCE(t.updated_at,''), COALESCE(u.username,''), t.machine
 		FROM translations t LEFT JOIN users u ON u.id = t.updated_by
 		WHERE t.string_id = ? AND t.language = ?`, stringID, lang).
 		Scan(&t.Text, &t.Status, &t.UpdatedBy, &t.UpdatedAt, &t.UpdatedByName, &t.Machine)
@@ -1982,6 +2010,15 @@ func (d *DB) TranslationFor(stringID int64, lang string) (*Translation, error) {
 		t.Status = "untranslated"
 	}
 	return &t, nil
+}
+
+func (d *DB) TranslationFor(stringID int64, lang string) (*Translation, error) {
+	return translationFor(d.DB, stringID, lang)
+}
+
+// TranslationForRead loads a translation through the read pool for display.
+func (d *DB) TranslationForRead(stringID int64, lang string) (*Translation, error) {
+	return translationFor(d.read, stringID, lang)
 }
 
 // Suggestion is an existing translation of the same source text.
@@ -2081,7 +2118,7 @@ func (d *DB) SaveMachineSuggestions(stringID int64, lang string, variants []Mach
 func (d *DB) MachineSuggestionsFor(stringID int64, lang string) (*MachineSuggestions, error) {
 	var m MachineSuggestions
 	var raw string
-	err := d.QueryRow(`SELECT variants, model, created_at FROM machine_suggestions WHERE string_id = ? AND language = ?`,
+	err := d.read.QueryRow(`SELECT variants, model, created_at FROM machine_suggestions WHERE string_id = ? AND language = ?`,
 		stringID, lang).Scan(&raw, &m.Model, &m.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil

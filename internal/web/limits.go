@@ -172,7 +172,12 @@ func (s *Server) background(name string, fn func()) {
 // closed after. A run that is stopped keeps what it has translated; started
 // again, it goes on from there. Requests are the http.Server's to finish.
 func (s *Server) Close() {
-	s.closeOnce.Do(func() { close(s.stop) })
+	s.closeOnce.Do(func() {
+		close(s.stop)
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
+	})
 	s.jobsMu.Lock()
 	var running []*fileJob
 	for _, job := range s.jobs {

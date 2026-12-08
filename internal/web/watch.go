@@ -203,9 +203,10 @@ func (s *Server) LogRequests(next http.Handler) http.Handler {
 // ---------- health ----------
 
 // healthz tells a monitor whether the server works: "ok" once the database
-// has answered a read, 503 if it does not in healthWait — stuck, or busy
-// longer than a monitor waits. Anyone may ask, and it says nothing more: no
-// version, nothing of what is in the database.
+// answers a read through the read pool (so a long write such as a backup or
+// import does not cause false 503s), and 503 if it does not in healthWait.
+// Anyone may ask, and it says nothing more: no version, nothing of what is
+// in the database.
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.healthWait)
 	defer cancel()

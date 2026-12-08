@@ -190,5 +190,8 @@ func TestCloseStopsBackgroundWork(t *testing.T) {
 	if job.state != jobStopped {
 		t.Errorf("the run ended as %q", job.state)
 	}
+	if a.srv.stopCtx.Err() == nil {
+		t.Errorf("stopCtx was not cancelled by Close")
+	}
 	a.srv.Close() // twice is harmless
 }

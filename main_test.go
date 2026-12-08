@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,6 +105,130 @@ func TestServeStopsInOrder(t *testing.T) {
 	}
 	if _, err := http.Get("http://" + addr + "/"); err == nil {
 		t.Errorf("the server still answers after stopping")
+	}
+}
+
+// serve waits for every listener's ready goroutine (such as watchCertificates)
+// to finish before calling closeWork and returning.
+func TestServeWaitsForReadyGoroutine(t *testing.T) {
+	addr := freeAddr(t)
+	readyStarted := make(chan struct{})
+	var readyFinished atomic.Bool
+	var readyBeforeCloseWork atomic.Bool
+
+	ls := []listener{{
+		name: "http",
+		hs:   web.HTTPServer(addr, http.NotFoundHandler()),
+		ready: func(ctx context.Context) {
+			close(readyStarted)
+			<-ctx.Done()
+			time.Sleep(150 * time.Millisecond)
+			readyFinished.Store(true)
+		},
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, ls, func() {
+			readyBeforeCloseWork.Store(readyFinished.Load())
+		})
+	}()
+
+	select {
+	case <-readyStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ready goroutine never started")
+	}
+	cancel()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	if !readyFinished.Load() {
+		t.Errorf("serve returned while the ready goroutine was still running")
+	}
+	if !readyBeforeCloseWork.Load() {
+		t.Errorf("closeWork ran before the ready goroutine finished")
+	}
+}
+
+// When a handler outlives shutdownWait, serve cancels its request context
+// via BaseContext and gives it time to exit before calling closeWork and
+// returning to main (where the database is closed).
+func TestServeCancelsBaseContextAfterShutdownWait(t *testing.T) {
+	wasShutdown, wasDrain := shutdownWait, drainWait
+	shutdownWait = 100 * time.Millisecond
+	drainWait = 2 * time.Second
+	t.Cleanup(func() { shutdownWait, drainWait = wasShutdown, wasDrain })
+
+	addr := freeAddr(t)
+	started := make(chan struct{})
+	var ctxCanceled atomic.Bool
+	var handlerExited atomic.Bool
+	var exitedBeforeCloseWork atomic.Bool
+
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		ctxCanceled.Store(true)
+		time.Sleep(40 * time.Millisecond)
+		handlerExited.Store(true)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, plain(addr, h), func() {
+			exitedBeforeCloseWork.Store(handlerExited.Load())
+		})
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		for i := 0; i < 50; i++ {
+			resp, err := http.Get("http://" + addr + "/")
+			if err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				return
+			}
+			select {
+			case <-started:
+				return
+			default:
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler never started")
+	}
+	cancel()
+
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	<-reqDone
+	if !ctxCanceled.Load() {
+		t.Errorf("request context was not cancelled after shutdownWait")
+	}
+	if !handlerExited.Load() || !exitedBeforeCloseWork.Load() {
+		t.Errorf("serve called closeWork before the cancelled handler finished (exited=%v, beforeCloseWork=%v)",
+			handlerExited.Load(), exitedBeforeCloseWork.Load())
 	}
 }
 

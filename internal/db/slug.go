@@ -187,20 +187,40 @@ func (d *DB) fillNumbers() error {
 	return tx.Commit()
 }
 
-// ProjectBySlug finds a project by the name in its address, in any case.
-func (d *DB) ProjectBySlug(slug string) (*Project, error) {
+func projectBySlug(q *sql.DB, slug string) (*Project, error) {
 	var p Project
-	err := d.QueryRow(`SELECT id, name, slug, created_at, notes FROM projects WHERE slug = ? COLLATE NOCASE`, slug).
+	err := q.QueryRow(`SELECT id, name, slug, created_at, notes FROM projects WHERE slug = ? COLLATE NOCASE`, slug).
 		Scan(&p.ID, &p.Name, &p.Slug, &p.CreatedAt, &p.Notes)
 	return &p, err
 }
 
-// StringByNum finds a string by its number within a project.
-func (d *DB) StringByNum(projectID int64, num int) (*String, error) {
+// ProjectBySlug finds a project by the name in its address, in any case.
+func (d *DB) ProjectBySlug(slug string) (*Project, error) {
+	return projectBySlug(d.DB, slug)
+}
+
+// ProjectBySlugRead finds a project through the read pool; use only on
+// read-only requests.
+func (d *DB) ProjectBySlugRead(slug string) (*Project, error) {
+	return projectBySlug(d.read, slug)
+}
+
+func stringByNum(q *sql.DB, projectID int64, num int) (*String, error) {
 	var s String
-	err := d.QueryRow(`SELECT `+stringCols+` FROM strings s WHERE s.project_id = ? AND s.num = ?`, projectID, num).Scan(s.scanDest()...)
+	err := q.QueryRow(`SELECT `+stringCols+` FROM strings s WHERE s.project_id = ? AND s.num = ?`, projectID, num).Scan(s.scanDest()...)
 	if err != nil {
 		return nil, err
 	}
 	return &s, nil
+}
+
+// StringByNum finds a string by its number within a project.
+func (d *DB) StringByNum(projectID int64, num int) (*String, error) {
+	return stringByNum(d.DB, projectID, num)
+}
+
+// StringByNumRead finds a string through the read pool; use only on read-only
+// requests.
+func (d *DB) StringByNumRead(projectID int64, num int) (*String, error) {
+	return stringByNum(d.read, projectID, num)
 }

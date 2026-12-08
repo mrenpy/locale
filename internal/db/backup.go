@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,8 +35,8 @@ const recentCopies = 10
 
 // vacuumInto writes a copy of the database to path, an empty file. Tests
 // replace it to see what a copy cut short leaves.
-var vacuumInto = func(d *DB, path string) error {
-	_, err := d.Exec(`VACUUM INTO ?`, path)
+var vacuumInto = func(ctx context.Context, d *DB, path string) error {
+	_, err := d.ExecContext(ctx, `VACUUM INTO ?`, path)
 	return err
 }
 
@@ -49,6 +50,15 @@ var vacuumInto = func(d *DB, path string) error {
 // that have one — so a run of copies made before bulk changes cannot push
 // out the daily ones. With days <= 0 every copy is kept.
 func (d *DB) Backup(dir string, days int) (BackupFile, error) {
+	return d.BackupContext(context.Background(), dir, days)
+}
+
+// BackupContext is Backup with a context: cancelling ctx interrupts VACUUM INTO
+// and removes the half-written copy.
+func (d *DB) BackupContext(ctx context.Context, dir string, days int) (BackupFile, error) {
+	if err := ctx.Err(); err != nil {
+		return BackupFile{}, err
+	}
 	if err := MakeDir(dir); err != nil {
 		return BackupFile{}, err
 	}
@@ -67,7 +77,7 @@ func (d *DB) Backup(dir string, days int) (BackupFile, error) {
 		return BackupFile{}, err
 	}
 	tmp.Close()
-	if err := vacuumInto(d, tmp.Name()); err != nil {
+	if err := vacuumInto(ctx, d, tmp.Name()); err != nil {
 		os.Remove(tmp.Name())
 		os.Remove(tmp.Name() + "-journal")
 		return BackupFile{}, err

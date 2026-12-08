@@ -237,6 +237,9 @@ const (
 func (c netConfig) watchCertificates(ctx context.Context, m *autocert.Manager) {
 	check := func(first bool) {
 		for _, d := range c.domains {
+			if ctx.Err() != nil {
+				return
+			}
 			hello := &tls.ClientHelloInfo{
 				ServerName:        d,
 				SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
@@ -307,16 +310,21 @@ func (q *quietHandshakes) Write(p []byte) (int, error) {
 }
 
 // shutdownWait is how long requests under way get to finish once the server
-// is told to stop.
-const shutdownWait = 30 * time.Second
+// is told to stop; drainWait is how long handlers that outlived shutdownWait
+// get to unwind after their request contexts are cancelled.
+var (
+	shutdownWait = 30 * time.Second
+	drainWait    = 5 * time.Second
+)
 
 // serve takes the ports of all the servers first — a port that cannot be
 // had is reported, every one of them, and nothing runs — then runs them
 // until ctx is done and stops them in order: no new requests, those under
-// way finish (for up to shutdownWait), the server's own work — backups, the
-// model's runs — is stopped with closeWork, and serve returns, so that the
-// database is closed after all of them. A server that fails while running
-// stops the rest the same way, and its error is returned.
+// way finish (for up to shutdownWait; any still running have their base
+// context cancelled and get drainWait to unwind), the server's own work —
+// backups, the model's runs — is stopped with closeWork, and serve returns,
+// so that the database is closed after all of them. A server that fails while
+// running stops the rest the same way, and its error is returned.
 func serve(ctx context.Context, ls []listener, closeWork func()) error {
 	bound := make([]net.Listener, len(ls))
 	var errs []error
@@ -336,6 +344,14 @@ func serve(ctx context.Context, ls []listener, closeWork func()) error {
 		}
 		closeWork()
 		return errors.Join(errs...)
+	}
+
+	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	for _, l := range ls {
+		if l.hs.BaseContext == nil {
+			l.hs.BaseContext = func(net.Listener) context.Context { return reqCtx }
+		}
 	}
 
 	failed := make(chan error, len(ls))
@@ -360,7 +376,12 @@ func serve(ctx context.Context, ls []listener, closeWork func()) error {
 	defer endReady()
 	for _, l := range ls {
 		if l.ready != nil {
-			go l.ready(readyCtx)
+			l := l
+			running.Add(1)
+			go func() {
+				defer running.Done()
+				l.ready(readyCtx)
+			}()
 		}
 	}
 
@@ -373,9 +394,22 @@ func serve(ctx context.Context, ls []listener, closeWork func()) error {
 	endReady()
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownWait)
 	defer cancel()
+	var stuck []listener
 	for _, l := range ls {
 		if err := l.hs.Shutdown(sctx); err != nil {
 			log.Printf("stopping %s: %v", l.name, err)
+			stuck = append(stuck, l)
+		}
+	}
+	cancelRequests()
+	if len(stuck) > 0 {
+		dctx, dcancel := context.WithTimeout(context.Background(), drainWait)
+		defer dcancel()
+		for _, l := range stuck {
+			if err := l.hs.Shutdown(dctx); err != nil {
+				log.Printf("force-stopping %s: %v", l.name, err)
+				_ = l.hs.Close()
+			}
 		}
 	}
 	running.Wait()

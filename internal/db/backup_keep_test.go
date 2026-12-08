@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -88,7 +89,7 @@ func TestBackupLeftovers(t *testing.T) {
 	}
 	// a copy that fails half way: nothing of it is listed or left
 	was := vacuumInto
-	vacuumInto = func(d *DB, path string) error {
+	vacuumInto = func(_ context.Context, d *DB, path string) error {
 		os.WriteFile(path, []byte("half a copy"), 0o600)
 		os.WriteFile(path+"-journal", []byte("its journal"), 0o600)
 		return errors.New("disk full")
@@ -125,6 +126,53 @@ func TestBackupLeftovers(t *testing.T) {
 	}
 	if list, _ := ListBackups(dir); len(list) != 1 {
 		t.Errorf("listed: %+v", list)
+	}
+}
+
+// Cancelling BackupContext interrupts an in-flight VACUUM INTO and cleans up
+// its temporary files.
+func TestBackupContextCancelsCleanly(t *testing.T) {
+	d := open(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	if err := MakeDir(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// already-cancelled context returns before creating a file
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := d.BackupContext(canceled, dir, 14); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-canceled BackupContext: %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("pre-canceled BackupContext left %d files", len(entries))
+	}
+
+	// cancelled while VACUUM INTO is running: cleans up temp file and journal
+	started := make(chan struct{})
+	was := vacuumInto
+	vacuumInto = func(ctx context.Context, _ *DB, path string) error {
+		os.WriteFile(path, []byte("partial"), 0o600)
+		os.WriteFile(path+"-journal", []byte("journal"), 0o600)
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	defer func() { vacuumInto = was }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.BackupContext(ctx, dir, 14)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Errorf("in-flight canceled BackupContext: %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("canceled BackupContext left %d files", len(entries))
 	}
 }
 

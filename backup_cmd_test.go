@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"locale/internal/db"
 )
@@ -247,5 +249,71 @@ func TestUnwritableDatabaseIsNamed(t *testing.T) {
 	_, _, err = openData(dbPath, true)
 	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(identityAdvice(err), "chown") {
 		t.Errorf("a database this user cannot write: %v", err)
+	}
+}
+
+// Running the CLI backup command while the server is actively writing to the
+// same WAL database succeeds without SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT.
+func TestBackupCommandDuringConcurrentServerWrites(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "data", "locale.db")
+	srvDB, _, err := openData(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvDB.Close()
+	if _, err := srvDB.CreateUser("ann", "x", "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	writeErr := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// CreateProject runs a SELECT + INSERT transaction on srvDB
+			if _, err := srvDB.CreateProject("Proj"); err != nil {
+				writeErr <- err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+			if i > 200 {
+				return
+			}
+		}
+	}()
+
+	offsite := filepath.Join(root, "offsite")
+	var out bytes.Buffer
+	_, backupErr := command([]string{"backup", offsite}, dbPath, strings.NewReader(""), &out)
+	close(stop)
+	wg.Wait()
+
+	select {
+	case err := <-writeErr:
+		t.Errorf("server write failed during CLI backup: %v", err)
+	default:
+	}
+	if backupErr != nil {
+		t.Fatalf("CLI backup failed during concurrent writes: %v\n%s", backupErr, out.String())
+	}
+	list, err := db.ListBackups(offsite)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("copies in offsite: %+v (%v)", list, err)
+	}
+	copied, err := db.Open(filepath.Join(offsite, list[0].Name))
+	if err != nil {
+		t.Fatalf("open backup copy: %v", err)
+	}
+	defer copied.Close()
+	if u, err := copied.UserByName("ann"); err != nil || u.Role != "admin" {
+		t.Errorf("backup copy user: %+v (%v)", u, err)
 	}
 }

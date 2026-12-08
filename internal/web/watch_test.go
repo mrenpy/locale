@@ -368,23 +368,17 @@ func TestHealthz(t *testing.T) {
 		t.Errorf("HEAD: %v %v", resp, err)
 	}
 
-	// the one connection held, as by a query that never ends
-	logged := watchLog(t)
+	// holding the write connection (e.g. a backup or import) does not make
+	// /healthz fail: it reads through the read pool
 	a.srv.healthWait = 100 * time.Millisecond
 	tx, err := a.db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, body, _ := health(); code != http.StatusServiceUnavailable || body != "база данных не отвечает\n" {
-		t.Errorf("stuck: HTTP %d %q", code, body)
-	}
-	if !strings.Contains(logged.String(), "healthz: the database does not answer") {
-		t.Errorf("the log says nothing:\n%s", logged.String())
+	if code, body, _ := health(); code != http.StatusOK || body != "ok\n" {
+		t.Errorf("while a write runs: HTTP %d %q", code, body)
 	}
 	tx.Rollback()
-	if code, _, _ := health(); code != http.StatusOK {
-		t.Errorf("the database free again: HTTP %d", code)
-	}
 
 	// a project named so gets another address
 	a.post("/new", url.Values{"name": {"healthz"}})
@@ -394,6 +388,65 @@ func TestHealthz(t *testing.T) {
 	if code, body, _ := health(); code != http.StatusOK || body != "ok\n" {
 		t.Errorf("after the project: HTTP %d %q", code, body)
 	}
+
+	// when the database itself cannot be read, /healthz answers 503 and logs it
+	logged := watchLog(t)
+	a.db.Close()
+	if code, body, _ := health(); code != http.StatusServiceUnavailable || body != "база данных не отвечает\n" {
+		t.Errorf("database closed: HTTP %d %q", code, body)
+	}
+	if !strings.Contains(logged.String(), "healthz: the database does not answer") {
+		t.Errorf("the log says nothing:\n%s", logged.String())
+	}
+}
+
+// Holding the write connection (as VACUUM INTO or a big import does) must not
+// make /healthz return 503 or freeze read-only GET pages.
+func TestHealthzAndGetPagesRespondWhileAWriteRuns(t *testing.T) {
+	a := newApp(t, nil)
+	bob := a.translator()
+	a.srv.healthWait = 300 * time.Millisecond
+
+	tx, err := a.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	check := func(name string, c *http.Client, path string, wantBody string) {
+		t.Helper()
+		done := make(chan error, 1)
+		var code int
+		var body string
+		go func() {
+			resp, err := c.Get(a.url + path)
+			if err != nil {
+				done <- err
+				return
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+			code, body = resp.StatusCode, string(b)
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			} else if code != http.StatusOK || !strings.Contains(body, wantBody) {
+				t.Errorf("%s: HTTP %d, missing %q", name, code, wantBody)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s blocked while the write connection was held", name)
+		}
+	}
+
+	check("healthz", anonymous(), "/healthz", "ok\n")
+	check("home (admin)", a.client, "/", "Game")
+	check("project (admin)", a.client, "/Game/russian", "Umm")
+	check("editor (admin)", a.client, "/Game/russian/2", "Umm")
+	check("project (translator)", bob, "/Game/russian", "Umm")
+	check("editor (translator)", bob, "/Game/russian/2", "Umm")
 }
 
 // The fail2ban filter of deploy/linux (README) catches every failed login,
