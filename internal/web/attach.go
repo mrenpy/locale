@@ -2,6 +2,7 @@ package web
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -50,6 +51,13 @@ const (
 	attachMaxRequest = 256 << 20 // one upload, all of its files together
 	attachMaxProject = 1 << 30   // all the files of a project
 	attachMaxPath    = 200       // characters of a path
+
+	// Script (.rpy/.rpym) files are read into memory to parse or check for
+	// translate blocks, so each one is capped below attachMaxFile. Translators
+	// bring translations only (never attachments), so their import request has
+	// a tighter total cap too.
+	scriptMaxFile    = 16 << 20
+	importMaxRequest = 32 << 20
 )
 
 // sizeLimit words a limit: 64 МБ, 1 ГБ.
@@ -326,15 +334,19 @@ type attachCount struct{ added, replaced, same int }
 
 func (c attachCount) any() bool { return c.added+c.replaced+c.same > 0 }
 
-// readUpload reads an uploaded file whole; problem is for the user.
+// readUpload reads an uploaded script file up to scriptMaxFile bytes; problem
+// is for the user.
 func readUpload(fh *multipart.FileHeader) (data []byte, problem string) {
 	f, err := fh.Open()
 	if err != nil {
 		return nil, "не удалось прочитать"
 	}
 	defer f.Close()
-	if data, err = io.ReadAll(f); err != nil {
+	if data, err = io.ReadAll(io.LimitReader(f, scriptMaxFile+1)); err != nil {
 		return nil, "не удалось прочитать"
+	}
+	if int64(len(data)) > scriptMaxFile {
+		return nil, "больше " + sizeLimit(scriptMaxFile)
 	}
 	return data, ""
 }
@@ -358,7 +370,7 @@ func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place str
 	}
 	var src io.Reader
 	if data != nil {
-		src = strings.NewReader(string(data))
+		src = bytes.NewReader(data)
 	} else {
 		f, err := fh.Open()
 		if err != nil {

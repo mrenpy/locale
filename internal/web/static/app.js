@@ -178,12 +178,34 @@
   // what a placeholder stands for: the variable "name" for %(name)s, whatever
   // its format, and the placeholder itself for a bare %s
   function formatName(tok) { return tok[1] === '(' ? tok.slice(2, tok.indexOf(')')) : tok; }
+  function tagName(tok) {
+    var name = tok.slice(1, -1).trim(), closing = false;
+    if (name[0] === '/') { name = name.slice(1); closing = true; }
+    var cut = name.search(/[= \t]/);
+    if (cut > 0) name = name.slice(0, cut);
+    return { name: name, closing: closing };
+  }
+  function isLinkTag(tok) {
+    var t = tagName(tok);
+    return !t.closing && t.name === 'a';
+  }
+  // what an interpolation refers to: "name" for [name!t], "score" for [score:04d]
+  function varName(tok) {
+    var name = tok.slice(1, -1), depth = 0;
+    for (var i = 0; i < name.length; i++) {
+      var c = name[i];
+      if (c === '[') depth++;
+      else if (c === ']' && depth > 0) depth--;
+      else if ((c === '!' || c === ':') && depth === 0) return name.slice(0, i).trim();
+    }
+    return name.trim();
+  }
 
   // What markup a text carries: tags and printf placeholders as written,
-  // variables by name ("name" for [name!t]), how many times each tag is opened
-  // minus closed, brackets that begin nothing — and what Python's % formatting
-  // meets in it: the placeholders, what they stand for, and the percent signs
-  // that begin nothing.
+  // variables by name ("name" for [name!t], "score" for [score:04d]), how many
+  // times each tag is opened minus closed, brackets that begin nothing — and
+  // what Python's % formatting meets in it: the placeholders, what they stand
+  // for, and the percent signs that begin nothing.
   function parse(s) {
     var m = { tags: Object.create(null), vars: Object.create(null), printf: Object.create(null),
               balance: Object.create(null), stray: Object.create(null),
@@ -198,15 +220,11 @@
       if (tok === '{{' || tok === '[[' || tok === '%%') return;
       if (tok[0] === '{') {
         bump(m.tags, tok, 1);
-        var name = tok.slice(1, -1).trim(), closing = false;
-        if (name[0] === '/') { name = name.slice(1); closing = true; }
-        var cut = name.search(/[= \t]/);
-        if (cut > 0) name = name.slice(0, cut);
-        if (name[0] === '#' || SELF_CLOSING.indexOf(name) >= 0) return;
-        bump(m.balance, name, closing ? -1 : 1);
+        var t = tagName(tok);
+        if (t.name[0] === '#' || SELF_CLOSING.indexOf(t.name) >= 0) return;
+        bump(m.balance, t.name, t.closing ? -1 : 1);
       } else if (tok[0] === '[') {
-        var v = tok.slice(1, -1), bang = v.indexOf('!');
-        bump(m.vars, (bang >= 0 ? v.slice(0, bang) : v).trim(), 1);
+        bump(m.vars, varName(tok), 1);
       } else {
         bump(m.printf, tok, 1);
       }
@@ -320,6 +338,13 @@
       note(true, 'Переменной нет в оригинале: ' + unknown.join(' ') +
         '. Игра остановится с ошибкой; если это просто текст в скобках, удвойте открывающую: [[');
     }
+    var foreignLinks = Object.keys(dst.tags).filter(function (tok) {
+      return isLinkTag(tok) && !src.tags[tok];
+    }).sort();
+    if (foreignLinks.length) {
+      note(true, 'Ссылки нет в оригинале: ' + foreignLinks.join(' ') +
+        '. Тег {a=…} открывает адрес или запускает действие в игре — добавлять его в перевод нельзя');
+    }
     var open = [], closed = [];
     Object.keys(dst.balance).forEach(function (name) {
       var bal = dst.balance[name];
@@ -334,7 +359,9 @@
       .concat(lacking(src.vars, dst.vars).map(function (v) { return '[' + v + ']'; }))
       .concat(lacking(src.printf, dst.printf)).sort();
     if (missing.length) note(false, 'В переводе не хватает:', missing);
-    var extra = lacking(dst.tags, src.tags).concat(lacking(dst.printf, src.printf).filter(function (p) {
+    var extra = lacking(dst.tags, src.tags).filter(function (tok) {
+      return foreignLinks.indexOf(tok) < 0; // or it is an error, above
+    }).concat(lacking(dst.printf, src.printf).filter(function (p) {
       return foreign.indexOf(p) < 0; // or it is an error, above
     })).sort();
     if (extra.length) note(false, 'Нет в оригинале: ' + extra.join(' '));

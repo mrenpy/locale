@@ -17,7 +17,14 @@ func TestCheck(t *testing.T) {
 		{"markup moved around", "{i}[a]{/i} and [b]", "[b] и {i}[a]{/i}", ""},
 		{"escaped braces are text", "Use {{b}} and [[x]", "Пишите {{b}} и [[x]", ""},
 		{"conversion flag may change", "Hi, [name]!", "Привет, [name!t]!", ""},
+		{"format specifier kept", "Score: [score:04d]", "Счёт: [score:04d]", ""},
+		{"format specifier dropped", "Score: [score:04d]", "Счёт: [score]", ""},
+		{"format specifier added", "Money: [money]", "Деньги: [money:.2f]", ""},
+		{"conversion and format", "Score: [score!s:>5]", "Счёт: [score]", ""},
 		{"index inside a variable", "You have [items[0]].", "У вас [items[0]].", ""},
+		{"index with format", "Item: [items[0]:>10]", "Предмет: [items[0]]", ""},
+		{"slice inside variable", "Slice: [items[1:3]]", "Срез: [items[1:3]]", ""},
+		{"different slice is unknown", "Slice: [items[1:3]]", "Срез: [items[1:4]]", "unknown_var missing"},
 		{"python format braces", "Page {}", "Страница {}", ""},
 		{"comment tag", "{#weekday}Monday", "{#weekday}Понедельник", ""},
 
@@ -92,11 +99,13 @@ func TestPercentInDialogueMustBeDoubledOrBeginAPlaceholder(t *testing.T) {
 		{"conversion lost", "Hi, %(name)s!", "Привет, %(name)!", "stray missing", "missing"},
 		{"conversion lost before a Latin word", "Hi, %(name)s!", "Hola, %(name) senor!", "stray missing", "missing"},
 		{"name left open", "Hi, %(name)s!", "Привет, %(name!", "stray missing", "missing"},
-		{"percent inside a tag", "See {a=https://example.com/a}the site{/a}.", "См. {a=https://example.com/%D0%B0}сайт{/a}.", "stray missing extra", "missing extra"},
+		{"percent inside a tag", "See {a=https://example.com/a}the site{/a}.", "См. {a=https://example.com/%D0%B0}сайт{/a}.", "stray unknown_link missing", "unknown_link missing"},
+		{"percent inside a color tag", "See {color=#a00}the text{/color}.", "См. {color=%a00}текст{/color}.", "stray missing extra", "missing extra"},
 
 		// the game prints <name unbound> or the like, or stops
 		{"name misspelt", "A stranger %(sex_pref)s.", "Незнакомый %(sex_perf)s.", "unknown_printf missing", "missing extra"},
-		{"name misspelt inside a tag", "Open {a=%(url)s}the site{/a}.", "Откройте {a=%(ulr)s}сайт{/a}.", "unknown_printf missing extra", "missing extra"},
+		{"name misspelt inside a tag", "Open {a=%(url)s}the site{/a}.", "Откройте {a=%(ulr)s}сайт{/a}.", "unknown_printf unknown_link missing", "unknown_link missing"},
+		{"name misspelt inside a color tag", "See {color=%(col)s}the text{/color}.", "См. {color=%(clo)s}текст{/color}.", "unknown_printf missing extra", "missing extra"},
 		{"placeholder added", "Hello!", "Привет, %(name)s!", "unknown_printf", "extra"},
 		{"bare placeholder added", "Hello!", "Привет, %s!", "unknown_printf", "extra"},
 
@@ -160,5 +169,37 @@ func TestSeverity(t *testing.T) {
 	// the message names the markup concerned
 	if issues := Check("Hi, [name]!", "Привет!", true); !strings.Contains(issues[0].Text, "[name]") {
 		t.Errorf("text: %q", issues[0].Text)
+	}
+}
+
+// Adding a {a=...} link or action tag whose target is not in the source is an
+// error, so a translation cannot smuggle a URL or a jump/call action past
+// export or hide it by approving the line.
+func TestAddedLinkTagIsAnError(t *testing.T) {
+	cases := []struct {
+		name           string
+		source, target string
+		want           string
+		verdict        Severity
+	}{
+		{"jump action added", "Hello.", "{a=jump:secret}Привет{/a}.", "unknown_link extra", Error},
+		{"url added", "See the guide.", "См. {a=https://evil.example}руководство{/a}.", "unknown_link extra", Error},
+		{"call action with spaces", "Hello.", "{ a=call:cheat }Привет{/a}.", "unknown_link extra", Error},
+		{"target replaced", "See {a=https://example.com}site{/a}.", "См. {a=https://evil.example}сайт{/a}.", "unknown_link missing", Error},
+		{"same target kept", "See {a=https://example.com}site{/a}.", "См. {a=https://example.com}сайт{/a}.", "", None},
+		{"same target repeated", "See {a=https://example.com}site{/a}.", "См. {a=https://example.com}сайт{/a} и {a=https://example.com}тут{/a}.", "extra", Warning},
+	}
+	for _, c := range cases {
+		for _, say := range []bool{false, true} {
+			if got := codes(t, c.name, c.source, c.target, say); got != c.want {
+				t.Errorf("%s (say=%v): Check(%q, %q) = %q, want %q", c.name, say, c.source, c.target, got, c.want)
+			}
+			if got := Verdict(c.source, c.target, say); got != c.verdict {
+				t.Errorf("%s (say=%v): Verdict = %v, want %v", c.name, say, got, c.verdict)
+			}
+		}
+	}
+	if Version != "3" {
+		t.Errorf("qa.Version = %q, want \"3\"", Version)
 	}
 }

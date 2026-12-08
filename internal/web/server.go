@@ -1293,11 +1293,17 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	back := "/" + p.Slug
-	// a tl folder picked whole brings pictures and fonts along, hence the room
+	user := s.currentUser(r)
+	admin := s.isAdmin(user)
+	maxBody := int64(importMaxRequest)
+	if admin {
+		maxBody = attachMaxRequest
+	}
+	// a tl folder picked whole brings pictures and fonts along, hence the room for admins
 	allowLong(w, true) // a folder of pictures over a slow connection
-	r.Body = http.MaxBytesReader(w, r.Body, attachMaxRequest)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		s.setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(attachMaxRequest)+" за раз) или форма повреждена.")
+		s.setFlash(w, "err", "Не удалось загрузить: файлы слишком большие (максимум "+sizeLimit(maxBody)+" за раз) или форма повреждена.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
@@ -1323,13 +1329,12 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		// replacing translations in bulk: keep a way back to the state before it
 		s.backupIfOlder(backupBeforeBulk)
 	}
-	user := s.currentUser(r)
 	// An admin's import brings the strings themselves: new ones, and what an
 	// original says, who says it and the statements around it — all of which
 	// go into the game as code. Anyone else's brings translations of the
 	// strings the project has, and nothing more.
 	importer := s.db.ImportTranslations
-	if s.isAdmin(user) {
+	if admin {
 		importer = s.db.ImportEntries
 	}
 
@@ -1372,9 +1377,11 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 		name, lang, place string
 		data              []byte
 	}
+	confirmed := admin && s.isConfirmed(r)
 	var extras []extra
 	var mixed []string
 	none, junk, stray := 0, 0, 0
+	notAllowed, unconfirmed := 0, 0
 	for i, fh := range folder {
 		name := inFolder[i]
 		lang, place, ok := tlPlace(name)
@@ -1421,18 +1428,18 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		extras = append(extras, extra{fh, name, lang, place, data})
+		switch {
+		case !admin:
+			notAllowed++ // scripts are code: attachments are an admin's to add
+		case !confirmed:
+			// attachments ask for the password again (twofactor.go), here as on
+			// their own page; the translations are taken all the same
+			unconfirmed++
+		default:
+			extras = append(extras, extra{fh, name, lang, place, data})
+		}
 	}
 	var attached attachCount
-	notAllowed, unconfirmed := 0, 0
-	switch {
-	case len(extras) > 0 && !s.isAdmin(user):
-		notAllowed, extras = len(extras), nil // scripts are code: attachments are an admin's to add
-	case len(extras) > 0 && !s.isConfirmed(r):
-		// attachments ask for the password again (twofactor.go), here as on
-		// their own page; the translations are taken all the same
-		unconfirmed, extras = len(extras), nil
-	}
 	if len(extras) > 0 {
 		known, _ := s.db.ListLanguages(p.ID)
 		generated := s.generatedTL(p.ID)
@@ -1729,14 +1736,9 @@ func readTL(fh *multipart.FileHeader) (entries []rpy.Entry, problem string) {
 	if !strings.HasSuffix(strings.ToLower(fh.Filename), ".rpy") {
 		return nil, fh.Filename + " — не .rpy файл"
 	}
-	f, err := fh.Open()
-	if err != nil {
-		return nil, fh.Filename + " не удалось прочитать"
-	}
-	data, err := io.ReadAll(f)
-	f.Close()
-	if err != nil {
-		return nil, fh.Filename + " не удалось прочитать"
+	data, problem := readUpload(fh)
+	if problem != "" {
+		return nil, fh.Filename + " — " + problem
 	}
 	if !utf8.Valid(data) {
 		return nil, fh.Filename + " — не UTF-8 (файлы Ren'Py должны быть в UTF-8)"
@@ -2544,10 +2546,11 @@ func suggestProblem(err error) string {
 }
 
 // cleanText normalizes text typed into a textarea: browsers submit line
-// breaks as CRLF.
+// breaks as CRLF, and NUL bytes cannot appear in a Ren'Py source file.
 func cleanText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\x00", "")
 	return strings.ToValidUTF8(s, "�")
 }
 

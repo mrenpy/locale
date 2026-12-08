@@ -27,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"locale/internal/qa"
 )
 
 // KindDialog is a `translate <lang> <id>:` dialogue block.
@@ -146,11 +148,18 @@ func Parse(filename string, data []byte) ([]Entry, error) {
 		inBlock = false
 	}
 
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimRight(raw, "\r \t")
-		if line == "" {
+	for len(data) > 0 {
+		var rawBytes []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			rawBytes, data = data[:i], data[i+1:]
+		} else {
+			rawBytes, data = data, nil
+		}
+		rawBytes = bytes.TrimRight(rawBytes, "\r \t")
+		if len(rawBytes) == 0 {
 			continue
 		}
+		line := string(rawBytes)
 		trimmed := strings.TrimSpace(line)
 
 		if line[0] != ' ' && line[0] != '\t' { // column 0
@@ -196,17 +205,29 @@ func Parse(filename string, data []byte) ([]Entry, error) {
 		if kw != "old" && kw != "new" {
 			continue
 		}
+		if kw == "old" {
+			flushStrings() // previous `old` had no `new`, even if this `old` is skipped
+		}
 		rest = strings.TrimSpace(rest)
 		body, n, ok := readString(rest)
 		if !ok {
+			if kw == "old" {
+				ref = ""
+			} else {
+				flushStrings()
+			}
 			continue
 		}
 		if tail := strings.TrimSpace(rest[n:]); tail != "" && !strings.HasPrefix(tail, "#") {
+			if kw == "old" {
+				ref = ""
+			} else {
+				flushStrings()
+			}
 			continue
 		}
 		val := unescapeStr(body)
 		if kw == "old" {
-			flushStrings() // previous `old` had no `new`
 			cur = &Entry{Kind: KindStrings, Lang: lang, Source: val, SourceRef: ref}
 			ref = ""
 		} else if cur != nil {
@@ -220,12 +241,27 @@ func Parse(filename string, data []byte) ([]Entry, error) {
 }
 
 // readString reads a quoted string literal at the start of s and returns its
-// raw (still escaped) body and the number of bytes consumed.
+// raw (still escaped) body and the number of bytes consumed. Single-line
+// triple-quoted literals ("""...""" or three single quotes) are recognized;
+// unclosed or multiline ones fail instead of matching the first two quotes as
+// an empty string.
 func readString(s string) (body string, n int, ok bool) {
 	if s == "" || (s[0] != '"' && s[0] != '\'') {
 		return "", 0, false
 	}
 	q := s[0]
+	if len(s) >= 3 && s[1] == q && s[2] == q {
+		for i := 3; i < len(s); i++ {
+			if s[i] == '\\' {
+				i++
+				continue
+			}
+			if s[i] == q && i+2 < len(s) && s[i+1] == q && s[i+2] == q {
+				return s[3:i], i + 3, true
+			}
+		}
+		return "", 0, false
+	}
 	for i := 1; i < len(s); i++ {
 		switch s[i] {
 		case '\\':
@@ -265,15 +301,14 @@ func parseSay(stmt string) (who, what, rest string, ok bool) {
 	return who, body, rest, true
 }
 
-var reMarkup = regexp.MustCompile(`\{[^{}]*\}|\[[^\[\]]*\]|%\(\w+\)[sdif]|%[sdif]`)
+// reMarkup matches Ren'Py text tags, interpolations, % placeholders and their
+// doubled escapes, using the same grammar as package qa.
+var reMarkup = qa.Token
 
 // HasWords reports whether s contains letters outside of text tags and
 // interpolations. "...", "[config.version]" or "{w}" have nothing to
 // translate, so a translation equal to such a source is a real one.
 func HasWords(s string) bool {
-	// "[[" and "{{" stand for a literal bracket and brace: what follows them
-	// is text, not a variable or a tag
-	s = strings.NewReplacer("[[", "", "{{", "").Replace(s)
 	for _, r := range reMarkup.ReplaceAllString(s, "") {
 		if unicode.IsLetter(r) {
 			return true
@@ -350,8 +385,8 @@ func escapeSay(s string) string {
 			b.WriteString(`\"`)
 		case '\n':
 			b.WriteString(`\n`)
-		case '\r':
-			// dropped: line breaks are normalized to \n
+		case '\r', 0:
+			// dropped: line breaks are normalized to \n, and Python rejects NUL bytes in source files
 		case ' ':
 			if prevSpace {
 				b.WriteString(`\ `) // otherwise Ren'Py collapses the run
@@ -441,6 +476,8 @@ func escapeStr(s string) string {
 			b.WriteString(`\f`)
 		case '\v':
 			b.WriteString(`\v`)
+		case 0:
+			b.WriteString(`\x00`)
 		default:
 			b.WriteRune(r)
 		}

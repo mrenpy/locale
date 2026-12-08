@@ -139,9 +139,51 @@ func TestEditorHasTheTokenPatternOfTheChecks(t *testing.T) {
 	for _, want := range []string{
 		"var TOKEN = /" + qa.TokenPattern + "/g;",
 		"var PERCENT = /" + qa.PercentPattern + "/g;",
+		"Ссылки нет в оригинале: ",
+		"c === ':'",
 	} {
 		if !strings.Contains(string(js), want) {
 			t.Errorf("app.js lacks a pattern of the checks:\n%s", want)
 		}
+	}
+}
+
+// Adding a {a=...} tag whose target is not in the source stays an error even
+// if a translator approves the line, and stops export.
+func TestAddedLinkTagIsAnErrorEvenWhenApproved(t *testing.T) {
+	a := newApp(t, nil)
+	bob := a.translator()
+	a.fetch(bob, "POST", "/Game/russian/2/save", url.Values{
+		"text":   {"{a=jump:secret}Эй… {i}Эмм{/i}…{/a}"},
+		"action": {"approve"},
+	})
+
+	errors := a.get("/Game/russian?status=errors")
+	if !strings.Contains(errors, "Ссылки нет в оригинале: {a=jump:secret}") {
+		t.Errorf("approved translation with added link is not in the errors tab")
+	}
+	resp, err := a.client.Get(a.url + "/Game/russian/export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if disp := resp.Header.Get("Content-Disposition"); disp != "" {
+		t.Errorf("export did not stop on added link tag: Content-Disposition=%q", disp)
+	}
+}
+
+// NUL bytes submitted to the editor are stripped before saving so they can
+// never break exported .rpy files.
+func TestEditorStripsNULBytes(t *testing.T) {
+	a := newApp(t, nil)
+	a.post("/Game/russian/2/save", url.Values{
+		"text":   {"Эй\x00… {i}Эмм{/i}…"},
+		"action": {"save"},
+	})
+	if got := a.text(2); got != "Эй… {i}Эмм{/i}…" {
+		t.Errorf("stored text kept NUL: %q", got)
+	}
+	if exported := a.get("/Game/russian/export"); strings.Contains(exported, "\x00") {
+		t.Errorf("export contained raw NUL byte")
 	}
 }

@@ -1,9 +1,11 @@
 package rpy
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -210,5 +212,145 @@ func TestSampleFiles(t *testing.T) {
 			t.Errorf("%s: round trip changed entries (%d vs %d)", f, len(first), len(second))
 		}
 		t.Logf("%s: %d entries", filepath.Base(f), len(first))
+	}
+}
+
+// A file full of blank lines must not allocate a slice of millions of strings.
+func TestParseManyNewlinesUsesBoundedMemory(t *testing.T) {
+	var buf bytes.Buffer
+	buf.Write(bytes.Repeat([]byte("\n"), 4<<20))
+	buf.WriteString("# game/script.rpy:1\ntranslate russian tail_1:\n\n    # e \"Hi.\"\n    e \"Привет.\"\n")
+	data := buf.Bytes()
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := Parse("newlines.rpy", data)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Target != "Привет." {
+		t.Fatalf("entries after newlines: %+v", got)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Errorf("Parse allocated %d bytes for 4 MB of newlines, want under 4 MB", allocated)
+	}
+}
+
+// Single-line triple-quoted literals parse cleanly; unclosed or multiline ones
+// are skipped without leaking trailing quotes into SayFlags or Speaker.
+func TestTripleQuotedStrings(t *testing.T) {
+	src := `# game/script.rpy:10
+translate russian tq_dialog:
+
+    # e """Hello "world"!""" with vpunch
+    e """Привет "мир"!""" with vpunch
+
+# game/script.rpy:11
+translate russian tq_single:
+
+    # e '''It\'s fine'''
+    e '''Всё \'ок\''''
+
+# game/script.rpy:12
+translate russian tq_narrator:
+
+    # """Narration."""
+    """Повествование."""
+
+# game/script.rpy:13
+translate russian tq_escaped:
+
+    # e """a \"\"\" b \\"""
+    e """а \"\"\" б \\"""
+
+# game/script.rpy:14
+translate russian tq_multiline_tr:
+
+    # e "One line."
+    e """Первая
+    вторая"""
+
+# game/script.rpy:15
+translate russian tq_multiline_both:
+
+    # e """Original
+    # second"""
+    e """Перевод
+    вторая"""
+
+translate russian strings:
+
+    # screens.rpy:1
+    old """Start "game\"""" # note
+    new """Начать "игру\"""" # note
+
+    # screens.rpy:2
+    old '''Quit'''
+    new '''Выход'''
+
+    # screens.rpy:3
+    old "Broken new"
+    new """unclosed
+    second"""
+
+    # screens.rpy:4
+    old """unclosed old
+    second"""
+    new "ignored"
+`
+	got, err := Parse("triple.rpy", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Entry{
+		{Kind: KindDialog, Lang: "russian", RenpyID: "tq_dialog", Source: `Hello "world"!`, Target: `Привет "мир"!`, Speaker: "e", SayFlags: "with vpunch", SourceRef: "game/script.rpy:10", Seq: 0, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "tq_single", Source: `It's fine`, Target: `Всё 'ок'`, Speaker: "e", SourceRef: "game/script.rpy:11", Seq: 1, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "tq_narrator", Source: "Narration.", Target: "Повествование.", SourceRef: "game/script.rpy:12", Seq: 2, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "tq_escaped", Source: `a """ b \`, Target: `а """ б \`, Speaker: "e", SourceRef: "game/script.rpy:13", Seq: 3, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "tq_multiline_tr", Source: "One line.", Speaker: "e", SourceRef: "game/script.rpy:14", Seq: 4, HasTarget: false},
+		{Kind: KindStrings, Lang: "russian", Source: `Start "game"`, Target: `Начать "игру"`, SourceRef: "screens.rpy:1", Seq: 5, HasTarget: true},
+		{Kind: KindStrings, Lang: "russian", Source: "Quit", Target: "Выход", SourceRef: "screens.rpy:2", Seq: 6, HasTarget: true},
+		{Kind: KindStrings, Lang: "russian", Source: "Broken new", SourceRef: "screens.rpy:3", Seq: 7, HasTarget: false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries, want %d\n%+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("entry %d:\n got %+v\nwant %+v", i, got[i], want[i])
+		}
+	}
+	// exported output must round-trip cleanly with valid Ren'Py syntax
+	out := Export(got, "russian")
+	again, err := Parse("export.rpy", []byte(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != len(want) {
+		t.Fatalf("round trip: got %d entries, want %d\n%s", len(again), len(want), out)
+	}
+	for i, e := range again {
+		if strings.Contains(e.SayFlags, `"`) || strings.Contains(e.Speaker, `""`) {
+			t.Errorf("entry %d leaked quotes into metadata: speaker=%q flags=%q", i, e.Speaker, e.SayFlags)
+		}
+	}
+}
+
+// Python and Ren'Py reject source files containing raw NUL bytes.
+func TestExportNeverEmitsRawNUL(t *testing.T) {
+	if got := escapeSay("a\x00b"); strings.Contains(got, "\x00") || got != "ab" {
+		t.Errorf("escapeSay with NUL: %q", got)
+	}
+	if got := escapeStr("a\x00b"); strings.Contains(got, "\x00") {
+		t.Errorf("escapeStr emitted raw NUL: %q", got)
+	}
+	out := Export([]Entry{
+		{Kind: KindDialog, Lang: "russian", RenpyID: "d_1", Source: "Hi\x00.", Target: "При\x00вет.", Speaker: "e", HasTarget: true},
+		{Kind: KindStrings, Lang: "russian", Source: "Key\x001", Target: "Знач\x001", HasTarget: true},
+	}, "russian")
+	if strings.Contains(out, "\x00") {
+		t.Errorf("Export emitted raw NUL byte:\n%q", out)
 	}
 }

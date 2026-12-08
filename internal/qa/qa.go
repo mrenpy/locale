@@ -17,7 +17,7 @@ import (
 // Version names the rule set. The verdict for each translation is stored in
 // the database; when Version differs from the one stored there, the server
 // checks everything again on start.
-const Version = "2"
+const Version = "3"
 
 // Severity says how much an issue matters.
 type Severity int
@@ -140,11 +140,33 @@ func tagName(tok string) (name string, closing bool) {
 	return name, closing
 }
 
-// varName returns what an interpolation refers to: "name" for [name!t].
+// isLinkTag reports whether tok is an opening {a} or {a=...} text tag.
+// Ren'Py runs the target on click — a URL, jump, call or screen action —
+// so a translation must not introduce one the source does not carry.
+func isLinkTag(tok string) bool {
+	name, closing := tagName(tok)
+	return !closing && name == "a"
+}
+
+// varName returns what an interpolation refers to: "name" for [name!t] and
+// "score" for [score:04d]. Colons inside nested brackets such as [items[1:3]]
+// belong to the expression, not a format specifier.
 func varName(tok string) string {
 	name := tok[1 : len(tok)-1]
-	if i := strings.Index(name, "!"); i >= 0 {
-		name = name[:i]
+	depth := 0
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case '!', ':':
+			if depth == 0 {
+				return strings.TrimSpace(name[:i])
+			}
+		}
 	}
 	return strings.TrimSpace(name)
 }
@@ -217,6 +239,20 @@ func Check(source, target string, say bool) []Issue {
 		sort.Strings(unknown)
 		add(Error, "unknown_var", "Переменной нет в оригинале: %s. Игра остановится с ошибкой; если это просто текст в скобках, удвойте открывающую: [[", strings.Join(unknown, " "))
 	}
+	foreignLinks := map[string]bool{}
+	for tok := range dst.tags {
+		if isLinkTag(tok) && src.tags[tok] == 0 {
+			foreignLinks[tok] = true
+		}
+	}
+	if len(foreignLinks) > 0 {
+		var list []string
+		for tok := range foreignLinks {
+			list = append(list, tok)
+		}
+		sort.Strings(list)
+		add(Error, "unknown_link", "Ссылки нет в оригинале: %s. Тег {a=…} открывает адрес или запускает действие в игре — добавлять его в перевод нельзя", strings.Join(list, " "))
+	}
 	var open, closed []string
 	for name, bal := range dst.balance {
 		switch {
@@ -250,7 +286,12 @@ func Check(source, target string, say bool) []Issue {
 		sort.Strings(missing)
 		add(Warning, "missing", "В переводе не хватает: %s", strings.Join(missing, " "))
 	}
-	extra := lacking(dst.tags, src.tags)
+	var extra []string
+	for _, tok := range lacking(dst.tags, src.tags) {
+		if !foreignLinks[tok] { // or it is an error, above
+			extra = append(extra, tok)
+		}
+	}
 	for _, tok := range lacking(dst.printf, src.printf) {
 		if !foreign[tok] { // or it is an error, above
 			extra = append(extra, tok)

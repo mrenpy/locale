@@ -681,6 +681,60 @@ func TestDatabaseOfTheReleaseBeforeThePercentRulesIsCheckedAgain(t *testing.T) {
 	}
 }
 
+// A database written under rules "2" is checked again on start under rules "3":
+// an added {a=...} link tag becomes an error, while a format specifier on a
+// variable ([score:04d] -> [score]) stops being one.
+func TestDatabaseOfVersion2IsCheckedAgainForLinksAndFormats(t *testing.T) {
+	const tl = `# game/script.rpy:10
+translate russian link_1:
+
+    # e "Hello."
+    e "{a=jump:secret}Привет{/a}."
+
+# game/script.rpy:11
+translate russian fmt_1:
+
+    # e "Score: [score:04d]"
+    e "Счёт: [score]"
+`
+	path := filepath.Join(t.TempDir(), "v2.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := d.CreateProject("Game")
+	importTL(t, d, pid, tl, false)
+	// simulate the verdicts rules "2" would have stored
+	if _, err := d.Exec(`UPDATE translations SET qa = 1 WHERE string_id = (SELECT id FROM strings WHERE renpy_id = 'link_1');
+		UPDATE translations SET qa = 2 WHERE string_id = (SELECT id FROM strings WHERE renpy_id = 'fmt_1');
+		UPDATE meta SET value = '2' WHERE key = 'qa_version'`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	d, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for renpyID, want := range map[string]int{"link_1": 2, "fmt_1": 0} {
+		var verdict int
+		if err := d.QueryRow(`SELECT t.qa FROM translations t JOIN strings s ON s.id = t.string_id WHERE s.renpy_id = ?`, renpyID).Scan(&verdict); err != nil {
+			t.Fatal(err)
+		}
+		if verdict != want {
+			t.Errorf("%s: verdict %d after upgrade from v2, want %d", renpyID, verdict, want)
+		}
+	}
+	var ver string
+	if err := d.QueryRow(`SELECT value FROM meta WHERE key = 'qa_version'`).Scan(&ver); err != nil {
+		t.Fatal(err)
+	}
+	if ver != "3" {
+		t.Errorf("qa_version = %q, want \"3\"", ver)
+	}
+}
+
 func TestLikeness(t *testing.T) {
 	cases := []struct {
 		a, b     string

@@ -165,3 +165,27 @@ func TestTranslatorImportsTranslationsOnly(t *testing.T) {
 		t.Errorf("an admin's import: speaker %q, before %q", speaker, pre)
 	}
 }
+
+// Individual .rpy files are capped before reading into memory, and a
+// translator's import request has a tighter total body cap than an admin's.
+func TestImportLimitsForTranslatorsAndRPYFiles(t *testing.T) {
+	a := newApp(t, nil)
+	bob := a.translator()
+
+	// a single .rpy file above 16 MB is rejected before parsing — both on
+	// plain upload and inside a tl folder
+	oversizedRPY := sampleTL + strings.Repeat("\n", 16<<20)
+	if _, msg := a.uploadWith(bob, "/Game/import", nil, map[string]string{"huge.rpy": oversizedRPY}); !strings.Contains(msg, "больше 16 МБ") {
+		t.Errorf("oversized .rpy file: %q", msg)
+	}
+	if msg := a.importFolder(bob, map[string]string{"tl/russian/huge.rpy": oversizedRPY}); !strings.Contains(msg, "больше 16 МБ") {
+		t.Errorf("oversized .rpy in folder: %q", msg)
+	}
+
+	// a translator's total import body is capped at 32 MB (not 256 MB)
+	half := strings.Repeat("x", 17<<20)
+	msg := a.importFolder(bob, map[string]string{"tl/russian/a.png": half, "tl/russian/b.png": half})
+	if !strings.Contains(msg, "максимум 32 МБ за раз") {
+		t.Errorf("translator 34 MB import: %q", msg)
+	}
+}
