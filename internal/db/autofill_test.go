@@ -240,3 +240,95 @@ func TestAutoFillLeavesDoubtAlone(t *testing.T) {
 		t.Errorf("an obsolete string was filled: %+v", res)
 	}
 }
+
+// AutoFill fills repeated lines of dialogue and interface strings consistently
+// while leaving any ambiguous (3-way or 2-way) dialogue line untouched.
+func TestAutoFillRepeatedAndThreeWayAmbiguous(t *testing.T) {
+	d := open(t)
+	ann, _ := d.CreateUser("ann", "x", "admin")
+	donor, _ := d.CreateProject("Donor")
+	pid, _ := d.CreateProject("Target")
+
+	importTL(t, d, donor, `translate russian strings:
+
+    old "Save"
+    new "Сохранить"
+
+    old "Load"
+    new "Загрузить"
+`, false)
+
+	importTL(t, d, pid, `# game/script.rpy:1
+translate russian d_ok1:
+
+    # "Sylvie" "Wait."
+    "Sylvie" "Подожди."
+
+# game/script.rpy:2
+translate russian d_ok2:
+
+    # "Sylvie" "Wait."
+    "Sylvie" ""
+
+# game/script.rpy:3
+translate russian d_ok3:
+
+    # "Other" "Wait."
+    "Other" ""
+
+# game/script.rpy:4
+translate russian d_amb1:
+
+    # e "Yes."
+    e "Да."
+
+# game/script.rpy:5
+translate russian d_amb2:
+
+    # e happy "Yes."
+    e happy "Ага."
+
+# game/script.rpy:6
+translate russian d_amb3:
+
+    # e sad "Yes."
+    e sad "Конечно."
+
+# game/script.rpy:7
+translate russian d_amb4:
+
+    # e "Yes."
+    e ""
+
+translate russian strings:
+
+    old "Save"
+    new ""
+
+    old "Unknown"
+    new ""
+`, false)
+
+	res, err := d.AutoFill(pid, "russian", ann)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Memory != 2 || res.Symbols != 0 {
+		t.Fatalf("autofill result: %+v, want Memory=2 Symbols=0", res)
+	}
+	trByID := func(rid string) string {
+		var text string
+		d.QueryRow(`SELECT COALESCE(t.text,'') FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = 'russian'
+			WHERE s.project_id = ? AND s.renpy_id = ?`, pid, rid).Scan(&text)
+		return text
+	}
+	if got := trByID("d_ok2"); got != "Подожди." {
+		t.Errorf("quoted speaker match: %q, want Подожди.", got)
+	}
+	if got := trByID("d_ok3"); got != "" {
+		t.Errorf("different quoted speaker filled: %q", got)
+	}
+	if got := trByID("d_amb4"); got != "" {
+		t.Errorf("three-way ambiguous dialogue filled: %q", got)
+	}
+}

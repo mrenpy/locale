@@ -654,3 +654,123 @@ func TestFileRunRequests(t *testing.T) {
 		t.Errorf("left out twice: skipped=%d pending=%v", skipped, run.pending)
 	}
 }
+
+// When accumulated Done batches overflow the token budget, old batches are
+// dropped in a chunk (at least a quarter of the Done room) so subsequent
+// requests share a stable prefix cache instead of shifting every step.
+func TestFileRunDropsDoneInChunksForPrefixCache(t *testing.T) {
+	run := &fileRun{pos: map[int]int{}, ids: map[int]int64{}, current: map[int]string{}, tries: map[int]int{}}
+	for i := 0; i < 20; i++ {
+		l := llm.FileLine{N: i + 1, Text: "Line"}
+		run.pos[l.N] = i
+		run.lines = append(run.lines, l)
+		run.pending = append(run.pending, l.N)
+	}
+	whole := 0
+	for _, l := range run.lines {
+		whole += lineCost(l.Text, l.Translation, l.Speaker)
+	}
+	// Each done batch has one short translation of cost lineCost("x","","") = 12.
+	// Room = 120 holds 10 batches. On the 11th batch (132 > 120), dropping a
+	// quarter of the window leaves <= 90 tokens (<= 7 batches), so the 12th and
+	// 13th batches keep the exact same oldest batch prefix without eviction.
+	batchCost1 := lineCost("x", "", "")
+	budget := whole + 10*batchCost1
+	for i := 1; i <= 10; i++ {
+		req := run.request(1, budget)
+		run.settle(req, []llm.Translated{{N: i, Text: "x"}})
+	}
+	// 11th batch triggers overflow
+	req11 := run.request(1, budget)
+	if len(req11.Done) != 10 {
+		t.Fatalf("before overflow: got %d done batches, want 10", len(req11.Done))
+	}
+	run.settle(req11, []llm.Translated{{N: 11, Text: "x"}})
+
+	req12 := run.request(1, budget)
+	if len(req12.Done) > 8 {
+		t.Fatalf("after overflow: got %d done batches (dropped too few for prefix cache)", len(req12.Done))
+	}
+	prefixStart := req12.Done[0][0].N
+	run.settle(req12, []llm.Translated{{N: 12, Text: "x"}})
+
+	req13 := run.request(1, budget)
+	if len(req13.Done) != len(req12.Done)+1 || req13.Done[0][0].N != prefixStart {
+		t.Errorf("next request shifted prefix immediately: start %d -> %d (len %d -> %d)",
+			prefixStart, req13.Done[0][0].N, len(req12.Done), len(req13.Done))
+	}
+}
+
+// Background file translation jobs leave slots reserved for interactive editor
+// suggestions, and stringSuggest waits briefly for a free slot instead of
+// failing immediately.
+func TestSuggestHasPriorityOverBackgroundFileJobs(t *testing.T) {
+	started := make(chan struct{}, 8)
+	release := make(chan struct{})
+	defer close(release)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(raw), "Now translate these lines:") {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			io.WriteString(w, answer("stop", `{"lines":[{"n":2,"text":"RU:ok"}]}`))
+			return
+		}
+		io.WriteString(w, answer("stop", `{"variants":[{"text":"Эй… {i}Эмм{/i}…","note":""}]}`))
+	}))
+	defer srv.Close()
+
+	a := newApp(t, llm.NewOpenAICompatible(srv.URL, "", "m"))
+	a.quick(5)
+	// add 3 more languages so we can run 4 concurrent file translation jobs
+	for _, lang := range []string{"german", "french", "spanish"} {
+		a.post("/Game/languages", url.Values{"code": {lang}})
+	}
+	for _, lang := range []string{"russian", "german", "french", "spanish"} {
+		code, _, _ := a.fetch(a.client, "POST", "/Game/"+lang+"/translate", url.Values{"file": {"script.rpy"}})
+		if code != http.StatusSeeOther {
+			t.Fatalf("start %s: HTTP %d", lang, code)
+		}
+	}
+	// wait until at least 2 background jobs are inside the model call
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background jobs did not start")
+		}
+	}
+	// give any excess jobs a moment to occupy slots if uncapped
+	time.Sleep(50 * time.Millisecond)
+
+	// interactive editor suggestion must succeed despite 4 running file jobs
+	block := a.post("/Game/russian/2/suggest", nil)
+	if !strings.Contains(block, "Эй… {i}Эмм{/i}…") {
+		t.Errorf("interactive suggest was starved by background file jobs:\n%s", block)
+	}
+
+	// stop background jobs before testing the brief wait when all 4 slots are busy
+	for _, lang := range []string{"russian", "german", "french", "spanish"} {
+		a.post("/Game/"+lang+"/translate/stop", nil)
+	}
+	for i := 0; i < cap(a.srv.llmSlots); i++ {
+		a.srv.llmSlots <- struct{}{}
+	}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		<-a.srv.llmSlots
+	}()
+	block = a.post("/Game/russian/2/suggest", nil)
+	for i := 0; i < cap(a.srv.llmSlots)-1; i++ {
+		<-a.srv.llmSlots
+	}
+	if !strings.Contains(block, "Эй… {i}Эмм{/i}…") {
+		t.Errorf("suggest did not wait briefly for a slot to free:\n%s", block)
+	}
+}

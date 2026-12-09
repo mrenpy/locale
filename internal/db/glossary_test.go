@@ -172,3 +172,45 @@ translate russian r_4:
 		t.Errorf("a translation was emptied by a replace")
 	}
 }
+
+// FindReplace pre-filtering keeps case-insensitive Cyrillic, case-sensitive
+// and whole-word searches exact while skipping non-matching lines.
+func TestFindReplacePrefilter(t *testing.T) {
+	d := open(t)
+	pid, _ := d.CreateProject("Game")
+	uid, _ := d.CreateUser("ann", "x", "admin")
+	entries, _ := rpy.Parse("script.rpy", []byte(`# game/script.rpy:1
+translate russian p_1:
+
+    # e "One"
+    e "Ёжик и ёлка."
+
+# game/script.rpy:2
+translate russian p_2:
+
+    # e "Two"
+    e "Просто текст без совпадений."
+
+# game/script.rpy:3
+translate russian p_3:
+
+    # e "Three"
+    e "Встретил ЁЖИКА вчера."
+`))
+	if _, err := d.ImportEntries(pid, entries, false, uid); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := d.FindReplace(pid, "russian", ReplaceOptions{Find: "ёжик", Replace: "еж"})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("case-insensitive Cyrillic: %+v err=%v", hits, err)
+	}
+	hits, err = d.FindReplace(pid, "russian", ReplaceOptions{Find: "ёжик", Replace: "еж", MatchCase: true})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("case-sensitive mismatch: %+v err=%v", hits, err)
+	}
+	hits, err = d.FindReplace(pid, "russian", ReplaceOptions{Find: "Ёжик", Replace: "Еж", MatchCase: true, WholeWord: true})
+	if err != nil || len(hits) != 1 || hits[0].RenpyID != "p_1" || hits[0].After != "Еж и ёлка." {
+		t.Fatalf("case-sensitive whole word: %+v err=%v", hits, err)
+	}
+}

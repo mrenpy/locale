@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
@@ -40,8 +42,13 @@ func New(model, effort string, opts ...option.RequestOption) *Client {
 	default:
 		effort = DefaultEffort
 	}
+	// disable the SDK's own retry loop by default so it does not multiply with
+	// runFileJob's backoff; callers may still override it through opts
+	all := make([]option.RequestOption, 0, len(opts)+1)
+	all = append(all, option.WithMaxRetries(0))
+	all = append(all, opts...)
 	return &Client{
-		api:    anthropic.NewClient(opts...),
+		api:    anthropic.NewClient(all...),
 		model:  model,
 		effort: anthropic.BetaOutputConfigEffort(effort),
 	}
@@ -227,7 +234,11 @@ func classify(err error) error {
 	if tooLong(apierr.StatusCode, detail) {
 		return &Error{Kind: KindTooLong, Detail: detail}
 	}
-	return &Error{Kind: kindOfStatus(apierr.StatusCode), Detail: detail}
+	var retryAfter time.Duration
+	if apierr.StatusCode == http.StatusTooManyRequests && apierr.Response != nil {
+		retryAfter = parseRetryAfter(apierr.Response.Header.Get("Retry-After"), time.Now())
+	}
+	return &Error{Kind: kindOfStatus(apierr.StatusCode), Detail: detail, RetryAfter: retryAfter}
 }
 
 // kindOfStatus maps an HTTP error status to a failure kind.

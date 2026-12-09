@@ -96,7 +96,18 @@ func (d *DB) FindReplace(projectID int64, lang string, o ReplaceOptions) ([]Repl
 	}
 	f := Filter{Lang: lang, File: o.File}
 	from, args := f.from(projectID)
-	rows, err := d.stringRows(`SELECT `+stringCols+`, `+transCols+from+` AND t.text != '' ORDER BY `+stringOrder, args...)
+	extra := ` AND t.text != ''`
+	// SQL pre-filter drops non-matching translations before rune/offset work.
+	if !strings.ContainsRune(o.Find, 0) {
+		if o.MatchCase {
+			extra += ` AND instr(t.text, ?) > 0`
+			args = append(args, o.Find)
+		} else if low := strings.ToLower(o.Find); low == string(lowerRunes(o.Find)) {
+			extra += ` AND instr(ulower(t.text), ?) > 0`
+			args = append(args, low)
+		}
+	}
+	rows, err := d.stringRows(`SELECT `+stringCols+`, `+transCols+from+extra+` ORDER BY `+stringOrder, args...)
 	if err != nil {
 		return nil, err
 	}

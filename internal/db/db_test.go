@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -997,5 +998,44 @@ func TestMigrateCopyOfRealDB(t *testing.T) {
 	d.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users)
 	if users == 0 {
 		t.Error("the accounts went with the projects")
+	}
+}
+
+// Migration creates the indexes that keep user edit history, edit reverts and
+// per-user project lookups off full table scans.
+func TestMigrationCreatesUserHistoryAndMemberIndexes(t *testing.T) {
+	d := open(t)
+	for _, want := range []string{"idx_history_user", "idx_members_user"} {
+		var name string
+		if err := d.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, want).Scan(&name); err != nil {
+			t.Errorf("missing index %s: %v", want, err)
+		}
+	}
+
+	// a user with many edits is listed and reverted cleanly using the index
+	ann, _ := d.CreateUser("ann", "x", "admin")
+	bob, _ := d.CreateUser("bob", "x", "translator")
+	pid, _ := d.CreateProject("Big")
+	var src strings.Builder
+	for i := 1; i <= 120; i++ {
+		fmt.Fprintf(&src, "# game/script.rpy:%d\ntranslate russian line_%d:\n\n    # e \"Line %d.\"\n    e \"Строка %d.\"\n\n", i, i, i, i)
+	}
+	importTL(t, d, pid, src.String(), false)
+	rows, _, err := d.ListStrings(pid, Filter{Lang: "russian"}, 1, 200)
+	if err != nil || len(rows) != 120 {
+		t.Fatalf("list: len=%d err=%v", len(rows), err)
+	}
+	for _, r := range rows {
+		if err := d.SetTranslation(r.ID, "russian", "Порча "+r.RenpyID, "translated", bob, SourceEdit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edits, total, err := d.UserEdits(bob, "2000-01-01 00:00:00", 20)
+	if err != nil || total != 120 || len(edits) != 20 {
+		t.Fatalf("UserEdits: len=%d total=%d err=%v", len(edits), total, err)
+	}
+	reverted, left, err := d.RevertEdits(bob, "2000-01-01 00:00:00", ann)
+	if err != nil || reverted != 120 || left != 0 {
+		t.Fatalf("RevertEdits: reverted=%d left=%d err=%v", reverted, left, err)
 	}
 }

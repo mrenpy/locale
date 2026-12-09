@@ -3,6 +3,7 @@ package web
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -51,10 +52,12 @@ const (
 	contextLines = 3
 
 	// what a language model is shown around the line it translates
-	llmLinesBefore = 6
-	llmLinesAfter  = 3
-	llmTimeout     = 2 * time.Minute
-	llmConcurrent  = 4 // requests to the model running at once
+	llmLinesBefore    = 6
+	llmLinesAfter     = 3
+	llmTimeout        = 2 * time.Minute
+	llmConcurrent     = 4               // requests to the model running at once
+	fileLLMConcurrent = 2               // at most half of llmConcurrent for background file runs
+	suggestSlotWait   = 3 * time.Second // how long an editor suggestion waits for a busy slot
 
 	historyShown = 30 // versions of a translation listed in the editor
 
@@ -76,8 +79,10 @@ type Server struct {
 	dataDir string
 	version string // the release the program was built as, "dev" from source
 
-	llm      llm.Suggester // nil: machine suggestions are off
-	llmSlots chan struct{} // limits concurrent requests to the model
+	llm          llm.Suggester // nil: machine suggestions are off
+	llmSlots     chan struct{} // limits concurrent requests to the model
+	fileLLMSlots chan struct{} // caps background file runs so editor suggestions keep room
+	suggestWait  time.Duration // brief wait for a slot in stringSuggest
 
 	backupDir  string
 	backupKeep int // days of copies to keep (db.Backup); 0: automatic copies are off
@@ -185,8 +190,10 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	s := &Server{
 		db: database, tmpls: tmpls, dataDir: dataDir,
 		llm: suggester, llmSlots: make(chan struct{}, llmConcurrent),
-		backupDir: filepath.Join(dataDir, "backups"),
-		hashSlots: make(chan struct{}, hashSlotCount()), hashWait: hashWait,
+		fileLLMSlots: make(chan struct{}, fileLLMConcurrent),
+		suggestWait:  suggestSlotWait,
+		backupDir:    filepath.Join(dataDir, "backups"),
+		hashSlots:    make(chan struct{}, hashSlotCount()), hashWait: hashWait,
 		healthWait:  healthWait,
 		stop:        make(chan struct{}),
 		stopCtx:     stopCtx,
@@ -957,6 +964,11 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	ids := make([]int64, len(projects))
+	for i, p := range projects {
+		ids[i] = p.ID
+	}
+	langProgress, totals, _ := s.db.AllLanguageProgress(ids)
 	type card struct {
 		db.Project
 		Strings int
@@ -964,8 +976,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	}
 	cards := make([]card, 0, len(projects))
 	for _, p := range projects {
-		langs, total, _ := s.db.LanguageProgress(p.ID)
-		cards = append(cards, card{p, total, langs})
+		cards = append(cards, card{p, totals[p.ID], langProgress[p.ID]})
 	}
 	s.page(w, r, "projects", map[string]any{"Title": "Проекты", "Projects": cards, "Section": "projects"})
 }
@@ -1099,37 +1110,88 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	files, stats, _ := s.db.FileStats(p.ID, f.Lang)
-	langProgress, _, _ := s.db.LanguageProgress(p.ID)
+	w.Header().Add("Vary", "HX-Target")
+	listOnly := r.Header.Get("HX-Target") == "list"
 
-	// counts on the status tabs follow the file filter
-	scope := stats
 	type fileItem struct {
 		db.FileProgress
 		URL string
 		Cur bool
 	}
-	var gameFiles, engineFiles []fileItem
-	var engine db.Progress // Ren'Py's built-in files, shown as one folded group
-	engineOpen := false
-	for _, fp := range files {
-		if fp.File == "" {
-			continue // strings without a location cannot be filtered by file
+	var (
+		stats       db.Progress
+		scope       db.Progress
+		gameFiles   []fileItem
+		engineFiles []fileItem
+		engine      db.Progress // Ren'Py's built-in files, shown as one folded group
+		engineOpen  bool
+		langTabs    []link
+		startURL    string
+		chars       map[string]db.Character
+		speakerCnt  int
+		named       int
+	)
+	if listOnly {
+		// live search only replaces #list: skip file list, all-language progress,
+		// full-table speaker scan, members and sidebar queries
+		scope, _ = s.db.ScopeProgress(p.ID, f.Lang, f.File)
+		stats = scope
+		if stats.Total == 0 && (f.File != "" || total > 0) {
+			stats.Total = 1 // keep status tabs and "Ничего не найдено" visible
 		}
-		ff := f
-		ff.File = fp.File
-		it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File}
-		if it.Cur {
-			scope = fp.Progress
+		chars, _ = s.db.Characters(p.ID)
+	} else {
+		files, st, _ := s.db.FileStats(p.ID, f.Lang)
+		stats = st
+		langProgress, _, _ := s.db.LanguageProgress(p.ID)
+
+		// counts on the status tabs follow the file filter
+		scope = stats
+		for _, fp := range files {
+			if fp.File == "" {
+				continue // strings without a location cannot be filtered by file
+			}
+			ff := f
+			ff.File = fp.File
+			it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File}
+			if it.Cur {
+				scope = fp.Progress
+			}
+			if fp.Engine {
+				engineFiles = append(engineFiles, it)
+				engine.Total += fp.Total
+				engine.Translated += fp.Translated
+				engine.Approved += fp.Approved
+				engineOpen = engineOpen || it.Cur
+			} else {
+				gameFiles = append(gameFiles, it)
+			}
 		}
-		if fp.Engine {
-			engineFiles = append(engineFiles, it)
-			engine.Total += fp.Total
-			engine.Translated += fp.Translated
-			engine.Approved += fp.Approved
-			engineOpen = engineOpen || it.Cur
-		} else {
-			gameFiles = append(gameFiles, it)
+
+		langTabs = make([]link, 0, len(langProgress))
+		for _, lp := range langProgress {
+			lf := f
+			lf.Lang = lp.Lang
+			langTabs = append(langTabs, link{Label: lp.Lang, URL: projectURL(p.Slug, lf, 1), Cur: lp.Lang == f.Lang, Pct: lp.Ready()})
+		}
+
+		// "Start translating": the first untranslated string within the file filter
+		uf := db.Filter{Lang: f.Lang, Status: "untranslated", File: f.File}
+		if f.Lang != "" {
+			if num, _ := s.db.FirstMatch(p.ID, uf); num != 0 {
+				startURL = stringURL(p.Slug, num, uf)
+			}
+		}
+
+		// the "Context" box and row speaker labels share one Speakers lookup
+		speakers, _ := s.db.Speakers(p.ID)
+		speakerCnt = len(speakers)
+		chars = make(map[string]db.Character, len(speakers))
+		for _, sp := range speakers {
+			chars[sp.Code] = sp.Character
+			if sp.Name != "" {
+				named++
+			}
 		}
 	}
 	allFiles := f
@@ -1162,33 +1224,6 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		sf.Status = statusTabs[i].Value
 		statusTabs[i].URL = projectURL(p.Slug, sf, 1)
 		statusTabs[i].Cur = f.Status == statusTabs[i].Value
-	}
-
-	langTabs := make([]link, 0, len(langProgress))
-	for _, lp := range langProgress {
-		lf := f
-		lf.Lang = lp.Lang
-		langTabs = append(langTabs, link{Label: lp.Lang, URL: projectURL(p.Slug, lf, 1), Cur: lp.Lang == f.Lang, Pct: lp.Ready()})
-	}
-
-	// "Start translating": the first untranslated string within the file filter
-	startURL := ""
-	uf := db.Filter{Lang: f.Lang, Status: "untranslated", File: f.File}
-	if f.Lang != "" {
-		if num, _ := s.db.FirstMatch(p.ID, uf); num != 0 {
-			startURL = stringURL(p.Slug, num, uf)
-		}
-	}
-
-	// the "Context" box and row speaker labels share one Speakers lookup
-	speakers, _ := s.db.Speakers(p.ID)
-	chars := make(map[string]db.Character, len(speakers))
-	named := 0
-	for _, sp := range speakers {
-		chars[sp.Code] = sp.Character
-		if sp.Name != "" {
-			named++
-		}
 	}
 	// A list that has been narrowed down — a tab of translations, or a search —
 	// can be acted on a page at a time: every row with a translation gets a
@@ -1240,6 +1275,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"Title":       p.Name,
 		"Section":     "projects",
+		"IsAdmin":     admin,
 		"Project":     p,
 		"F":           f,
 		"Filtered":    f.Status != "" || f.Q != "" || f.File != "",
@@ -1289,25 +1325,42 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 			return ""
 		}(),
-		"Speakers": len(speakers),
-		"Named":    named,
-		// the model's run over a file of this language, if there is or was one
-		"Job": s.jobView(p, f.Lang, s.isAdmin(u)),
-		// files that go into the game with the translation: all of them, and
-		// those the full archive of this language would hold
-		"AttachURL": attachURL(p.Slug, f.Lang),
 	}
+	if listOnly {
+		if f.Status == db.StatusErrors && problems > 0 {
+			if attached, err := s.db.Attachments(p.ID); err == nil {
+				data["Attached"] = len(attachmentsFor(attached, f.Lang))
+			}
+		}
+		var buf bytes.Buffer
+		if err := s.tmpls["project"].ExecuteTemplate(&buf, "list", data); err != nil {
+			log.Printf("render list: %v", err)
+			http.Error(w, "template error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(buf.Bytes())
+		return
+	}
+	data["Speakers"] = speakerCnt
+	data["Named"] = named
+	// the model's run over a file of this language, if there is or was one
+	data["Job"] = s.jobView(p, f.Lang, admin)
+	// files that go into the game with the translation: all of them, and
+	// those the full archive of this language would hold
+	data["AttachURL"] = attachURL(p.Slug, f.Lang)
 	if attached, err := s.db.Attachments(p.ID); err == nil {
 		data["Attachments"] = len(attached)
 		data["Attached"] = len(attachmentsFor(attached, f.Lang))
 	}
-	if s.isAdmin(u) && s.llm != nil && f.Lang != "" {
+	if admin && s.llm != nil && f.Lang != "" {
 		// giving a file to the model
 		data["TranslateURL"] = toolURL(p.Slug, f.Lang, "translate")
 		data["Model"] = s.llm.Describe()
 		data["BatchLines"] = s.batchLines
 	}
-	if s.isAdmin(u) {
+	if admin {
 		members, _ := s.db.ListMembers(p.ID)
 		translators, _ := s.db.ListTranslators()
 		memberIDs := map[int64]bool{}
@@ -1389,7 +1442,7 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	langs := map[string]bool{}         // languages the imported files translate into
 	had, _ := s.db.ListLanguages(p.ID) // an admin's import adds those it brings
 	take := func(name string, entries []rpy.Entry) {
-		if problem := reservedLanguage(name, entries); problem != "" {
+		if problem := badImportLanguage(name, entries); problem != "" {
 			problems = append(problems, problem)
 			return
 		}
@@ -1795,12 +1848,18 @@ func readTL(fh *multipart.FileHeader) (entries []rpy.Entry, problem string) {
 	return entries, ""
 }
 
-// reservedLanguage says what is wrong with a file translating into a language
-// whose name is taken by a page of the project: /Game/context has to stay the
-// context page.
-func reservedLanguage(filename string, entries []rpy.Entry) string {
+// badImportLanguage checks the language codes named in a translation file:
+// None belongs to the game itself, codes must match Ren'Py's folder naming
+// (reLangCode), and names taken by a page of the project (such as /Game/context)
+// cannot be used as languages.
+func badImportLanguage(filename string, entries []rpy.Entry) string {
 	for _, e := range entries {
-		if db.ReservedLanguages[strings.ToLower(e.Lang)] {
+		switch {
+		case strings.EqualFold(e.Lang, "None"):
+			return filename + " — язык «" + e.Lang + "» принадлежит самой игре, а не переводу"
+		case !reLangCode.MatchString(e.Lang):
+			return filename + " — «" + e.Lang + "» не похоже на имя языка (латинские буквы, цифры и _, до 32 символов)"
+		case db.ReservedLanguages[strings.ToLower(e.Lang)]:
 			return filename + " — язык «" + e.Lang + "» назвать так нельзя: это слово занято адресом страницы проекта"
 		}
 	}
@@ -1925,9 +1984,15 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// In script order; byFile sorts them into the files Ren'Py would use.
-	entries := make([]rpy.Entry, 0, len(rows))
-	byFile := map[string][]rpy.Entry{}
+	format := r.URL.Query().Get("format")
+	packedArchive := format == "zip" || format == "full"
+	var entries []rpy.Entry
+	var byFile map[string][]rpy.Entry
+	if packedArchive {
+		byFile = map[string][]rpy.Entry{}
+	} else {
+		entries = make([]rpy.Entry, 0, len(rows))
+	}
 	for _, row := range rows {
 		// A string without a translation goes out with its original text, as
 		// Ren'Py itself fills its templates. Leaving it out would do for a
@@ -1951,12 +2016,14 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 			SourceRef: row.SourceRef,
 			Seq:       row.Seq,
 		}
-		entries = append(entries, e)
-		file := rpy.TLPath(row.RefFile, row.RefRank == 1)
-		byFile[file] = append(byFile[file], e)
+		if packedArchive {
+			file := rpy.TLPath(row.RefFile, row.RefRank == 1)
+			byFile[file] = append(byFile[file], e)
+		} else {
+			entries = append(entries, e)
+		}
 	}
 
-	format := r.URL.Query().Get("format")
 	if format == "full" {
 		// the translation with the files that go into the game along with it
 		// (see attach.go), laid out from the folder that holds game/
@@ -1985,19 +2052,23 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	if format != "zip" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rpy.FileName(p.Name, lang)))
-		_, _ = io.WriteString(w, rpy.Export(entries, lang))
+		bw := bufio.NewWriterSize(w, 32<<10)
+		if err := rpy.WriteExport(bw, entries, lang); err != nil {
+			log.Printf("export %s (%s): %v", p.Slug, lang, err)
+			return
+		}
+		if err := bw.Flush(); err != nil {
+			log.Printf("export %s (%s): %v", p.Slug, lang, err)
+		}
 		return
 	}
 
-	archive, err := tlArchive(byFile, lang)
-	if err != nil {
-		s.fail(w, r, http.StatusInternalServerError, err.Error())
-		return
-	}
 	name := strings.TrimSuffix(rpy.FileName(p.Name, lang), ".rpy") + "_tl.zip"
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
-	_, _ = w.Write(archive)
+	if err := writeTLArchive(w, byFile, lang); err != nil {
+		log.Printf("export %s (%s): %v", p.Slug, lang, err)
+	}
 }
 
 // exportLinks are the ways to download a language: as an archive laid out
@@ -2019,25 +2090,21 @@ func exportLinks(slug, lang, force string) map[string]string {
 	return map[string]string{"Zip": zip, "File": file, "Full": withQuery(base, v)}
 }
 
-// tlArchive packs translations the way game/tl/ holds them: a folder named
-// after the language with one .rpy per source file of the game, and
-// common.rpy for the engine's own strings. Unpacked into game/tl/ over what
-// is there, it replaces those files one for one and touches nothing else —
-// which a single combined file cannot do: next to the old files it would
+// writeTLArchive streams translations packed the way game/tl/ holds them: a
+// folder named after the language with one .rpy per source file of the game,
+// and common.rpy for the engine's own strings. Unpacked into game/tl/ over
+// what is there, it replaces those files one for one and touches nothing else
+// — which a single combined file cannot do: next to the old files it would
 // give Ren'Py two translations of every line.
 //
 // Each file has its dialogue first, then one strings block, as Ren'Py
 // writes them.
-func tlArchive(byFile map[string][]rpy.Entry, lang string) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+func writeTLArchive(w io.Writer, byFile map[string][]rpy.Entry, lang string) error {
+	zw := zip.NewWriter(w)
 	if err := writeTL(zw, lang+"/", byFile, lang, time.Now()); err != nil {
-		return nil, err
+		return err
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return zw.Close()
 }
 
 // writeTL writes the translation files of a language into an archive, each
@@ -2057,7 +2124,7 @@ func writeTL(zw *zip.Writer, dir string, byFile map[string][]rpy.Entry, lang str
 		if err != nil {
 			return err
 		}
-		if _, err := io.WriteString(f, rpy.Export(entries, lang)); err != nil {
+		if err := rpy.WriteExport(f, entries, lang); err != nil {
 			return err
 		}
 	}
@@ -2323,7 +2390,7 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		URL string
 	}
 	var earlier []similar
-	if !row.Obsolete {
+	if !row.Obsolete && (tr == nil || tr.Status != "approved") {
 		near, _ := s.db.SimilarObsolete(row, f.Lang, similarMinScore, 3)
 		for _, c := range near {
 			earlier = append(earlier, similar{c, stringURL(p.Slug, c.Num, db.Filter{Lang: f.Lang, Status: db.StatusObsolete})})
@@ -2459,8 +2526,21 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 	case s.llmSlots <- struct{}{}:
 		defer func() { <-s.llmSlots }()
 	default:
-		reply("Модель занята другими запросами. Попробуйте через несколько секунд.")
-		return
+		if s.suggestWait <= 0 {
+			reply("Модель занята другими запросами. Попробуйте через несколько секунд.")
+			return
+		}
+		t := time.NewTimer(s.suggestWait)
+		defer t.Stop()
+		select {
+		case s.llmSlots <- struct{}{}:
+			defer func() { <-s.llmSlots }()
+		case <-t.C:
+			reply("Модель занята другими запросами. Попробуйте через несколько секунд.")
+			return
+		case <-r.Context().Done():
+			return
+		}
 	}
 
 	// what the translator has typed so far, saved or not
@@ -2469,10 +2549,9 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 		reply(fmt.Sprintf("Набранный перевод длиннее %d КБ — модели его не отправить.", maxTranslation>>10))
 		return
 	}
-	if draft == "" {
-		if tr, err := s.db.TranslationFor(row.ID, f.Lang); err == nil {
-			draft = tr.Text
-		}
+	tr, _ := s.db.TranslationForRead(row.ID, f.Lang)
+	if draft == "" && tr != nil {
+		draft = tr.Text
 	}
 	req := llm.Request{
 		Lang:      f.Lang,
@@ -2500,7 +2579,7 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 	for _, t := range s.glossaryFor(p.ID, f.Lang, row.SourceText) {
 		req.Glossary = append(req.Glossary, llm.Term{Term: t.Term, Translation: t.Translation, Note: t.Note})
 	}
-	if !row.Obsolete {
+	if !row.Obsolete && (tr == nil || tr.Status != "approved") {
 		near, _ := s.db.SimilarObsolete(row, f.Lang, similarMinScore, 2)
 		for _, c := range near {
 			req.Earlier = append(req.Earlier, llm.Line{Speaker: c.Speaker, Text: c.SourceText, Translation: c.Text})
@@ -2598,6 +2677,8 @@ func suggestProblem(err error) string {
 		return "API отклонил запрос — возможно, в LLM_MODEL неверное имя модели или в LLM_BASE_URL неверный адрес. Подробности в журнале сервера."
 	case llm.KindUnavailable:
 		return "API перегружен или не отвечает. Попробуйте позже."
+	case llm.KindTooLong:
+		return "Запрос слишком длинный для окна этой модели."
 	case llm.KindNetwork:
 		return "Нет связи с API."
 	default:
@@ -3270,6 +3351,7 @@ func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	users, _ := s.db.ListUsers()
+	byUser, _ := s.db.AllUserProjects()
 	type row struct {
 		db.User
 		Projects  []db.Project
@@ -3278,7 +3360,7 @@ func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 	rows := make([]row, 0, len(users))
 	pending := 0
 	for _, u := range users {
-		projs, _ := s.db.UserProjects(u.ID)
+		projs := byUser[u.ID]
 		removed := ""
 		if at, err := time.Parse(time.DateTime, u.AppliedAt); err == nil && u.Role == "pending" {
 			removed = at.Add(pendingKept).Format(time.DateTime)

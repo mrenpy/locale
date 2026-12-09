@@ -153,3 +153,38 @@ func TestSyncRefusesAPartialSetCalledComplete(t *testing.T) {
 		t.Errorf("three files dropped: %+v", res)
 	}
 }
+
+// Even in a small project (2-6 files), a set marked complete that drops more
+// than half the files is refused instead of marking most of the game obsolete.
+func TestSyncRefusesSmallProjectPartialSetCalledComplete(t *testing.T) {
+	d := open(t)
+	pid, _ := d.CreateProject("Small")
+	var all string
+	for _, name := range []string{"a", "b", "c", "d"} {
+		all += fileTL("russian", "file_"+name+".rpy", name)
+	}
+	importTL(t, d, pid, all, false)
+
+	// one file of four (75% missing) with complete=true must be refused
+	one := parseTL(t, fileTL("fresh", "file_a.rpy", "a"))
+	res, err := d.SyncSources(pid, one, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Refused || len(res.Retired) != 3 || res.Obsoleted != 0 {
+		t.Errorf("1 of 4 complete sync: %+v, want Refused with 3 retired", res)
+	}
+	if n, _ := d.ObsoleteCount(pid, ""); n != 0 {
+		t.Errorf("strings marked obsolete by refused sync: %d", n)
+	}
+
+	// two of four (50% missing) is still allowed when retiring files
+	two := parseTL(t, fileTL("fresh", "file_a.rpy", "a")+fileTL("fresh", "file_b.rpy", "b"))
+	res, err = d.SyncSources(pid, two, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Refused || len(res.Retired) != 2 || res.Obsoleted != 2 {
+		t.Errorf("2 of 4 complete sync: %+v", res)
+	}
+}

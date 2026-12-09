@@ -40,6 +40,7 @@ const (
 	fileBarrenLimit   = 12              // answers without a single translation, in a row, before the run gives up
 	filePause         = time.Second     // between two requests of a run
 	fileJobKept       = 12 * time.Hour  // how long a finished run stays on the project page
+	fileMaxRetryAfter = 5 * time.Minute // cap on Retry-After honored during a file run
 )
 
 // How long a run waits before asking again when the service is busy or out
@@ -190,15 +191,24 @@ func (s *Server) newFileRun(p *db.Project, lang, file string) (*fileRun, error) 
 	return run, nil
 }
 
+func batchCost(b []llm.Translated) int {
+	cost := 0
+	for _, t := range b {
+		cost += lineCost(t.Text, "", "")
+	}
+	return cost
+}
+
 // request builds the next request: up to batch of the pending lines, and as
 // much around them as budget — in tokens, roughly — allows.
 //
 // A file that fits is shown whole and as it was when the run began, followed
-// by what the run has translated since, the oldest of it dropped if there is
-// no room. Requests built this way start alike, which is what prompt caches
-// go by. A file that does not fit is shown in part: the lines asked for and
-// those around them, more of the earlier than of the later, with the run's
-// translations already in place.
+// by what the run has translated since. When the accumulated history overflows
+// the remaining budget, old batches are dropped in a chunk (at least a quarter
+// of the history room) instead of one at a time, so subsequent requests share
+// a stable prefix cache. A file that does not fit is shown in part: the lines
+// asked for and those around them, more of the earlier than of the later, with
+// the run's translations already in place.
 func (r *fileRun) request(batch, budget int) llm.FileRequest {
 	req := r.base
 	req.Batch = r.pending[:min(batch, len(r.pending))]
@@ -209,19 +219,27 @@ func (r *fileRun) request(batch, budget int) llm.FileRequest {
 	}
 	if whole <= budget {
 		req.Lines = r.lines
-		room, from := budget-whole, len(r.done)
-		for from > 0 {
-			cost := 0
-			for _, t := range r.done[from-1] {
-				cost += lineCost(t.Text, "", "")
+		if len(r.done) > 0 {
+			room := budget - whole
+			total := 0
+			for _, b := range r.done {
+				total += batchCost(b)
 			}
-			if cost > room && from < len(r.done) { // the latest batch always goes along
-				break
+			if total > room && len(r.done) > 1 {
+				// drop enough oldest batches to free at least a quarter of room,
+				// always keeping the latest batch so continuity is preserved
+				target := room * 3 / 4
+				drop := 0
+				for drop < len(r.done)-1 && total > target {
+					total -= batchCost(r.done[drop])
+					drop++
+				}
+				if drop > 0 {
+					r.done = append([][]llm.Translated(nil), r.done[drop:]...)
+				}
 			}
-			room -= cost
-			from--
 		}
-		req.Done = r.done[from:]
+		req.Done = r.done
 		return req
 	}
 
@@ -307,9 +325,15 @@ func (r *fileRun) settle(req llm.FileRequest, got []llm.Translated) (skipped int
 	return skipped
 }
 
-// askModel sends one request, waiting for a free slot first: a run takes its
-// turn with the suggestions people ask for in the editor.
+// askModel sends one request, waiting for both a background file slot and a
+// general model slot first so interactive editor suggestions keep priority.
 func (s *Server) askModel(ctx context.Context, req llm.FileRequest) (*llm.FileResult, error) {
+	select {
+	case s.fileLLMSlots <- struct{}{}:
+		defer func() { <-s.fileLLMSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	select {
 	case s.llmSlots <- struct{}{}:
 		defer func() { <-s.llmSlots }()
@@ -403,6 +427,9 @@ func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
 				}
 				if busy < len(s.jobWaits) {
 					wait := s.jobWaits[busy]
+					if e != nil && e.RetryAfter > wait {
+						wait = min(e.RetryAfter, fileMaxRetryAfter)
+					}
 					busy++
 					setNote(fmt.Sprintf("%s Жду и пробую снова (попытка %d из %d).", fileProblem(err), busy, len(s.jobWaits)))
 					if !sleep(ctx, wait) {

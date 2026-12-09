@@ -209,7 +209,7 @@ func TestSuggestFailures(t *testing.T) {
 }
 
 func TestFromEnv(t *testing.T) {
-	all := []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "LOCALE_LLM",
+	all := []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "LOCALE_LLM",
 		"LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL", "LLM_EFFORT"}
 	cases := []struct {
 		name string
@@ -220,10 +220,15 @@ func TestFromEnv(t *testing.T) {
 		{"claude by its own key", map[string]string{"ANTHROPIC_API_KEY": "k"}, "anthropic, claude-opus-5-5"},
 		{"claude, other model", map[string]string{"ANTHROPIC_API_KEY": "k", "LLM_MODEL": "claude-sonnet-5-5", "LLM_EFFORT": "bogus"}, "anthropic, claude-sonnet-5-5"},
 		{"claude named, generic key", map[string]string{"LLM_PROVIDER": "Anthropic", "LLM_API_KEY": "k"}, "anthropic, claude-opus-5-5"},
+		{"claude with valid base url", map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://proxy.example.com"}, "anthropic, claude-opus-5-5"},
+		{"claude with bad scheme", map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "file:///etc/passwd"}, "error"},
+		{"claude with missing host", map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https:///v1"}, "error"},
 		{"preset", map[string]string{"LLM_PROVIDER": "deepseek", "LLM_API_KEY": "k", "LLM_MODEL": "some-model"}, "openai-compatible at api.deepseek.com, some-model"},
 		{"preset, own address", map[string]string{"LLM_PROVIDER": "openai", "LLM_MODEL": "m", "LLM_BASE_URL": "http://proxy.local:9000/v1/"}, "openai-compatible at proxy.local:9000, m"},
 		{"local, no key", map[string]string{"LLM_PROVIDER": "ollama", "LLM_MODEL": "m"}, "openai-compatible at localhost:11434, m"},
 		{"address alone", map[string]string{"LLM_BASE_URL": "https://llm.example.com/v1", "LLM_MODEL": "m"}, "openai-compatible at llm.example.com, m"},
+		{"bad base scheme", map[string]string{"LLM_BASE_URL": "ftp://llm.example.com/v1", "LLM_MODEL": "m"}, "error"},
+		{"bad base missing host", map[string]string{"LLM_BASE_URL": "https:///v1", "LLM_MODEL": "m"}, "error"},
 		{"another provider wins over a stray claude key", map[string]string{"ANTHROPIC_API_KEY": "k", "LLM_PROVIDER": "mistral", "LLM_MODEL": "m"}, "openai-compatible at api.mistral.ai, m"},
 		{"switched off", map[string]string{"ANTHROPIC_API_KEY": "k", "LLM_PROVIDER": "off"}, ""},
 		{"no model", map[string]string{"LLM_PROVIDER": "openai", "LLM_API_KEY": "k"}, "error"},
@@ -252,5 +257,28 @@ func TestFromEnv(t *testing.T) {
 	// an unknown effort falls back to the default
 	if c := New("", "bogus"); string(c.effort) != DefaultEffort {
 		t.Errorf("effort: %q", c.effort)
+	}
+}
+
+// New disables the Anthropic SDK's built-in retries so they do not multiply
+// with runFileJob's own retry backoff.
+func TestClaudeDisablesSDKRetriesByDefault(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"boom"}}`)
+	}))
+	defer srv.Close()
+
+	c := New("", "", option.WithBaseURL(srv.URL), option.WithAPIKey("test-key"))
+	_, err := c.Suggest(context.Background(), sampleRequest)
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindUnavailable {
+		t.Fatalf("got %v, want KindUnavailable", err)
+	}
+	if calls != 1 {
+		t.Errorf("SDK made %d requests on 500, want 1 (no built-in retries)", calls)
 	}
 }

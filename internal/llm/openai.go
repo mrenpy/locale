@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // OpenAICompatible asks any service that speaks the OpenAI chat-completions
@@ -28,10 +29,54 @@ type OpenAICompatible struct {
 	http  *http.Client
 }
 
+var errCrossHostRedirect = errors.New("cross-host redirect refused")
+
+// checkSameHostRedirect keeps API calls and bearer keys on the configured host:
+// cross-host redirects, cross-port redirects and HTTPS->HTTP downgrades are
+// refused.
+func checkSameHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("%w: scheme %q", errCrossHostRedirect, req.URL.Scheme)
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	orig := via[0].URL
+	if orig.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("%w: downgrade from https to %s", errCrossHostRedirect, req.URL.Scheme)
+	}
+	if !strings.EqualFold(orig.Hostname(), req.URL.Hostname()) {
+		return fmt.Errorf("%w: %s -> %s", errCrossHostRedirect, orig.Host, req.URL.Host)
+	}
+	origPort, nextPort := effectivePort(orig), effectivePort(req.URL)
+	if origPort != nextPort && !(orig.Scheme == "http" && origPort == "80" && req.URL.Scheme == "https" && nextPort == "443") {
+		return fmt.Errorf("%w: %s -> %s", errCrossHostRedirect, orig.Host, req.URL.Host)
+	}
+	return nil
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
 // NewOpenAICompatible returns a client for the API at base, e.g.
 // "https://api.deepseek.com/v1". key may be empty for local servers.
 func NewOpenAICompatible(base, key, model string) *OpenAICompatible {
-	return &OpenAICompatible{base: strings.TrimRight(base, "/"), key: key, model: model, http: &http.Client{}}
+	return &OpenAICompatible{
+		base:  strings.TrimRight(base, "/"),
+		key:   key,
+		model: model,
+		http:  &http.Client{CheckRedirect: checkSameHostRedirect},
+	}
 }
 
 func (c *OpenAICompatible) Describe() string {
@@ -79,17 +124,21 @@ func (c *OpenAICompatible) Suggest(ctx context.Context, req Request) (*Result, e
 		},
 		ResponseFormat: map[string]string{"type": "json_object"},
 	}
-	status, raw, err := c.post(ctx, body)
-	if err == nil && (status == 400 || status == 422) {
+	status, raw, retryAfter, err := c.post(ctx, body)
+	if err == nil && (status == 400 || status == 422) && !tooLong(status, errorMessage(raw)) {
 		// some services do not know response_format; the prompt asks for JSON anyway
 		body.ResponseFormat = nil
-		status, raw, err = c.post(ctx, body)
+		status, raw, retryAfter, err = c.post(ctx, body)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, &Error{Kind: kindOfStatus(status), Detail: fmt.Sprintf("HTTP %d: %s", status, errorMessage(raw))}
+		detail := fmt.Sprintf("HTTP %d: %s", status, errorMessage(raw))
+		if tooLong(status, detail) {
+			return nil, &Error{Kind: KindTooLong, Detail: detail}
+		}
+		return nil, &Error{Kind: kindOfStatus(status), Detail: detail, RetryAfter: retryAfter}
 	}
 
 	var resp chatResponse
@@ -134,11 +183,11 @@ func (c *OpenAICompatible) TranslateLines(ctx context.Context, req FileRequest) 
 		},
 		ResponseFormat: map[string]string{"type": "json_object"},
 	}
-	status, raw, err := c.post(ctx, body)
+	status, raw, retryAfter, err := c.post(ctx, body)
 	if err == nil && (status == 400 || status == 422) && !tooLong(status, errorMessage(raw)) {
 		// some services do not know response_format; the prompt asks for JSON anyway
 		body.ResponseFormat = nil
-		status, raw, err = c.post(ctx, body)
+		status, raw, retryAfter, err = c.post(ctx, body)
 	}
 	if err != nil {
 		return nil, err
@@ -148,7 +197,7 @@ func (c *OpenAICompatible) TranslateLines(ctx context.Context, req FileRequest) 
 		if tooLong(status, detail) {
 			return nil, &Error{Kind: KindTooLong, Detail: detail}
 		}
-		return nil, &Error{Kind: kindOfStatus(status), Detail: detail}
+		return nil, &Error{Kind: kindOfStatus(status), Detail: detail, RetryAfter: retryAfter}
 	}
 
 	var resp chatResponse
@@ -167,14 +216,14 @@ func (c *OpenAICompatible) TranslateLines(ctx context.Context, req FileRequest) 
 	return fileResult(messageText(choice.Message.Content), req, model, choice.FinishReason == "length")
 }
 
-func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []byte, error) {
+func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []byte, time.Duration, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, &Error{Kind: KindRequest, Detail: "bad LLM_BASE_URL: " + err.Error()}
+		return 0, nil, 0, &Error{Kind: KindRequest, Detail: "bad LLM_BASE_URL: " + err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.key != "" {
@@ -182,20 +231,26 @@ func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []b
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, transportError(err)
+		return 0, nil, 0, transportError(err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return 0, nil, transportError(err)
+		return 0, nil, 0, transportError(err)
 	}
-	return resp.StatusCode, raw, nil
+	var retryAfter time.Duration
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	}
+	return resp.StatusCode, raw, retryAfter, nil
 }
 
 // transportError says why no answer came at all. A request its caller gave
 // up on is not a failure of the service, and is passed on as it is.
 func transportError(err error) error {
 	switch {
+	case errors.Is(err, errCrossHostRedirect):
+		return &Error{Kind: KindRequest, Detail: err.Error()}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &Error{Kind: KindUnavailable, Detail: "timed out"}
 	case errors.Is(err, context.Canceled):

@@ -189,3 +189,37 @@ func TestImportLimitsForTranslatorsAndRPYFiles(t *testing.T) {
 		t.Errorf("translator 34 MB import: %q", msg)
 	}
 }
+
+// Single-file .rpy uploads reject Ren'Py's None language and invalid language
+// codes just like folder uploads do.
+func TestSingleFileImportRejectsNoneAndBadLang(t *testing.T) {
+	a := newApp(t, nil)
+
+	noneTL := "translate None strings:\n\n    old \"Back\"\n    new \"Назад\"\n"
+	_, msg := a.uploadWith(a.client, "/Game/import", nil, map[string]string{"none.rpy": noneTL})
+	if !strings.Contains(msg, "None") {
+		t.Errorf("None upload flash: %q", msg)
+	}
+	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, ",") != "russian" {
+		t.Errorf("None language was added: %v", langs)
+	}
+
+	badLangTL := "translate 123bad strings:\n\n    old \"Back\"\n    new \"Назад\"\n"
+	_, msg = a.uploadWith(a.client, "/Game/import", nil, map[string]string{"bad.rpy": badLangTL})
+	if !strings.Contains(msg, "123bad") {
+		t.Errorf("invalid lang code flash: %q", msg)
+	}
+	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, ",") != "russian" {
+		t.Errorf("invalid language was added: %v", langs)
+	}
+
+	longLang := strings.Repeat("a", 33)
+	longTL := "translate " + longLang + " strings:\n\n    old \"Back\"\n    new \"Назад\"\n"
+	_, msg = a.uploadWith(a.client, "/Game/import", nil, map[string]string{"long.rpy": longTL})
+	if !strings.Contains(msg, longLang) {
+		t.Errorf("overlong lang code flash: %q", msg)
+	}
+	if langs, _ := a.db.ListLanguages(1); strings.Join(langs, ",") != "russian" {
+		t.Errorf("overlong language was added: %v", langs)
+	}
+}

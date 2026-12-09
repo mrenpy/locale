@@ -87,6 +87,13 @@ func TestSyncWithUpdatedGame(t *testing.T) {
 		t.Errorf("the model was not shown the earlier wording:\n%s", user)
 	}
 
+	// once the reworded line is approved, the editor no longer scans obsolete
+	// strings for earlier wordings
+	a.post("/Game/russian/4/save", url.Values{"text": {"Привет! Как прошло твоё занятие?"}, "action": {"approve"}})
+	if approvedEditor := a.get("/Game/russian/4"); strings.Contains(approvedEditor, "Прежняя формулировка") {
+		t.Errorf("approved string still shows SimilarObsolete block")
+	}
+
 	// an obsolete line says so, and an admin can bring it back or bury it by hand
 	old := a.get("/Game/russian/1")
 	if !strings.Contains(old, "больше нет в игре") || !strings.Contains(old, "Вернуть в работу") {

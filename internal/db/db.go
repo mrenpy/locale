@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS project_members(
   role TEXT NOT NULL DEFAULT 'translator',
   PRIMARY KEY(project_id, user_id)
 );
+CREATE INDEX IF NOT EXISTS idx_members_user ON project_members(user_id);
 CREATE TABLE IF NOT EXISTS languages(
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   code TEXT NOT NULL,
@@ -184,6 +185,7 @@ CREATE TABLE IF NOT EXISTS translation_history(
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_history_string ON translation_history(string_id, language, id);
+CREATE INDEX IF NOT EXISTS idx_history_user ON translation_history(user_id, created_at, id);
 CREATE TABLE IF NOT EXISTS glossary(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -446,6 +448,28 @@ func (d *DB) UserProjects(userID int64) ([]Project, error) {
 	return d.projects(`SELECT p.id, p.name, p.slug, p.created_at, 1, m.role
 		FROM projects p JOIN project_members m ON m.project_id = p.id
 		WHERE m.user_id = ? ORDER BY p.name`, userID)
+}
+
+// AllUserProjects returns every user's project memberships in one read query,
+// each user's slice sorted by project name (matching UserProjects).
+func (d *DB) AllUserProjects() (map[int64][]Project, error) {
+	rows, err := d.read.Query(`SELECT m.user_id, p.id, p.name, p.slug, p.created_at, 1, m.role
+		FROM project_members m JOIN projects p ON p.id = m.project_id
+		ORDER BY m.user_id, p.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]Project{}
+	for rows.Next() {
+		var uid int64
+		var p Project
+		if err := rows.Scan(&uid, &p.ID, &p.Name, &p.Slug, &p.CreatedAt, &p.Member, &p.MemberRole); err != nil {
+			return nil, err
+		}
+		out[uid] = append(out[uid], p)
+	}
+	return out, rows.Err()
 }
 
 // ListUsers lists every account, with when it asked to be let in.
@@ -1018,6 +1042,99 @@ type LangProgress struct {
 	Progress
 }
 
+// ScopeProgress returns the progress of one language of a project, optionally
+// narrowed to a single source file.
+func (d *DB) ScopeProgress(projectID int64, lang, file string) (Progress, error) {
+	q := `SELECT COUNT(*),
+		COALESCE(SUM(CASE WHEN COALESCE(t.text,'') != '' AND t.status != 'approved' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN COALESCE(t.text,'') != '' AND t.status = 'approved' THEN 1 ELSE 0 END),0)
+		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+		WHERE s.project_id = ? AND s.obsolete = 0`
+	args := []any{lang, projectID}
+	if file != "" {
+		q += ` AND s.ref_file = ?`
+		args = append(args, file)
+	}
+	var p Progress
+	err := d.read.QueryRow(q, args...).Scan(&p.Total, &p.Translated, &p.Approved)
+	return p, err
+}
+
+// AllLanguageProgress returns language progress and living string counts for
+// the given projects in batched read queries, avoiding per-project N+1 loops.
+func (d *DB) AllLanguageProgress(projectIDs []int64) (map[int64][]LangProgress, map[int64]int, error) {
+	progress := make(map[int64][]LangProgress, len(projectIDs))
+	totals := make(map[int64]int, len(projectIDs))
+	if len(projectIDs) == 0 {
+		return progress, totals, nil
+	}
+	// chunk to stay comfortably below SQLite's host parameter limit
+	const chunk = 500
+	for start := 0; start < len(projectIDs); start += chunk {
+		batch := projectIDs[start:min(start+chunk, len(projectIDs))]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+
+		rows, err := d.read.Query(`SELECT project_id, COUNT(*) FROM strings
+			WHERE obsolete = 0 AND project_id IN (`+placeholders+`) GROUP BY project_id`, args...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var pid int64
+			var n int
+			if err := rows.Scan(&pid, &n); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			totals[pid] = n
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		langArgs := append(append([]any(nil), args...), args...)
+		lrows, err := d.read.Query(`SELECT l.project_id, l.code, COALESCE(c.tr, 0), COALESCE(c.appr, 0)
+			FROM languages l
+			LEFT JOIN (
+				SELECT s.project_id, t.language,
+					SUM(CASE WHEN t.status != 'approved' THEN 1 ELSE 0 END) AS tr,
+					SUM(CASE WHEN t.status = 'approved' THEN 1 ELSE 0 END) AS appr
+				FROM translations t JOIN strings s ON s.id = t.string_id
+				WHERE s.obsolete = 0 AND t.text != '' AND s.project_id IN (`+placeholders+`)
+				GROUP BY s.project_id, t.language
+			) c ON c.project_id = l.project_id AND c.language = l.code
+			WHERE l.project_id IN (`+placeholders+`)
+			ORDER BY l.project_id, l.code`, langArgs...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for lrows.Next() {
+			var pid int64
+			var lp LangProgress
+			if err := lrows.Scan(&pid, &lp.Lang, &lp.Translated, &lp.Approved); err != nil {
+				lrows.Close()
+				return nil, nil, err
+			}
+			lp.Total = totals[pid]
+			progress[pid] = append(progress[pid], lp)
+		}
+		if err := lrows.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := lrows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return progress, totals, nil
+}
+
 // LanguageProgress returns progress for every language of a project.
 func (d *DB) LanguageProgress(projectID int64) ([]LangProgress, int, error) {
 	var total int
@@ -1192,44 +1309,83 @@ func (r *ImportResult) noLanguage(lang string) {
 	r.NoLanguage = append(r.NoLanguage, lang)
 }
 
-// upsertString finds the source string an entry belongs to — by renpy_id for
+// stringUpserter holds prepared statements for upserting source strings across
+// bulk imports and syncs inside one transaction.
+type stringUpserter struct {
+	tx          *sql.Tx
+	findDialog  *sql.Stmt
+	findStrings *sql.Stmt
+	updNoRef    *sql.Stmt
+	updRef      *sql.Stmt
+	ins         *sql.Stmt
+}
+
+func newStringUpserter(tx *sql.Tx) (*stringUpserter, error) {
+	u := &stringUpserter{tx: tx}
+	var err error
+	if u.findDialog, err = tx.Prepare(`SELECT id, obsolete, source_text FROM strings WHERE project_id = ? AND kind = 'dialog' AND renpy_id = ?`); err != nil {
+		return nil, err
+	}
+	if u.findStrings, err = tx.Prepare(`SELECT id, obsolete, source_text FROM strings WHERE project_id = ? AND kind = 'strings' AND renpy_id = '' AND source_text = ?`); err != nil {
+		u.Close()
+		return nil, err
+	}
+	if u.updNoRef, err = tx.Prepare(`UPDATE strings SET source_text = ?, speaker = ?, say_flags = ?, say_pre = ?, seq = ?, updated_at = datetime('now') WHERE id = ?`); err != nil {
+		u.Close()
+		return nil, err
+	}
+	if u.updRef, err = tx.Prepare(`UPDATE strings SET source_text = ?, speaker = ?, say_flags = ?, say_pre = ?,
+		source_ref = ?, ref_file = ?, ref_line = ?, ref_rank = ?, seq = ?, updated_at = datetime('now') WHERE id = ?`); err != nil {
+		u.Close()
+		return nil, err
+	}
+	if u.ins, err = tx.Prepare(`INSERT INTO strings(project_id, kind, renpy_id, source_text, speaker, say_flags, say_pre, source_ref, ref_file, ref_line, ref_rank, seq, num)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?, MAX(
+			COALESCE((SELECT MAX(num) FROM strings WHERE project_id = ?), 0),
+			COALESCE((SELECT last_num FROM projects WHERE id = ?), 0)) + 1)`); err != nil {
+		u.Close()
+		return nil, err
+	}
+	return u, nil
+}
+
+func (u *stringUpserter) Close() {
+	for _, s := range []*sql.Stmt{u.findDialog, u.findStrings, u.updNoRef, u.updRef, u.ins} {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+}
+
+// upsert finds the source string an entry belongs to — by renpy_id for
 // dialogue, by source text for strings blocks, as Ren'Py does — and refreshes
 // it, or creates it. It reports whether the string is new and whether it was
 // marked obsolete; the mark itself is left alone.
-func upsertString(tx *sql.Tx, projectID int64, e rpy.Entry) (id int64, isNew, wasObsolete bool, err error) {
+func (u *stringUpserter) upsert(projectID int64, e rpy.Entry) (id int64, isNew, wasObsolete bool, err error) {
 	var oldSource string
 	if e.Kind == rpy.KindDialog {
-		err = tx.QueryRow(`SELECT id, obsolete, source_text FROM strings WHERE project_id = ? AND kind = 'dialog' AND renpy_id = ?`,
-			projectID, e.RenpyID).Scan(&id, &wasObsolete, &oldSource)
+		err = u.findDialog.QueryRow(projectID, e.RenpyID).Scan(&id, &wasObsolete, &oldSource)
 	} else {
-		err = tx.QueryRow(`SELECT id, obsolete, source_text FROM strings WHERE project_id = ? AND kind = 'strings' AND renpy_id = '' AND source_text = ?`,
-			projectID, e.Source).Scan(&id, &wasObsolete, &oldSource)
+		err = u.findStrings.QueryRow(projectID, e.Source).Scan(&id, &wasObsolete, &oldSource)
 	}
 	file, line, rank := splitRef(e.SourceRef)
 	switch err {
 	case nil:
 		// a strings entry seen again without a location keeps its old one
 		if e.SourceRef == "" {
-			_, err = tx.Exec(`UPDATE strings SET source_text = ?, speaker = ?, say_flags = ?, say_pre = ?, seq = ?, updated_at = datetime('now')
-				WHERE id = ?`, e.Source, e.Speaker, e.SayFlags, e.Pre, e.Seq, id)
+			_, err = u.updNoRef.Exec(e.Source, e.Speaker, e.SayFlags, e.Pre, e.Seq, id)
 		} else {
-			_, err = tx.Exec(`UPDATE strings SET source_text = ?, speaker = ?, say_flags = ?, say_pre = ?,
-				source_ref = ?, ref_file = ?, ref_line = ?, ref_rank = ?, seq = ?, updated_at = datetime('now')
-				WHERE id = ?`, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, id)
+			_, err = u.updRef.Exec(e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, id)
 		}
 		if err == nil && oldSource != e.Source {
 			// the translations were checked against the old source
-			err = recheckString(tx, id, e.Kind, e.Source)
+			err = recheckString(u.tx, id, e.Kind, e.Source)
 		}
 		return id, false, wasObsolete, err
 	case sql.ErrNoRows:
 		// the next number of the project: after the highest in use, and after
 		// the highest ever deleted, which is not given out a second time
-		r, err := tx.Exec(`INSERT INTO strings(project_id, kind, renpy_id, source_text, speaker, say_flags, say_pre, source_ref, ref_file, ref_line, ref_rank, seq, num)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?, MAX(
-				COALESCE((SELECT MAX(num) FROM strings WHERE project_id = ?), 0),
-				COALESCE((SELECT last_num FROM projects WHERE id = ?), 0)) + 1)`,
-			projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, projectID, projectID)
+		r, err := u.ins.Exec(projectID, e.Kind, e.RenpyID, e.Source, e.Speaker, e.SayFlags, e.Pre, e.SourceRef, file, line, rank, e.Seq, projectID, projectID)
 		if err != nil {
 			return 0, false, false, err
 		}
@@ -1251,14 +1407,10 @@ type SyncResult struct {
 	// Retired: files of the game that a complete set does not have — gone
 	// from the game, so all their strings were marked obsolete.
 	Retired []string
-	// Refused: the set was called complete but lacks most of the project's
-	// files, listed in Retired. Nothing was changed.
+	// Refused: the set was called complete but lacks more than half of the
+	// project's files, listed in Retired. Nothing was changed.
 	Refused bool
 }
-
-// A set called complete may lack this many of the project's files, and up to
-// half of them, before it is taken for a partial upload sent by mistake.
-const syncMissingAllowed = 3
 
 // SyncSources compares the project with a fresh, complete set of the game's
 // strings — what Ren'Py generates for a language it has no translations for.
@@ -1280,8 +1432,9 @@ const syncMissingAllowed = 3
 // are not lost: found by id in the set, they have moved to the new name
 // already.) Ren'Py's own files are left out of this — their strings come from
 // the engine, which a set of the game's files says nothing about. A set that
-// lacks most of the project's files is refused: that is a partial upload with
-// the box ticked by mistake, not a game that shed most of its script.
+// lacks more than half of the project's files is refused: that is a partial
+// upload with the box ticked by mistake, not a game that shed most of its
+// script.
 func (d *DB) SyncSources(projectID int64, entries []rpy.Entry, complete bool) (SyncResult, error) {
 	var res SyncResult
 	tx, err := d.Begin()
@@ -1296,13 +1449,29 @@ func (d *DB) SyncSources(projectID int64, entries []rpy.Entry, complete bool) (S
 		CREATE TEMP TABLE sync_files(file TEXT PRIMARY KEY)`); err != nil {
 		return res, err
 	}
+	up, err := newStringUpserter(tx)
+	if err != nil {
+		return res, err
+	}
+	defer up.Close()
+	insSeen, err := tx.Prepare(`INSERT OR IGNORE INTO sync_seen(id) VALUES(?)`)
+	if err != nil {
+		return res, err
+	}
+	defer insSeen.Close()
+	insFile, err := tx.Prepare(`INSERT OR IGNORE INTO sync_files(file) VALUES(?)`)
+	if err != nil {
+		return res, err
+	}
+	defer insFile.Close()
+
 	for _, e := range entries {
-		id, isNew, wasObsolete, err := upsertString(tx, projectID, e)
+		id, isNew, wasObsolete, err := up.upsert(projectID, e)
 		if err != nil {
 			return res, err
 		}
 		var first int64
-		if r, err := tx.Exec(`INSERT OR IGNORE INTO sync_seen(id) VALUES(?)`, id); err != nil {
+		if r, err := insSeen.Exec(id); err != nil {
 			return res, err
 		} else if first, _ = r.RowsAffected(); first == 0 {
 			continue // the same string twice in the set
@@ -1315,11 +1484,14 @@ func (d *DB) SyncSources(projectID int64, entries []rpy.Entry, complete bool) (S
 			res.Revived++
 		}
 		if file, _, _ := splitRef(e.SourceRef); file != "" {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO sync_files(file) VALUES(?)`, file); err != nil {
+			if _, err := insFile.Exec(file); err != nil {
 				return res, err
 			}
 		}
 	}
+	up.Close()
+	_ = insSeen.Close()
+	_ = insFile.Close()
 
 	if _, err := tx.Exec(`UPDATE strings SET obsolete = 0 WHERE obsolete = 1 AND id IN (SELECT id FROM sync_seen)`); err != nil {
 		return res, err
@@ -1346,7 +1518,7 @@ func (d *DB) SyncSources(projectID int64, entries []rpy.Entry, complete bool) (S
 			WHERE project_id = ? AND obsolete = 0 AND ref_rank = 0 AND ref_file != ''`, projectID).Scan(&files); err != nil {
 			return res, err
 		}
-		if missing := len(res.Retired); missing > syncMissingAllowed && missing*2 > files {
+		if missing := len(res.Retired); missing*2 > files {
 			// the transaction is rolled back: nothing of the above is kept
 			return SyncResult{Retired: res.Retired, Refused: true}, nil
 		}
@@ -1427,6 +1599,17 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 	}
 	defer tx.Rollback()
 
+	up, err := newStringUpserter(tx)
+	if err != nil {
+		return res, err
+	}
+	defer up.Close()
+	imp, err := newTranslationImporter(tx)
+	if err != nil {
+		return res, err
+	}
+	defer imp.Close()
+
 	langSeen := map[string]bool{}
 	for _, e := range entries {
 		if !langSeen[e.Lang] {
@@ -1436,7 +1619,7 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 			}
 		}
 
-		id, isNew, _, err := upsertString(tx, projectID, e)
+		id, isNew, _, err := up.upsert(projectID, e)
 		if err != nil {
 			return res, err
 		}
@@ -1445,10 +1628,12 @@ func (d *DB) ImportEntries(projectID int64, entries []rpy.Entry, overwrite bool,
 		} else {
 			res.Existing++
 		}
-		if err := importTranslation(tx, id, e, overwrite, userID, &res); err != nil {
+		if err := imp.put(id, e, overwrite, userID, &res); err != nil {
 			return res, err
 		}
 	}
+	up.Close()
+	imp.Close()
 	return res, tx.Commit()
 }
 
@@ -1485,6 +1670,22 @@ func (d *DB) ImportTranslations(projectID int64, entries []rpy.Entry, overwrite 
 		return res, err
 	}
 
+	findDialog, err := tx.Prepare(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'dialog' AND renpy_id = ?`)
+	if err != nil {
+		return res, err
+	}
+	defer findDialog.Close()
+	findStrings, err := tx.Prepare(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'strings' AND renpy_id = '' AND source_text = ?`)
+	if err != nil {
+		return res, err
+	}
+	defer findStrings.Close()
+	imp, err := newTranslationImporter(tx)
+	if err != nil {
+		return res, err
+	}
+	defer imp.Close()
+
 	for _, e := range entries {
 		if !langs[e.Lang] {
 			res.noLanguage(e.Lang)
@@ -1493,11 +1694,9 @@ func (d *DB) ImportTranslations(projectID int64, entries []rpy.Entry, overwrite 
 		var id int64
 		var source, speaker, flags, pre string
 		if e.Kind == rpy.KindDialog {
-			err = tx.QueryRow(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'dialog' AND renpy_id = ?`,
-				projectID, e.RenpyID).Scan(&id, &source, &speaker, &flags, &pre)
+			err = findDialog.QueryRow(projectID, e.RenpyID).Scan(&id, &source, &speaker, &flags, &pre)
 		} else {
-			err = tx.QueryRow(`SELECT id, source_text, speaker, say_flags, say_pre FROM strings WHERE project_id = ? AND kind = 'strings' AND renpy_id = '' AND source_text = ?`,
-				projectID, e.Source).Scan(&id, &source, &speaker, &flags, &pre)
+			err = findStrings.QueryRow(projectID, e.Source).Scan(&id, &source, &speaker, &flags, &pre)
 		}
 		// a line with nothing translated in it — Ren'Py's template — is not
 		// a translation left out
@@ -1522,10 +1721,13 @@ func (d *DB) ImportTranslations(projectID int64, entries []rpy.Entry, overwrite 
 			res.Around++ // the translation is taken; the rest stays as the project has it
 		}
 		res.Existing++
-		if err := importTranslation(tx, id, e, overwrite, userID, &res); err != nil {
+		if err := imp.put(id, e, overwrite, userID, &res); err != nil {
 			return res, err
 		}
 	}
+	_ = findDialog.Close()
+	_ = findStrings.Close()
+	imp.Close()
 	return res, tx.Commit()
 }
 
@@ -1537,30 +1739,68 @@ func carriesTranslation(e rpy.Entry) bool {
 	return e.HasTarget && e.Target != "" && (e.Target != e.Source || !rpy.HasWords(e.Source))
 }
 
-// importTranslation stores what an entry of a file translates string id
-// into, if it is a translation: a file of Ren'Py's own making has empty
-// lines and copies of the original where nothing is translated yet. A
-// translation the project has already is replaced only with overwrite.
-func importTranslation(tx *sql.Tx, id int64, e rpy.Entry, overwrite bool, userID int64, res *ImportResult) error {
+// translationImporter holds prepared statements for writing imported
+// translations and their history versions inside one transaction.
+type translationImporter struct {
+	sel    *sql.Stmt
+	upsert *sql.Stmt
+	hist   *sql.Stmt
+}
+
+func newTranslationImporter(tx *sql.Tx) (*translationImporter, error) {
+	t := &translationImporter{}
+	var err error
+	if t.sel, err = tx.Prepare(`SELECT text FROM translations WHERE string_id = ? AND language = ?`); err != nil {
+		return nil, err
+	}
+	if t.upsert, err = tx.Prepare(`INSERT INTO translations(string_id, language, text, status, qa, updated_at)
+		VALUES(?,?,?,'translated',?,datetime('now'))
+		ON CONFLICT(string_id, language) DO UPDATE SET
+			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
+			updated_by = NULL, updated_at = excluded.updated_at`); err != nil {
+		t.Close()
+		return nil, err
+	}
+	if t.hist, err = tx.Prepare(`INSERT INTO translation_history(string_id, language, text, status, user_id, source, machine)
+		VALUES(?,?,?,?,?,?,?)`); err != nil {
+		t.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+func (t *translationImporter) Close() {
+	for _, s := range []*sql.Stmt{t.sel, t.upsert, t.hist} {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+}
+
+// put stores what an entry of a file translates string id into, if it is a
+// translation: a file of Ren'Py's own making has empty lines and copies of the
+// original where nothing is translated yet. A translation the project has
+// already is replaced only with overwrite.
+func (t *translationImporter) put(id int64, e rpy.Entry, overwrite bool, userID int64, res *ImportResult) error {
 	if !e.HasTarget {
 		res.Untranslated++
 		return nil
 	}
 	var curText string
-	if err := tx.QueryRow(`SELECT text FROM translations WHERE string_id = ? AND language = ?`, id, e.Lang).Scan(&curText); err != nil && err != sql.ErrNoRows {
+	if err := t.sel.QueryRow(id, e.Lang).Scan(&curText); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	genuine := carriesTranslation(e)
-	const upsert = `INSERT INTO translations(string_id, language, text, status, qa, updated_at)
-		VALUES(?,?,?,'translated',?,datetime('now'))
-		ON CONFLICT(string_id, language) DO UPDATE SET
-			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
-			updated_by = NULL, updated_at = excluded.updated_at`
+	var user any
+	if userID > 0 {
+		user = userID
+	}
 	store := func() error {
-		if _, err := tx.Exec(upsert, id, e.Lang, e.Target, verdict(e.Kind, e.Source, e.Target)); err != nil {
+		if _, err := t.upsert.Exec(id, e.Lang, e.Target, verdict(e.Kind, e.Source, e.Target)); err != nil {
 			return err
 		}
-		return addHistory(tx, id, e.Lang, e.Target, "translated", userID, SourceImport)
+		_, err := t.hist.Exec(id, e.Lang, e.Target, "translated", user, SourceImport, false)
+		return err
 	}
 	switch {
 	case curText != "":

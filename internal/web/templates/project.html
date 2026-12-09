@@ -91,84 +91,7 @@
     </form>
     {{end}}
 
-    <div id="list">
-      {{if .Stats.Total}}
-      <nav class="seg" aria-label="Статус">
-        {{range .StatusTabs}}<a href="{{.URL}}" {{if .Cur}}class="cur"{{end}}>{{if .Value}}<i class="dot st-{{.Value}}"></i>{{end}}{{.Label}} <span class="n">{{.Count}}</span></a>{{end}}
-      </nav>
-      {{end}}
-
-      {{if eq .F.Status "errors"}}
-      <div class="list-note err">
-        <span>Эти переводы Ren'Py, скорее всего, не сможет показать: игра остановится с ошибкой или выведет строку испорченной. Что исправить, написано под каждым.</span>
-        {{if .Problems}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>
-        <a class="small" href="{{.ForceExport.File}}">одним файлом</a>
-        {{if .Attached}}<a class="small" href="{{.ForceExport.Full}}">полным архивом</a>{{end}}{{end}}
-      </div>
-      {{else if eq .F.Status "warnings"}}
-      <div class="list-note">
-        <span>Игра с этими переводами работает, но в них что-то не как в оригинале: пропал тег или переменная, другой перенос строки, лишний пробел. Часть таких отличий задумана — правьте только настоящие промахи.</span>
-      </div>
-      {{else if eq .F.Status "machine"}}
-      <div class="list-note">
-        <span>Эти переводы написала модель, и их ещё никто не проверил. Откройте строку и сохраните, поправьте или одобрите перевод — он станет вашим и уйдёт из этого списка.</span>
-      </div>
-      {{end}}
-
-      {{if .Rows}}
-      {{if .Picking}}
-      {{/* the boxes of the rows below belong to this form by its id */}}
-      <form id="bulk" class="bulk" method="post" action="{{if .CanApprove}}{{.ApproveURL}}{{else}}{{.RemoveURL}}{{end}}">
-        <label class="check"><input type="checkbox" data-pick-all{{if .PickAllOn}} checked{{end}}><span>Все на странице</span></label>
-        {{if .CanApprove}}<button class="btn small approve" data-pick-count="Одобрить отмеченные">Одобрить отмеченные</button>{{end}}
-        {{if .RemoveURL}}<button class="btn small danger" formaction="{{.RemoveURL}}" data-pick-count="Удалить переводы отмеченных"
-                data-confirm="Удалить переводы отмеченных строк ({picked})? Строки станут непереведёнными; прежний текст останется в истории каждой.">Удалить переводы отмеченных</button>{{end}}
-        <span class="bulk-hint">{{if .PickAllOn}}Просмотрите страницу и снимите галочки с того, что ещё не готово. Строки с ошибками разметки не отмечены.{{else}}Отметьте строки, с которыми нужно что-то сделать.{{end}}</span>
-      </form>
-      {{end}}
-      <div class="rows-head{{if .Picking}} picking{{end}}"><span>Оригинал</span><span>Перевод · {{.F.Lang}}</span><span></span></div>
-      <div class="rows">
-        {{range .Rows}}
-        {{/* while rows are being ticked, each has a cell for its box — empty where there is nothing to do */}}
-        {{if $.Picking}}<div class="pick">
-        {{if .Pick}}<label class="pick-box" title="Отметить строку"><input type="checkbox" name="pick" value="{{.Pick}}" form="bulk"{{if .PickOn}} checked{{end}}><span class="sr">Отметить</span></label>{{else}}<span></span>{{end}}{{end}}
-        <a class="row st-{{.Status}}{{if .Obsolete}} obsolete{{end}}" href="{{.URL}}" title="{{if .Obsolete}}этой строки больше нет в игре · {{end}}{{status .Status}}">
-          <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{if .SourceText}}{{hl (trunc .SourceText 240)}}{{else}}<span class="none">пусто</span>{{end}}</span>
-          <span>{{if .Text}}{{hl (trunc .Text 240)}}{{else}}<span class="none">нет перевода</span>{{end}}
-            {{range .Issues}}<span class="issue{{if .IsError}} err{{end}}">{{.Text}}</span>{{end}}</span>
-          <span class="row-meta">{{.ShortRef}}</span>
-        </a>
-        {{if $.Picking}}</div>{{end}}
-        {{end}}
-      </div>
-      <div class="list-foot">
-        <span>{{.First}}–{{.Last}} из {{.Total}}{{if .Filtered}} · <a href="{{.ClearURL}}">сбросить фильтры</a>{{end}}{{if .IsAdmin}} · <a href="{{.ReplaceURL}}" title="Заменить слово или имя сразу во всех переводах">найти и заменить</a>{{end}}</span>
-        {{if gt .Pages 1}}
-        <nav class="pager" aria-label="Страницы">
-          {{if gt .Page 1}}<a href="{{.PrevPage}}" rel="prev" aria-label="Предыдущая страница">←</a>{{else}}<span class="off">←</span>{{end}}
-          {{range .PageLinks}}{{if .Gap}}<span>…</span>{{else if .Cur}}<span class="cur">{{.N}}</span>{{else}}<a href="{{.URL}}">{{.N}}</a>{{end}}{{end}}
-          {{if lt .Page .Pages}}<a href="{{.NextPage}}" rel="next" aria-label="Следующая страница">→</a>{{else}}<span class="off">→</span>{{end}}
-        </nav>
-        {{end}}
-      </div>
-      {{else if .Stats.Total}}
-      <div class="empty-state">
-        <h2>Ничего не найдено</h2>
-        <p>{{if eq .F.Status "untranslated"}}{{if or .F.Q .F.File}}Непереведённых строк по этим фильтрам нет.{{else}}Всё переведено ({{.F.Lang}}).{{end}}
-          {{else if eq .F.Status "errors"}}Ошибок разметки нет — можно экспортировать.
-          {{else if eq .F.Status "warnings"}}Замечаний нет.
-          {{else if eq .F.Status "machine"}}Непроверенных переводов модели нет.
-          {{else}}По этим фильтрам строк нет.{{end}}</p>
-        {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
-      </div>
-      {{else}}
-      <div class="empty-state">
-        <h2>Строк пока нет</h2>
-        {{if .IsAdmin}}<p>Запустите <b>Generate Translations</b> в лаунчере Ren'Py и импортируйте .rpy файлы из <code>game/tl/&lt;язык&gt;/</code>.</p>
-        {{else}}<p>Строки и языки в проект добавляет админ. Когда они появятся, здесь можно будет переводить и импортировать готовые переводы.</p>{{end}}
-      </div>
-      {{end}}
-    </div>
+    {{template "list" .}}
   </section>
 
   <aside class="side">
@@ -382,4 +305,86 @@
   <span class="name">{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</span><span class="n">{{.Done}} / {{.Total}}</span>
   <div class="bar thin"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>
 </a>
+{{end}}
+
+{{/* the filtered list of strings; live search asks for this block alone (HX-Target: list) */}}
+{{define "list"}}
+<div id="list">
+  {{if .Stats.Total}}
+  <nav class="seg" aria-label="Статус">
+    {{range .StatusTabs}}<a href="{{.URL}}" {{if .Cur}}class="cur"{{end}}>{{if .Value}}<i class="dot st-{{.Value}}"></i>{{end}}{{.Label}} <span class="n">{{.Count}}</span></a>{{end}}
+  </nav>
+  {{end}}
+
+  {{if eq .F.Status "errors"}}
+  <div class="list-note err">
+    <span>Эти переводы Ren'Py, скорее всего, не сможет показать: игра остановится с ошибкой или выведет строку испорченной. Что исправить, написано под каждым.</span>
+    {{if .Problems}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>
+    <a class="small" href="{{.ForceExport.File}}">одним файлом</a>
+    {{if .Attached}}<a class="small" href="{{.ForceExport.Full}}">полным архивом</a>{{end}}{{end}}
+  </div>
+  {{else if eq .F.Status "warnings"}}
+  <div class="list-note">
+    <span>Игра с этими переводами работает, но в них что-то не как в оригинале: пропал тег или переменная, другой перенос строки, лишний пробел. Часть таких отличий задумана — правьте только настоящие промахи.</span>
+  </div>
+  {{else if eq .F.Status "machine"}}
+  <div class="list-note">
+    <span>Эти переводы написала модель, и их ещё никто не проверил. Откройте строку и сохраните, поправьте или одобрите перевод — он станет вашим и уйдёт из этого списка.</span>
+  </div>
+  {{end}}
+
+  {{if .Rows}}
+  {{if .Picking}}
+  {{/* the boxes of the rows below belong to this form by its id */}}
+  <form id="bulk" class="bulk" method="post" action="{{if .CanApprove}}{{.ApproveURL}}{{else}}{{.RemoveURL}}{{end}}">
+    <label class="check"><input type="checkbox" data-pick-all{{if .PickAllOn}} checked{{end}}><span>Все на странице</span></label>
+    {{if .CanApprove}}<button class="btn small approve" data-pick-count="Одобрить отмеченные">Одобрить отмеченные</button>{{end}}
+    {{if .RemoveURL}}<button class="btn small danger" formaction="{{.RemoveURL}}" data-pick-count="Удалить переводы отмеченных"
+            data-confirm="Удалить переводы отмеченных строк ({picked})? Строки станут непереведёнными; прежний текст останется в истории каждой.">Удалить переводы отмеченных</button>{{end}}
+    <span class="bulk-hint">{{if .PickAllOn}}Просмотрите страницу и снимите галочки с того, что ещё не готово. Строки с ошибками разметки не отмечены.{{else}}Отметьте строки, с которыми нужно что-то сделать.{{end}}</span>
+  </form>
+  {{end}}
+  <div class="rows-head{{if .Picking}} picking{{end}}"><span>Оригинал</span><span>Перевод · {{.F.Lang}}</span><span></span></div>
+  <div class="rows">
+    {{range .Rows}}
+    {{/* while rows are being ticked, each has a cell for its box — empty where there is nothing to do */}}
+    {{if $.Picking}}<div class="pick">
+    {{if .Pick}}<label class="pick-box" title="Отметить строку"><input type="checkbox" name="pick" value="{{.Pick}}" form="bulk"{{if .PickOn}} checked{{end}}><span class="sr">Отметить</span></label>{{else}}<span></span>{{end}}{{end}}
+    <a class="row st-{{.Status}}{{if .Obsolete}} obsolete{{end}}" href="{{.URL}}" title="{{if .Obsolete}}этой строки больше нет в игре · {{end}}{{status .Status}}">
+      <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{if .SourceText}}{{hl (trunc .SourceText 240)}}{{else}}<span class="none">пусто</span>{{end}}</span>
+      <span>{{if .Text}}{{hl (trunc .Text 240)}}{{else}}<span class="none">нет перевода</span>{{end}}
+        {{range .Issues}}<span class="issue{{if .IsError}} err{{end}}">{{.Text}}</span>{{end}}</span>
+      <span class="row-meta">{{.ShortRef}}</span>
+    </a>
+    {{if $.Picking}}</div>{{end}}
+    {{end}}
+  </div>
+  <div class="list-foot">
+    <span>{{.First}}–{{.Last}} из {{.Total}}{{if .Filtered}} · <a href="{{.ClearURL}}">сбросить фильтры</a>{{end}}{{if .IsAdmin}} · <a href="{{.ReplaceURL}}" title="Заменить слово или имя сразу во всех переводах">найти и заменить</a>{{end}}</span>
+    {{if gt .Pages 1}}
+    <nav class="pager" aria-label="Страницы">
+      {{if gt .Page 1}}<a href="{{.PrevPage}}" rel="prev" aria-label="Предыдущая страница">←</a>{{else}}<span class="off">←</span>{{end}}
+      {{range .PageLinks}}{{if .Gap}}<span>…</span>{{else if .Cur}}<span class="cur">{{.N}}</span>{{else}}<a href="{{.URL}}">{{.N}}</a>{{end}}{{end}}
+      {{if lt .Page .Pages}}<a href="{{.NextPage}}" rel="next" aria-label="Следующая страница">→</a>{{else}}<span class="off">→</span>{{end}}
+    </nav>
+    {{end}}
+  </div>
+  {{else if .Stats.Total}}
+  <div class="empty-state">
+    <h2>Ничего не найдено</h2>
+    <p>{{if eq .F.Status "untranslated"}}{{if or .F.Q .F.File}}Непереведённых строк по этим фильтрам нет.{{else}}Всё переведено ({{.F.Lang}}).{{end}}
+      {{else if eq .F.Status "errors"}}Ошибок разметки нет — можно экспортировать.
+      {{else if eq .F.Status "warnings"}}Замечаний нет.
+      {{else if eq .F.Status "machine"}}Непроверенных переводов модели нет.
+      {{else}}По этим фильтрам строк нет.{{end}}</p>
+    {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
+  </div>
+  {{else}}
+  <div class="empty-state">
+    <h2>Строк пока нет</h2>
+    {{if .IsAdmin}}<p>Запустите <b>Generate Translations</b> в лаунчере Ren'Py и импортируйте .rpy файлы из <code>game/tl/&lt;язык&gt;/</code>.</p>
+    {{else}}<p>Строки и языки в проект добавляет админ. Когда они появятся, здесь можно будет переводить и импортировать готовые переводы.</p>{{end}}
+  </div>
+  {{end}}
+</div>
 {{end}}

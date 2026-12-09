@@ -78,40 +78,65 @@ func (d *DB) AutoFill(projectID int64, lang string, userID int64) (AutoFillResul
 		return res, err
 	}
 
+	// Preload unambiguous dialogue translations of this project and language
+	// from the read pool before opening the write transaction, avoiding one
+	// query per untranslated line inside the transaction.
+	dialogKnown, err := d.knownDialogs(projectID, lang)
+	if err != nil {
+		return res, err
+	}
+
 	tx, err := d.Begin()
 	if err != nil {
 		return res, err
 	}
 	defer tx.Rollback()
+	upsert, err := tx.Prepare(`INSERT INTO translations(string_id, language, text, status, qa, machine, updated_by, updated_at)
+		VALUES(?,?,?,'translated',?,0,?,datetime('now'))
+		ON CONFLICT(string_id, language) DO UPDATE SET
+			text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
+			updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
+	if err != nil {
+		return res, err
+	}
+	defer upsert.Close()
+	hist, err := tx.Prepare(`INSERT INTO translation_history(string_id, language, text, status, user_id, source, machine)
+		VALUES(?,?,?,'translated',?,?,0)`)
+	if err != nil {
+		return res, err
+	}
+	defer hist.Close()
+
 	var user any
 	if userID > 0 {
 		user = userID
 	}
+	// memoize interface string lookups (hits and misses) for the duration of this call
+	stringKnown := map[string]string{}
 	for _, it := range todo {
 		text, symbols := "", false
 		switch {
 		case !rpy.HasWords(it.source):
 			text, symbols = it.source, true
 		case it.kind == rpy.KindStrings:
-			text, err = knownString(tx, lang, it.source)
+			var ok bool
+			if text, ok = stringKnown[it.source]; !ok {
+				text, err = knownString(tx, lang, it.source)
+				if err != nil {
+					return res, err
+				}
+				stringKnown[it.source] = text
+			}
 		default:
-			text, err = knownLine(tx, projectID, lang, it.speaker, it.source)
-		}
-		if err != nil {
-			return res, err
+			text = dialogKnown[dialogKeyOf(it.speaker, it.source)]
 		}
 		if text == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO translations(string_id, language, text, status, qa, machine, updated_by, updated_at)
-			VALUES(?,?,?,'translated',?,0,?,datetime('now'))
-			ON CONFLICT(string_id, language) DO UPDATE SET
-				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
-				updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-			it.id, lang, text, verdict(it.kind, it.source, text), user); err != nil {
+		if _, err := upsert.Exec(it.id, lang, text, verdict(it.kind, it.source, text), user); err != nil {
 			return res, err
 		}
-		if err := addHistory(tx, it.id, lang, text, "translated", userID, SourceAuto); err != nil {
+		if _, err := hist.Exec(it.id, lang, text, user, SourceAuto); err != nil {
 			return res, err
 		}
 		if symbols {
@@ -120,12 +145,58 @@ func (d *DB) AutoFill(projectID int64, lang string, userID int64) (AutoFillResul
 			res.Memory++
 		}
 	}
+	_ = upsert.Close()
+	_ = hist.Close()
 	return res, tx.Commit()
 }
 
 // What may be passed on: a text that is there, that a person wrote or
 // accepted, and that the checks do not call broken.
 const trusted = `t.text != '' AND t.machine = 0 AND t.qa < 2`
+
+// dialogKey groups dialogue lines spoken by the same character with the same
+// source text. `e happy` and `e` share code "e" (quoted=false); narration ("")
+// and quoted speaker names (`"Sylvie"`) match only verbatim (quoted=true).
+type dialogKey struct {
+	who    string
+	quoted bool
+	source string
+}
+
+func dialogKeyOf(speaker, source string) dialogKey {
+	if code := SpeakerCode(speaker); code != "" {
+		return dialogKey{who: code, source: source}
+	}
+	return dialogKey{who: speaker, quoted: true, source: source}
+}
+
+// knownDialogs loads trusted dialogue translations of one project and language
+// into a lookup map. A key mapped to "" had more than one distinct translation
+// and is left for a person to choose.
+func (d *DB) knownDialogs(projectID int64, lang string) (map[dialogKey]string, error) {
+	rows, err := d.read.Query(`SELECT DISTINCT o.speaker, o.source_text, t.text FROM strings o
+		JOIN translations t ON t.string_id = o.id AND t.language = ?
+		WHERE o.project_id = ? AND o.kind = 'dialog' AND `+trusted,
+		lang, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	known := map[dialogKey]string{}
+	for rows.Next() {
+		var speaker, source, text string
+		if err := rows.Scan(&speaker, &source, &text); err != nil {
+			return nil, err
+		}
+		k := dialogKeyOf(speaker, source)
+		if prev, exists := known[k]; !exists {
+			known[k] = text
+		} else if prev != text {
+			known[k] = "" // translated in more than one way: someone has to choose
+		}
+	}
+	return known, rows.Err()
+}
 
 // knownString returns the translation an interface string has on this
 // server: the one most projects use, the newest of them if it is a draw.
@@ -141,34 +212,4 @@ func knownString(tx *sql.Tx, lang, source string) (string, error) {
 		return "", nil
 	}
 	return text, err
-}
-
-// knownLine returns the translation of the same line of dialogue said by the
-// same character elsewhere in the project, if it has been translated one way
-// only. "" otherwise.
-func knownLine(tx *sql.Tx, projectID int64, lang, speaker, source string) (string, error) {
-	rows, err := tx.Query(`SELECT DISTINCT o.speaker, t.text FROM strings o
-		JOIN translations t ON t.string_id = o.id AND t.language = ?
-		WHERE o.project_id = ? AND o.source_text = ? AND o.kind = 'dialog' AND `+trusted,
-		lang, projectID, source)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-	who, found := SpeakerCode(speaker), ""
-	for rows.Next() {
-		var otherSpeaker, text string
-		if err := rows.Scan(&otherSpeaker, &text); err != nil {
-			return "", err
-		}
-		// `e happy` and `e` are one character; narration matches narration
-		if SpeakerCode(otherSpeaker) != who || (who == "" && otherSpeaker != speaker) {
-			continue
-		}
-		if found != "" && found != text {
-			return "", nil // translated in more than one way: someone has to choose
-		}
-		found = text
-	}
-	return found, rows.Err()
 }

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // compatAPI stands in for an OpenAI-compatible service. reply decides the
@@ -178,5 +179,90 @@ func TestLooseVariants(t *testing.T) {
 		if got, err := looseVariants(bad); err == nil {
 			t.Errorf("looseVariants(%q) = %v, want an error", bad, got)
 		}
+	}
+}
+
+// OpenAICompatible refuses cross-host (or cross-port) redirects so a hostile
+// or misconfigured endpoint cannot bounce requests or keys to another host.
+func TestOpenAICompatibleBlocksCrossHostRedirect(t *testing.T) {
+	targetHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, completion("stop", `{"variants":[{"text":"Ок","note":""}]}`))
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	c := NewOpenAICompatible(redir.URL+"/v1", "secret-key", "m")
+	if _, err := c.Suggest(context.Background(), sampleRequest); err == nil {
+		t.Fatalf("Suggest followed cross-host redirect")
+	}
+	if targetHit {
+		t.Errorf("redirect target was reached")
+	}
+	if _, err := c.TranslateLines(context.Background(), FileRequest{
+		Lang: "russian", File: "script.rpy",
+		Lines: []FileLine{{N: 1, Text: "Hi"}}, Batch: []int{1},
+	}); err == nil {
+		t.Fatalf("TranslateLines followed cross-host redirect")
+	}
+	if targetHit {
+		t.Errorf("redirect target was reached by TranslateLines")
+	}
+}
+
+// Suggest recognizes context-length errors on the first try instead of retrying
+// without response_format.
+func TestOpenAICompatibleSuggestTooLong(t *testing.T) {
+	api := &compatAPI{reply: func(map[string]any) (int, string) {
+		return 400, `{"error":{"message":"maximum context length is 4096 tokens"}}`
+	}}
+	_, err := api.client(t, "k").Suggest(context.Background(), sampleRequest)
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindTooLong {
+		t.Fatalf("got %v, want KindTooLong", err)
+	}
+	if len(api.reqs) != 1 {
+		t.Errorf("Suggest sent %d requests on too-long 400, want 1", len(api.reqs))
+	}
+}
+
+// A 429 response with a Retry-After header (seconds or HTTP-date) populates
+// Error.RetryAfter so background runs honor the server's backoff.
+func TestOpenAICompatibleRetryAfter(t *testing.T) {
+	headerVal := "45"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", headerVal)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"slow down"}}`)
+	}))
+	defer srv.Close()
+
+	c := NewOpenAICompatible(srv.URL+"/v1", "k", "m")
+	_, err := c.Suggest(context.Background(), sampleRequest)
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindRateLimit || e.RetryAfter != 45*time.Second {
+		t.Errorf("delta-seconds Retry-After: got %+v", e)
+	}
+
+	headerVal = time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)
+	_, err = c.TranslateLines(context.Background(), FileRequest{
+		Lang: "russian", File: "script.rpy",
+		Lines: []FileLine{{N: 1, Text: "Hi"}}, Batch: []int{1},
+	})
+	if !errors.As(err, &e) || e.Kind != KindRateLimit || e.RetryAfter < 25*time.Second || e.RetryAfter > 35*time.Second {
+		t.Errorf("HTTP-date Retry-After: got %+v", e)
+	}
+
+	headerVal = "999999"
+	_, err = c.Suggest(context.Background(), sampleRequest)
+	if !errors.As(err, &e) || e.RetryAfter != maxRetryAfter {
+		t.Errorf("huge Retry-After should be capped at %v, got %+v", maxRetryAfter, e)
 	}
 }

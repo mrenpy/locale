@@ -1,6 +1,8 @@
 package web
 
 import (
+	"archive/zip"
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -300,5 +302,96 @@ func TestLanguageCannotTakeAPagesName(t *testing.T) {
 	}
 	if page := a.get("/Game/german/1"); !strings.Contains(page, "Hi there!") {
 		t.Errorf("the editor does not open in the new language")
+	}
+}
+
+// Live search with HX-Target: list returns only the #list fragment without
+// rendering the full page shell or sidebar, and streaming exports (.rpy and
+// .zip) return valid Ren'Py content.
+func TestProjectPageHTMXListPartialAndStreamingExport(t *testing.T) {
+	a := newApp(t, nil)
+	bob := a.translator()
+	bobUser, _ := a.db.UserByName("bob")
+	a.post("/new", url.Values{"name": {"Second"}})
+	second, _ := a.db.ProjectBySlug("Second")
+	a.db.AddMember(second.ID, bobUser.ID)
+	a.upload(a.client, "/Second/import", map[string]string{"script.rpy": sampleTL})
+
+	// live search returns only #list
+	req, _ := http.NewRequest("GET", a.url+"/Game/russian?q=Silence", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("HX-Target", "list")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	body := string(raw)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HX-Target list: HTTP %d", resp.StatusCode)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(body), `<div id="list">`) || strings.Contains(body, "<html") || strings.Contains(body, `<aside class="side">`) {
+		t.Errorf("HX-Target list returned full page instead of #list fragment:\n%.300s", body)
+	}
+	if !strings.Contains(body, "Silence.") || strings.Contains(body, "Hi there!") {
+		t.Errorf("HX-Target list did not filter rows:\n%s", body)
+	}
+	if !strings.Contains(body, "найти и заменить") {
+		t.Errorf("HX-Target list for admin lost IsAdmin flag:\n%s", body)
+	}
+	if resp.Header.Get("Vary") != "HX-Target" {
+		t.Errorf("Vary header = %q, want HX-Target", resp.Header.Get("Vary"))
+	}
+
+	// streaming single .rpy and .zip exports
+	single := a.get("/Game/russian/export")
+	if !strings.Contains(single, "translate russian start_a:") || !strings.Contains(single, "Привет! Как прошли занятия?") {
+		t.Errorf("single export:\n%s", single)
+	}
+	resp, err = a.client.Get(a.url + "/Game/russian/export?format=zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("zip export: HTTP %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil || len(zr.File) == 0 {
+		t.Fatalf("invalid zip archive: err=%v files=%d", err, len(zr.File))
+	}
+	foundScript := false
+	for _, f := range zr.File {
+		if f.Name == "russian/script.rpy" {
+			foundScript = true
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, _ := io.ReadAll(rc)
+			rc.Close()
+			if !strings.Contains(string(content), "Привет! Как прошли занятия?") {
+				t.Errorf("zip script.rpy content:\n%s", content)
+			}
+		}
+	}
+	if !foundScript {
+		t.Errorf("zip archive missing russian/script.rpy")
+	}
+
+	// home and admin/users render batched data accurately
+	home := a.get("/")
+	if !strings.Contains(home, "Game") || !strings.Contains(home, "Second") || !strings.Contains(home, "russian") {
+		t.Errorf("home page missing projects or languages")
+	}
+	_, _, bobHome := a.fetch(bob, "GET", "/", nil)
+	if !strings.Contains(bobHome, "Game") || !strings.Contains(bobHome, "Second") {
+		t.Errorf("translator home page missing member projects")
+	}
+	usersPage := a.get("/admin/users")
+	if !strings.Contains(usersPage, "bob") || !strings.Contains(usersPage, "Game") || !strings.Contains(usersPage, "Second") {
+		t.Errorf("admin users page missing user's projects")
 	}
 }

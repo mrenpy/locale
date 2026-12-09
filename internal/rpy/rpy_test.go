@@ -354,3 +354,102 @@ func TestExportNeverEmitsRawNUL(t *testing.T) {
 		t.Errorf("Export emitted raw NUL byte:\n%q", out)
 	}
 }
+
+// \UXXXXXXXX and \xNN escapes decode cleanly in both say statements and strings
+// blocks; quoted speakers may carry sprite attributes; trailing non-say
+// statements inside a dialogue block do not drop the translation.
+func TestExtraEscapesStringSpeakerAttrsAndTrailingStmts(t *testing.T) {
+	if got := unescapeSay(`Hi \U0001f60a!\x20Next`); got != "Hi 😊! Next" {
+		t.Errorf("unescapeSay(\\U/\\x) = %q, want %q", got, "Hi 😊! Next")
+	}
+	if got := unescapeStr(`Hi \U0001f60a!\x20Next`); got != "Hi 😊! Next" {
+		t.Errorf("unescapeStr(\\U/\\x) = %q, want %q", got, "Hi 😊! Next")
+	}
+
+	src := `# game/script.rpy:1
+translate russian quoted_attr:
+
+    # "Sylvie" happy "Hello!" with vpunch
+    "Сильви" happy "Привет!" with vpunch
+
+# game/script.rpy:2
+translate russian quoted_multi_attr:
+
+    # "Sylvie" @ happy -sad "Wait."
+    "Сильви" @ happy -sad "Подожди."
+
+# game/script.rpy:3
+translate russian narrator_with_quoted:
+
+    # "Plain line." with "dissolve"
+    "Обычная строка." with "dissolve"
+
+# game/script.rpy:4
+translate russian narrator_comment_quoted:
+
+    # "Plain line." # comment "not text"
+    "Обычная строка." # comment "not text"
+
+# game/script.rpy:5
+translate russian trailing_code:
+
+    # voice "v/1.ogg"
+    # e "Nice to meet you."
+    voice "v/1.ogg"
+    e "Приятно познакомиться."
+    $ met = True
+
+# game/script.rpy:6
+translate russian trailing_nvl:
+
+    # e "Last line."
+    e "Последняя строка."
+    nvl clear
+
+# game/script.rpy:7
+translate russian emoji_say:
+
+    # e "Smile \U0001f60a\x20!"
+    e "Улыбка \U0001f60a\x20!"
+
+translate russian strings:
+
+    # screens.rpy:1
+    old "Smile \U0001f60a\x20!"
+    new "Улыбка \U0001f60a\x20!"
+`
+	got, err := Parse("extra.rpy", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Entry{
+		{Kind: KindDialog, Lang: "russian", RenpyID: "quoted_attr", Source: "Hello!", Target: "Привет!", Speaker: `"Сильви" happy`, SayFlags: "with vpunch", SourceRef: "game/script.rpy:1", Seq: 0, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "quoted_multi_attr", Source: "Wait.", Target: "Подожди.", Speaker: `"Сильви" @ happy -sad`, SourceRef: "game/script.rpy:2", Seq: 1, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "narrator_with_quoted", Source: "Plain line.", Target: "Обычная строка.", SayFlags: `with "dissolve"`, SourceRef: "game/script.rpy:3", Seq: 2, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "narrator_comment_quoted", Source: "Plain line.", Target: "Обычная строка.", SayFlags: `# comment "not text"`, SourceRef: "game/script.rpy:4", Seq: 3, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "trailing_code", Source: "Nice to meet you.", Target: "Приятно познакомиться.", Speaker: "e", Pre: `voice "v/1.ogg"`, SourceRef: "game/script.rpy:5", Seq: 4, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "trailing_nvl", Source: "Last line.", Target: "Последняя строка.", Speaker: "e", SourceRef: "game/script.rpy:6", Seq: 5, HasTarget: true},
+		{Kind: KindDialog, Lang: "russian", RenpyID: "emoji_say", Source: "Smile 😊 !", Target: "Улыбка 😊 !", Speaker: "e", SourceRef: "game/script.rpy:7", Seq: 6, HasTarget: true},
+		{Kind: KindStrings, Lang: "russian", Source: "Smile 😊 !", Target: "Улыбка 😊 !", SourceRef: "screens.rpy:1", Seq: 7, HasTarget: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries, want %d\n%+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("entry %d:\n got %+v\nwant %+v", i, got[i], want[i])
+		}
+	}
+	// round-trip must preserve emoji without doubling backslashes
+	out := Export(got, "russian")
+	if strings.Contains(out, `\\U`) {
+		t.Errorf("export doubled backslash on \\U:\n%s", out)
+	}
+	again, err := Parse("export.rpy", []byte(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(again, want) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", again, want)
+	}
+}

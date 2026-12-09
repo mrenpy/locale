@@ -34,9 +34,11 @@ func (d *DB) SimilarObsolete(s *String, lang string, minScore, limit int) ([]Sim
 	if err != nil {
 		return nil, err
 	}
+	src := []rune(normalize(s.SourceText))
+	var prev, cur []int
 	var out []Similar
 	for _, r := range rows {
-		if score := Likeness(s.SourceText, r.SourceText); score >= minScore {
+		if score := likenessRunes(src, []rune(normalize(r.SourceText)), &prev, &cur); score >= minScore {
 			out = append(out, Similar{r, score})
 		}
 	}
@@ -51,24 +53,33 @@ func (d *DB) SimilarObsolete(s *String, lang string, minScore, limit int) ([]Sim
 // characters that survive turning one into the other. Case, punctuation
 // spacing and runs of spaces do not count as differences.
 func Likeness(a, b string) int {
-	x, y := []rune(normalize(a)), []rune(normalize(b))
+	var prev, cur []int
+	return likenessRunes([]rune(normalize(a)), []rune(normalize(b)), &prev, &cur)
+}
+
+func likenessRunes(x, y []rune, prev, cur *[]int) int {
 	longest := max(len(x), len(y))
 	if longest == 0 {
 		return 100
 	}
-	return (longest - editDistance(x, y)) * 100 / longest
+	return (longest - editDistanceBuf(x, y, prev, cur)) * 100 / longest
 }
 
 func normalize(s string) string {
 	return strings.Join(strings.FieldsFunc(strings.ToLower(s), unicode.IsSpace), " ")
 }
 
-// editDistance is the Levenshtein distance, kept in two rows.
-func editDistance(a, b []rune) int {
+// editDistanceBuf is the Levenshtein distance kept in two reusable row buffers.
+func editDistanceBuf(a, b []rune, prevBuf, curBuf *[]int) int {
 	if len(a) < len(b) {
 		a, b = b, a
 	}
-	prev, cur := make([]int, len(b)+1), make([]int, len(b)+1)
+	need := len(b) + 1
+	if cap(*prevBuf) < need {
+		*prevBuf = make([]int, need)
+		*curBuf = make([]int, need)
+	}
+	prev, cur := (*prevBuf)[:need], (*curBuf)[:need]
 	for j := range prev {
 		prev[j] = j
 	}

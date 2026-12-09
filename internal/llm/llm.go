@@ -17,9 +17,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 )
@@ -100,11 +104,55 @@ const (
 
 // Error is a failed suggestion request.
 type Error struct {
-	Kind   string
-	Detail string
+	Kind       string
+	Detail     string
+	RetryAfter time.Duration // optional wait asked for by the API (429 Retry-After)
 }
 
 func (e *Error) Error() string { return "llm: " + e.Kind + ": " + e.Detail }
+
+// maxRetryAfter caps a provider's Retry-After header so a buggy or hostile
+// response cannot stall a background job indefinitely.
+const maxRetryAfter = 10 * time.Minute
+
+// parseRetryAfter decodes an HTTP Retry-After header (delta-seconds or
+// HTTP-date) relative to now. Non-positive or unparseable values return 0.
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+	} else {
+		return 0
+	}
+	return min(d, maxRetryAfter)
+}
+
+// validateBaseURL ensures an API base URL uses http or https and names a host.
+func validateBaseURL(envName, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s=%q is not a valid URL: %w", envName, raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s=%q must use http or https", envName, raw)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("%s=%q must include a host", envName, raw)
+	}
+	return nil
+}
 
 // ---------- configuration ----------
 
@@ -165,6 +213,11 @@ func FromEnv() (Suggester, error) {
 	case "off", "none":
 		return nil, nil
 	case "anthropic", "claude":
+		if ab := get("ANTHROPIC_BASE_URL"); ab != "" {
+			if err := validateBaseURL("ANTHROPIC_BASE_URL", ab); err != nil {
+				return nil, err
+			}
+		}
 		var opts []option.RequestOption
 		if key != "" && get("ANTHROPIC_API_KEY") == "" {
 			opts = append(opts, option.WithAPIKey(key))
@@ -181,6 +234,9 @@ func FromEnv() (Suggester, error) {
 	}
 	if base == "" {
 		return nil, fmt.Errorf("LLM_PROVIDER=compatible needs LLM_BASE_URL, e.g. https://api.example.com/v1")
+	}
+	if err := validateBaseURL("LLM_BASE_URL", base); err != nil {
+		return nil, err
 	}
 	if model == "" {
 		return nil, fmt.Errorf("LLM_PROVIDER=%s needs LLM_MODEL: the model name as the provider's documentation spells it", provider)
