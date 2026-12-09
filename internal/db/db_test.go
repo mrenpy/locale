@@ -171,16 +171,36 @@ func TestReimportKeepsWork(t *testing.T) {
 
 func TestSuggestions(t *testing.T) {
 	d := open(t)
+	ann, _ := d.CreateUser("ann", "x", "admin")
+	bob, _ := d.CreateUser("bob", "x", "translator")
 	p1, _ := d.CreateProject("One")
 	p2, _ := d.CreateProject("Two")
+	d.AddMember(p2, bob)
 	importTL(t, d, p1, tl, false)
 	importTL(t, d, p2, strings.ReplaceAll(tl, "Привет.", "Здорово."), false)
 
 	rows, _, _ := d.ListStrings(p2, Filter{Lang: "russian"}, 1, 50)
 	s, _ := d.StringByID(rows[0].ID)
-	sg, err := d.FindSuggestions(s, "russian", 5)
+
+	// admin sees suggestions from all live projects
+	sg, err := d.FindSuggestions(s, "russian", 5, ann, true)
 	if err != nil || len(sg) != 1 || sg[0].Text != "Привет." || sg[0].SameProject || sg[0].Project != "One" {
-		t.Errorf("suggestions: %+v err=%v", sg, err)
+		t.Errorf("admin suggestions: %+v err=%v", sg, err)
+	}
+	// translator who is not in One must not see One's title or translation
+	if sg, err := d.FindSuggestions(s, "russian", 5, bob, false); err != nil || len(sg) != 0 {
+		t.Errorf("non-member suggestions leaked: %+v err=%v", sg, err)
+	}
+	// once added to One, bob sees it
+	d.AddMember(p1, bob)
+	if sg, err := d.FindSuggestions(s, "russian", 5, bob, false); err != nil || len(sg) != 1 || sg[0].Project != "One" {
+		t.Errorf("member suggestions: %+v err=%v", sg, err)
+	}
+	// obsolete strings are never suggested
+	rows1, _, _ := d.ListStrings(p1, Filter{Lang: "russian"}, 1, 50)
+	d.SetObsolete(rows1[0].ID, true)
+	if sg, err := d.FindSuggestions(s, "russian", 5, ann, true); err != nil || len(sg) != 0 {
+		t.Errorf("obsolete string suggested: %+v err=%v", sg, err)
 	}
 }
 

@@ -218,6 +218,63 @@ func TestProjectNamesDoNotLeak(t *testing.T) {
 	}
 }
 
+// Suggestions from other projects only show projects the user is a member of
+// (or all projects for an admin) and never include obsolete strings.
+func TestPrivateProjectDoesNotLeakThroughSuggestions(t *testing.T) {
+	a := newApp(t, nil)
+	bob := a.translator()
+	bobUser, err := a.db.UserByName("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SecretProject: bob is NOT a member; has a translation of string 2's source
+	a.post("/new", url.Values{"name": {"SecretProject"}})
+	secretTL := strings.Replace(sampleTL, `m ""`, `m "Секретный перевод."`, 1)
+	a.upload(a.client, "/SecretProject/import", map[string]string{"script.rpy": secretTL})
+
+	// SharedProject: bob IS a member; has a live translation and an obsolete one
+	a.post("/new", url.Values{"name": {"SharedProject"}})
+	shared, err := a.db.ProjectBySlug("SharedProject")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.db.AddMember(shared.ID, bobUser.ID)
+	sharedTL := strings.Replace(sampleTL, `m ""`, `m "Общий перевод."`, 1) + `
+# game/script.rpy:99
+translate russian start_old_copy:
+
+    # m "Hey... {i}Umm{/i}..."
+    m "Устаревший перевод."
+`
+	a.upload(a.client, "/SharedProject/import", map[string]string{"script.rpy": sharedTL})
+	if oldRow, err := a.db.StringByNum(shared.ID, 4); err == nil {
+		a.db.SetObsolete(oldRow.ID, true)
+	}
+
+	// bob sees SharedProject's live translation, never SecretProject or obsolete
+	_, _, bobPage := a.fetch(bob, "GET", "/Game/russian/2", nil)
+	if strings.Contains(bobPage, "SecretProject") || strings.Contains(bobPage, "Секретный перевод.") {
+		t.Errorf("private project leaked into bob's suggestions")
+	}
+	if strings.Contains(bobPage, "Устаревший перевод.") {
+		t.Errorf("obsolete string appeared in bob's suggestions")
+	}
+	if !strings.Contains(bobPage, "SharedProject") || !strings.Contains(bobPage, "Общий перевод.") {
+		t.Errorf("bob did not see suggestions from a project he is a member of")
+	}
+
+	// admin sees both live projects, never the obsolete string
+	adminPage := a.get("/Game/russian/2")
+	if !strings.Contains(adminPage, "SecretProject") || !strings.Contains(adminPage, "Секретный перевод.") ||
+		!strings.Contains(adminPage, "SharedProject") || !strings.Contains(adminPage, "Общий перевод.") {
+		t.Errorf("admin did not see suggestions from all live projects")
+	}
+	if strings.Contains(adminPage, "Устаревший перевод.") {
+		t.Errorf("obsolete string appeared in admin's suggestions")
+	}
+}
+
 func TestLanguageCannotTakeAPagesName(t *testing.T) {
 	a := newApp(t, nil)
 

@@ -88,44 +88,79 @@ func (s *Server) blobPath(hash string) string {
 	return filepath.Join(s.dataDir, "files", hash[:2], hash)
 }
 
-// keepBlob stores what src holds and returns its hash and size. A content
-// already kept is not written twice.
-func (s *Server) keepBlob(src io.Reader) (hash string, size int64, err error) {
+// staleUploadAge is how long an unfinished upload-* temporary file stays in
+// files/ before housekeeping removes it: longer than longTransfer, so an
+// active upload is never touched.
+const staleUploadAge = 2 * time.Hour
+
+// stageBlob writes src to a temporary file under files/ and returns its path,
+// SHA-256 hash and byte size. The heavy copy runs without blobMu; the caller
+// removes tmpPath once placeBlobLocked has moved it into place (or failed).
+func (s *Server) stageBlob(src io.Reader) (tmpPath, hash string, size int64, err error) {
 	dir := filepath.Join(s.dataDir, "files")
 	if err := db.MakeDir(dir); err != nil { // the contents are no one else's business
-		return "", 0, err
+		return "", "", 0, err
 	}
 	tmp, err := os.CreateTemp(dir, "upload-*")
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
-	defer os.Remove(tmp.Name()) // nothing to remove once it has been moved into place
 	sum := sha256.New()
 	size, err = io.Copy(io.MultiWriter(tmp, sum), src)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return "", 0, err
+		os.Remove(tmp.Name())
+		return "", "", 0, err
 	}
-	hash = hex.EncodeToString(sum.Sum(nil))
-	final := s.blobPath(hash)
-	if _, err := os.Stat(final); err == nil {
-		return hash, size, nil
-	}
-	if err := db.MakeDir(filepath.Dir(final)); err != nil {
-		return "", 0, err
-	}
-	return hash, size, os.Rename(tmp.Name(), final)
+	return tmp.Name(), hex.EncodeToString(sum.Sum(nil)), size, nil
 }
 
-// dropBlob removes a content no file has any more.
-func (s *Server) dropBlob(hash string) {
+// placeBlobLocked moves a staged temporary file into its content-addressed
+// path if not already present. Caller must hold s.blobMu until the matching
+// database row is written so a concurrent delete cannot remove the blob first.
+func (s *Server) placeBlobLocked(tmpPath, hash string) error {
+	final := s.blobPath(hash)
+	if _, err := os.Stat(final); err == nil {
+		return nil
+	}
+	if err := db.MakeDir(filepath.Dir(final)); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, final)
+}
+
+// dropBlobLocked removes a content no file references any more. Caller must
+// hold s.blobMu.
+func (s *Server) dropBlobLocked(hash string) {
 	if used, err := s.db.HashInUse(hash); err != nil || used {
 		return
 	}
 	if err := os.Remove(s.blobPath(hash)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("attachments: %v", err)
+	}
+}
+
+// tidyUploads removes temporary upload-* files left in files/ by a crash once
+// they are older than staleUploadAge.
+func (s *Server) tidyUploads(now time.Time) {
+	dir := filepath.Join(s.dataDir, "files")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "upload-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) <= staleUploadAge {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("housekeeping: %v", err)
+		}
 	}
 }
 
@@ -379,16 +414,29 @@ func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place str
 		defer f.Close()
 		src = f
 	}
-	hash, size, err := s.keepBlob(src)
+	tmpPath, hash, size, err := s.stageBlob(src)
 	if err != nil {
+		log.Printf("attachments: %v", err)
+		return "не удалось сохранить на сервере"
+	}
+	defer os.Remove(tmpPath)
+
+	s.blobMu.Lock()
+	if err := s.placeBlobLocked(tmpPath, hash); err != nil {
+		s.blobMu.Unlock()
 		log.Printf("attachments: %v", err)
 		return "не удалось сохранить на сервере"
 	}
 	old, err := s.db.PutAttachment(p.ID, lang, place, hash, size, s.currentUser(r).ID)
 	if err != nil {
-		s.dropBlob(hash)
+		s.dropBlobLocked(hash)
+		s.blobMu.Unlock()
 		return err.Error()
 	}
+	if old != "" && old != hash {
+		s.dropBlobLocked(old)
+	}
+	s.blobMu.Unlock()
 	// it goes into the game, and a script there runs on every player's computer
 	file := logged(db.AttachmentDir(lang) + place)
 	switch {
@@ -400,7 +448,6 @@ func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place str
 		count.same++
 	default:
 		count.replaced++
-		s.dropBlob(old)
 		s.audit(r, "attachment replaced", "project=%s file=%s size=%d", p.Slug, file, size)
 	}
 	return ""
@@ -586,11 +633,16 @@ func (s *Server) attachDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := s.db.DeleteAttachment(p.ID, a.ID); err != nil {
+	s.blobMu.Lock()
+	deleted, err := s.db.DeleteAttachment(p.ID, a.ID)
+	if err == nil {
+		s.dropBlobLocked(deleted.Hash)
+	}
+	s.blobMu.Unlock()
+	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.dropBlob(a.Hash)
 	s.audit(r, "attachment deleted", "project=%s file=%s", p.Slug, logged(a.GamePath()))
 	s.setFlash(w, "ok", "Файл "+a.GamePath()+" удалён из вложений.")
 	http.Redirect(w, r, attachURL(p.Slug, a.Lang), http.StatusSeeOther)

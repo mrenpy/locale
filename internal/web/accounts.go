@@ -504,12 +504,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			failed()
 			return
 		}
-		tr, wait, first := s.accountLogins.take(strings.ToLower(username), now)
+		tr, wait, _ = s.accountLogins.take(strings.ToLower(username), now)
 		if tr == nil {
 			keep() // knocking on a locked account still counts against the address
-			if first {
-				log.Printf("login refused: ip=%s user=%s: the account waits after failed logins", ip, loggedName(username))
-			}
+			// logged on every refusal while ipLogins still lets the address
+			// through (bounded by ipLogins), so fail2ban sees single-account
+			// brute force past accountLogins' first 5 failures
+			log.Printf("login refused: ip=%s user=%s: the account waits after failed logins", ip, loggedName(username))
 			s.tooMany(w, r, wait, "Вход в этот аккаунт ненадолго закрыт: в него много раз подряд пытались войти с неверным паролем. Из браузера, в котором вы уже входили в этот аккаунт, войти можно и сейчас.")
 			return
 		}
@@ -769,10 +770,20 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	// counted; everyone else, from one address, only so often
 	invited := mode != RegistrationClosed && s.db.InviteValid(invite)
 	if !invited {
-		tr, wait, _ := s.ipRegistrations.take(addressKey(ip), time.Now())
+		now := time.Now()
+		tr, wait, _ := s.ipRegistrations.take(addressKey(ip), now)
 		if tr == nil {
 			s.tooMany(w, r, wait, "С этого адреса уже было много попыток регистрации.")
 			return
+		}
+		if key := networkKey(ip); key != "" {
+			ntr, nwait, _ := s.netRegistrations.take(key, now)
+			if ntr == nil {
+				tr.giveBack() // the network waits already; its addresses are not counted for that
+				s.tooMany(w, r, nwait, "Из этой сети уже было много попыток регистрации.")
+				return
+			}
+			ntr.keep()
 		}
 		tr.keep() // every attempt counts, the ones that make an account too
 	}
@@ -815,17 +826,17 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		back(problem)
 		return
 	}
-	// a taken name is known before the costly hashing, not after
-	if _, err := s.db.UserByName(username); err == nil {
-		back("Это имя уже занято.")
-		return
-	}
 	const tooMany = "Сейчас слишком много заявок ждут одобрения. Попробуйте позже или попросите у админа приглашение."
 	if !invited {
 		if n, _ := s.db.CountApplicants(); n >= pendingCap {
 			back(tooMany)
 			return
 		}
+	}
+	// a taken name is known before the costly hashing, not after
+	if _, err := s.db.UserByName(username); err == nil {
+		back("Это имя уже занято.")
+		return
 	}
 	release, ok := s.passwordSlot(w, r)
 	if !ok {
@@ -1110,9 +1121,11 @@ func (s *Server) StartHousekeeping() {
 			_ = s.db.DeleteOldResets()
 			_ = s.db.DeleteOldUsage()
 			s.db.DeleteExpiredSessions()
-			s.guesses.tidy(time.Now())
-			s.halfLogins.tidy(time.Now())
-			s.setup.tidy(time.Now())
+			now := time.Now()
+			s.tidyUploads(now)
+			s.guesses.tidy(now)
+			s.halfLogins.tidy(now)
+			s.setup.tidy(now)
 			select {
 			case <-s.stop:
 				return

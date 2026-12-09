@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -493,5 +494,117 @@ func TestFail2banFilterCatchesFailedLogins(t *testing.T) {
 	}
 	if got, want := strings.Join(banned, " "), "198.51.100.7 2001:db8::7 203.0.113.9"; got != want {
 		t.Errorf("the filter bans %q, want %q; the log:\n%s", got, want, logged.String())
+	}
+}
+
+// Hammering a single account with 15 failed logins from one IP must produce
+// enough failregex matches (>= 10, jail.d/locale.local's maxretry) to trigger
+// a ban even after accountLogins starts refusing attempts.
+func TestFail2banFilterCatchesSingleAccountBruteForce(t *testing.T) {
+	conf, err := os.ReadFile(filepath.Join("..", "..", "deploy", "linux", "fail2ban", "filter.d", "locale.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^failregex\s*=\s*(.+)$`).FindSubmatch(conf)
+	if m == nil {
+		t.Fatalf("no failregex in the filter:\n%s", conf)
+	}
+	expr := strings.Replace(string(m[1]), "%(__prefix_line)s", "", 1)
+	expr = strings.Replace(expr, "<HOST>", `([0-9A-Fa-f.:]+)`, 1)
+	filter := regexp.MustCompile(expr)
+
+	a := newApp(t, nil)
+	proxies, err := ParseProxies("127.0.0.1, ::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.srv.SetNetwork(Network{TrustedProxies: proxies})
+	logged := watchLog(t)
+
+	for i := 0; i < 15; i++ {
+		a.send(anonymous(), "POST", "/login", map[string]string{"X-Forwarded-For": "198.51.100.8"}, url.Values{"username": {"ann"}, "password": {"wrong-pass"}})
+	}
+
+	date := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d `)
+	hits := 0
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if sm := filter.FindStringSubmatch(date.ReplaceAllString(line, "")); sm != nil && sm[1] == "198.51.100.8" {
+			hits++
+		}
+	}
+	if hits < 10 {
+		t.Errorf("failregex matched only %d lines for 15 single-account failures (want >= 10); log:\n%s", hits, logged.String())
+	}
+}
+
+// HTTP 500 details are logged on the server and shown to admins, but non-admins
+// and anonymous visitors see a generic Russian error without internal paths.
+func TestInternalErrorsAreMaskedForNonAdmins(t *testing.T) {
+	a := newApp(t, nil)
+	_ = a.translator()
+	annUser, _ := a.db.UserByName("ann")
+	bobUser, _ := a.db.UserByName("bob")
+
+	const secretErr = "sqlite: /var/lib/locale/locale.db: database disk image is malformed"
+	logged := watchLog(t)
+
+	callFail := func(u *db.User) string {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/Game/russian", nil)
+		if u != nil {
+			req = req.WithContext(context.WithValue(req.Context(), ctxUser, u))
+		}
+		a.srv.fail(rec, req, http.StatusInternalServerError, secretErr)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("code = %d, want 500", rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	for name, u := range map[string]*db.User{"anonymous": nil, "translator": bobUser} {
+		body := callFail(u)
+		if strings.Contains(body, "/var/lib/locale") || strings.Contains(body, "sqlite") {
+			t.Errorf("%s saw raw internal error in HTTP 500 page", name)
+		}
+		if !strings.Contains(body, "Внутренняя ошибка сервера") {
+			t.Errorf("%s did not see generic server error message", name)
+		}
+	}
+	if adminBody := callFail(annUser); !strings.Contains(adminBody, secretErr) {
+		t.Errorf("admin did not see diagnostic error details")
+	}
+	if strings.Count(logged.String(), secretErr) != 3 {
+		t.Errorf("server log missed internal error details:\n%s", logged.String())
+	}
+}
+
+// Database errors in s.language and exportLang fail closed with HTTP 500
+// instead of returning a misleading 404 or exporting broken markup.
+func TestLanguageAndExportFailClosedOnDBError(t *testing.T) {
+	a := newApp(t, nil)
+	annUser, _ := a.db.UserByName("ann")
+	p, _ := a.db.ProjectBySlug("Game")
+	a.db.Close()
+
+	// s.language must return 500, not 404 "нет языка"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/Game/russian", nil)
+	req.SetPathValue("lang", "russian")
+	req = req.WithContext(context.WithValue(req.Context(), ctxUser, annUser))
+	if _, _, ok := a.srv.language(rec, req, p); ok || rec.Code != http.StatusInternalServerError {
+		t.Errorf("language on DB error: ok=%v HTTP %d, want false / 500", ok, rec.Code)
+	}
+
+	// exportLang must fail with 500 when IssueCounts errors even if
+	// AllStringsForExport could still read the rows (fail closed, never skip QA).
+	a2 := newApp(t, nil)
+	if _, err := a2.db.Exec(`DROP TABLE translations;
+		CREATE TABLE translations(string_id INTEGER, language TEXT, text TEXT);
+		INSERT INTO translations VALUES(2, 'russian', 'Эй… {i}не закрыт')`); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := a2.fetch(a2.client, "GET", "/Game/russian/export", nil)
+	if code != http.StatusInternalServerError {
+		t.Errorf("exportLang when IssueCounts fails: HTTP %d (body len %d), want 500", code, len(body))
 	}
 }

@@ -137,10 +137,11 @@ func (d *DB) ApplyReplace(projectID int64, lang string, o ReplaceOptions, userID
 			continue
 		}
 		var status string
-		if err := tx.QueryRow(`SELECT status FROM translations WHERE string_id = ? AND language = ?`, h.ID, lang).Scan(&status); err != nil {
+		var machine bool
+		if err := tx.QueryRow(`SELECT status, machine FROM translations WHERE string_id = ? AND language = ?`, h.ID, lang).Scan(&status, &machine); err != nil {
 			return 0, 0, err
 		}
-		if err := addHistory(tx, h.ID, lang, h.After, status, userID, SourceReplace); err != nil {
+		if err := addVersion(tx, h.ID, lang, h.After, status, userID, SourceReplace, machine); err != nil {
 			return 0, 0, err
 		}
 		translations++

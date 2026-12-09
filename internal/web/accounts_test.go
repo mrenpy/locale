@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -125,8 +126,8 @@ func TestFailedLoginsAreThrottled(t *testing.T) {
 	if code != http.StatusTooManyRequests || !strings.Contains(page, "Вход в этот аккаунт ненадолго закрыт") || !strings.Contains(page, "через 1 минуту") {
 		t.Errorf("a locked account: HTTP %d", code)
 	}
-	a.loginAs("ann", "test-pass") // turned away again: once in the log is enough
-	if !strings.Contains(logged.String(), `login failed: ip=127.0.0.1 user="ann"`) || strings.Count(logged.String(), "the account waits") != 1 {
+	a.loginAs("ann", "test-pass") // turned away again: logged for fail2ban while ipLogins still lets it through
+	if !strings.Contains(logged.String(), `login failed: ip=127.0.0.1 user="ann"`) || strings.Count(logged.String(), "the account waits") != 2 {
 		t.Errorf("the log:\n%s", logged.String())
 	}
 	if n := checks.Load(); n != 3 {
@@ -946,6 +947,50 @@ func TestRegistrationOnTheInternet(t *testing.T) {
 	}
 }
 
+// When the pending queue is full, registration rejects the request before
+// checking UserByName so taken usernames are not leaked; and attempts from
+// distinct addresses in one IPv6 /48 network are capped by a network throttle.
+func TestRegistrationNetworkLimitAndPendingCapOrder(t *testing.T) {
+	a := newApp(t, nil)
+	proxies, err := ParseProxies("127.0.0.1, ::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.srv.SetNetwork(Network{TrustedProxies: proxies})
+	a.db.SetSetting(SettingRegistration, RegistrationOpen)
+
+	// 1. Fill the pending queue to pendingCap, then submit the existing name "ann":
+	// must get the queue-full message rather than revealing that "ann" is taken.
+	for i := 0; i < pendingCap; i++ {
+		if _, err := a.db.CreateApplicant(fmt.Sprintf("waiter%d", i), quickHash("x"), pendingCap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := anonymous()
+	a.send(c, "POST", "/register", map[string]string{"X-Forwarded-For": "198.51.100.40"},
+		url.Values{"username": {"ann"}, "password": {"long-enough"}})
+	_, _, page := a.fetch(c, "GET", "/register", nil)
+	if msg := flashOf(page); !strings.Contains(msg, "слишком много заявок") || strings.Contains(msg, "уже занято") {
+		t.Errorf("registration with taken name when queue is full: %q", msg)
+	}
+
+	// 2. Different IPv6 addresses inside one /48 must hit the network cap
+	// even though each individual IP makes only one request.
+	hit429 := false
+	for i := 1; i <= 60; i++ {
+		ip := fmt.Sprintf("2001:db8:cafe:%x::1", i)
+		resp, _ := a.send(anonymous(), "POST", "/register", map[string]string{"X-Forwarded-For": ip},
+			url.Values{"username": {"x"}, "password": {"x"}})
+		if resp.StatusCode == http.StatusTooManyRequests {
+			hit429 = true
+			break
+		}
+	}
+	if !hit429 {
+		t.Errorf("60 registration attempts from one IPv6 /48 never hit 429")
+	}
+}
+
 // Requests nobody answered go after two weeks; an account an admin set to
 // wait stays.
 func TestHousekeeping(t *testing.T) {
@@ -957,6 +1002,24 @@ func TestHousekeeping(t *testing.T) {
 	a.db.Exec(`UPDATE users SET created_at = datetime('now', '-30 days') WHERE username IN ('asked-long-ago', 'paused')`)
 	a.db.Exec(`UPDATE users SET applied_at = datetime('now', '-15 days') WHERE username = 'asked-long-ago'`)
 
+	// orphaned temporary upload-* files older than 2 hours are swept; fresh ones stay
+	filesDir := filepath.Join(a.dataDir, "files")
+	if err := os.MkdirAll(filesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleUpload := filepath.Join(filesDir, "upload-stale")
+	freshUpload := filepath.Join(filesDir, "upload-fresh")
+	if err := os.WriteFile(staleUpload, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(freshUpload, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(staleUpload, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
 	a.srv.StartHousekeeping()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := a.db.UserByName("asked-long-ago"); err != nil {
@@ -965,6 +1028,18 @@ func TestHousekeeping(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("a request two weeks old is still there")
 		}
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(staleUpload); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("orphaned upload-* file older than 2h was not removed by housekeeping")
+			break
+		}
+	}
+	if _, err := os.Stat(freshUpload); err != nil {
+		t.Errorf("fresh upload-* file was removed: %v", err)
 	}
 	for _, name := range []string{"asked-today", "paused"} {
 		if _, err := a.db.UserByName(name); err != nil {

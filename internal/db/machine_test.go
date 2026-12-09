@@ -126,3 +126,42 @@ func TestMachineTranslations(t *testing.T) {
 		t.Errorf("after an overwriting import: %+v", tr)
 	}
 }
+
+// Search-and-replace over a model's translation keeps the machine flag in
+// translation_history as well as in translations, so undoing a person's later
+// edit brings the line back to the "От модели" tab.
+func TestReplacePreservesMachineFlagAcrossRevert(t *testing.T) {
+	d := open(t)
+	ann, _ := d.CreateUser("ann", "x", "admin")
+	bob, _ := d.CreateUser("bob", "x", "translator")
+	pid, _ := d.CreateProject("Game")
+	importTL(t, d, pid, tl, false)
+	rows, err := d.FileStrings(pid, "russian", "script.rpy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder := rows[1]
+
+	if n, _, err := d.SaveMachineTranslations("russian", []MachineLine{{StringID: placeholder.ID, Text: "Текст-заглушка."}}, ann); err != nil || n != 1 {
+		t.Fatalf("model: %d, %v", n, err)
+	}
+	if n, _, err := d.ApplyReplace(pid, "russian", ReplaceOptions{Find: "заглушка", Replace: "затычка"}, ann); err != nil || n != 1 {
+		t.Fatalf("replace: %d, %v", n, err)
+	}
+	if err := d.SetTranslation(placeholder.ID, "russian", "Правка боба.", "translated", bob, SourceEdit); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := d.RevertEdits(bob, "", ann); err != nil || n != 1 {
+		t.Fatalf("revert: %d, %v", n, err)
+	}
+	tr, err := d.TranslationFor(placeholder.ID, "russian")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Text != "Текст-затычка." || !tr.Machine {
+		t.Errorf("after revert of edit over replaced machine translation: %+v, want Text=%q Machine=true", tr, "Текст-затычка.")
+	}
+	if n, _ := d.MachineCount(pid, "russian", ""); n != 1 {
+		t.Errorf("MachineCount after revert = %d, want 1", n)
+	}
+}

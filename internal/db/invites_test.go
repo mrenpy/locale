@@ -123,9 +123,15 @@ func TestStaleApplicants(t *testing.T) {
 func TestSessionsByWayOpened(t *testing.T) {
 	d := open(t)
 	u, _ := d.CreateUser("ann", "x", "admin")
-	d.CreateSession("plain", u, time.Hour, false)
-	d.CreateSession("secure", u, time.Hour, true)
-	d.CreateSession("other", u, time.Hour, true)
+	if err := d.OpenSession("plain", u, "x", "", time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.OpenSession("secure", u, "x", "", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.OpenSession("other", u, "x", "", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
 	if n, err := d.EndPlainSessions(); err != nil || n != 1 {
 		t.Errorf("ended %d, %v", n, err)
 	}

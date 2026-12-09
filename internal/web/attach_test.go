@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"locale/internal/db"
@@ -478,5 +479,76 @@ func TestImportWholeTLFolder(t *testing.T) {
 	msg = a.importFolder(a.translator(), map[string]string{"tl/russian/ending.rpy": endingTL, "tl/russian/gui/bob.png": "x", "tl/russian/zz_bob.rpy": patchRPY})
 	if !strings.Contains(msg, "Импорт переводов: 1 файл") || !strings.Contains(msg, "в папке 2: вложения добавляет только админ") || len(a.attached()) != 4 {
 		t.Errorf("a translator's folder: %q, %d files", msg, len(a.attached()))
+	}
+}
+
+// Concurrent uploads and deletions of attachments sharing the same SHA-256
+// content must never delete the blob on disk while a live DB row still points
+// to it.
+func TestConcurrentAttachUploadAndDeleteKeepsSharedBlob(t *testing.T) {
+	a := newApp(t, nil)
+	a.post("/new", url.Values{"name": {"Other"}})
+	other, err := a.db.ProjectBySlug("Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const payload = "shared-attachment-content-for-race-test"
+	sum := sha256.Sum256([]byte(payload))
+	hash := hex.EncodeToString(sum[:])
+
+	// Seed project 1 with the blob first
+	a.attach(a.client, "", "gui", map[string]string{"shared.png": payload}, nil)
+	if !a.kept(payload) {
+		t.Fatalf("seed blob not kept")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// Worker 1 repeatedly deletes and re-adds the attachment in Game
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if list, err := a.db.Attachments(1); err == nil {
+				for _, f := range list {
+					a.fetch(a.client, "POST", "/Game/attachments/delete", url.Values{"id": {strconv.FormatInt(f.ID, 10)}})
+				}
+			}
+			a.attach(a.client, "", "gui", map[string]string{"shared.png": payload}, nil)
+		}
+	}()
+	// Worker 2 repeatedly adds and deletes the same content in Other
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			mw.WriteField("dir", "gui")
+			part, _ := mw.CreateFormFile("files", "shared.png")
+			io.WriteString(part, payload)
+			mw.Close()
+			resp, err := a.client.Post(a.url+"/Other/attachments", mw.FormDataContentType(), &body)
+			if err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+			if list, err := a.db.Attachments(other.ID); err == nil {
+				for _, f := range list {
+					a.fetch(a.client, "POST", "/Other/attachments/delete", url.Values{"id": {strconv.FormatInt(f.ID, 10)}})
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
+	// After both workers finish, Game holds a live row for payload: the blob must exist on disk.
+	used, err := a.db.HashInUse(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !used {
+		t.Fatalf("expected live attachment referencing hash")
+	}
+	if !a.kept(payload) {
+		t.Errorf("shared blob disappeared from disk while still referenced in DB")
 	}
 }

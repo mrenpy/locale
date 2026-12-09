@@ -531,15 +531,6 @@ func (d *DB) ChangePassword(id int64, oldHash, newHash string) (bool, error) {
 	return n > 0, err
 }
 
-// CreateSession opens a session; secure says it was opened over HTTPS.
-func (d *DB) CreateSession(token string, userID int64, ttl time.Duration, secure bool) error {
-	d.DeleteExpiredSessions()
-	now := time.Now()
-	_, err := d.Exec(`INSERT INTO sessions(token, user_id, expires_at, secure, confirmed_at, hashed) VALUES(?,?,?,?,?,1)`,
-		sessionHash(token), userID, now.Add(ttl).Unix(), secure, now.Unix())
-	return err
-}
-
 // EndPlainSessions ends the sessions opened over plain HTTP: once the server
 // is served over HTTPS, their tokens are known to have travelled where
 // anyone on the way could read them. It returns how many there were.
@@ -2033,19 +2024,28 @@ type Suggestion struct {
 	StringID    int64
 }
 
-// FindSuggestions returns distinct translations into lang of other strings
-// with exactly the same source text, from this project (repeated lines) and
-// from other projects. Translations used in this project come first.
-func (d *DB) FindSuggestions(s *String, lang string, limit int) ([]Suggestion, error) {
+// FindSuggestions returns distinct translations into lang of other live
+// strings with exactly the same source text, from this project (repeated
+// lines) and from other projects the user may access (every project for an
+// admin, only projects they are a member of for everyone else). Translations
+// used in this project come first.
+func (d *DB) FindSuggestions(s *String, lang string, limit int, userID int64, isAdmin bool) ([]Suggestion, error) {
 	if lang == "" || s.SourceText == "" {
 		return nil, nil
 	}
-	rows, err := d.read.Query(`SELECT t.text, s.id, s.project_id, p.name, p.slug, s.num
+	q := `SELECT t.text, s.id, s.project_id, p.name, p.slug, s.num
 		FROM strings s
 		JOIN projects p ON p.id = s.project_id
 		JOIN translations t ON t.string_id = s.id AND t.language = ?
-		WHERE s.source_text = ? AND s.id != ? AND t.text != ''
-		ORDER BY s.project_id != ?, s.id LIMIT 200`, lang, s.SourceText, s.ID, s.ProjectID)
+		WHERE s.source_text = ? AND s.id != ? AND s.obsolete = 0 AND t.text != ''`
+	args := []any{lang, s.SourceText, s.ID}
+	if !isAdmin {
+		q += ` AND (s.project_id = ? OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = s.project_id AND pm.user_id = ?))`
+		args = append(args, s.ProjectID, userID)
+	}
+	q += ` ORDER BY s.project_id != ?, s.id LIMIT 200`
+	args = append(args, s.ProjectID)
+	rows, err := d.read.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

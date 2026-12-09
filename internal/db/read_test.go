@@ -189,7 +189,7 @@ func TestConcurrentConnectionsAvoidBusySnapshot(t *testing.T) {
 func TestHealthyAndPageHelpersReadWhileAWriteRuns(t *testing.T) {
 	d := open(t)
 	uid, _ := d.CreateUser("ann", "x", "admin")
-	if err := d.CreateSession("read-tok", uid, time.Hour, true); err != nil {
+	if err := d.OpenSession("read-tok", uid, "x", "", time.Hour, true); err != nil {
 		t.Fatal(err)
 	}
 	pid, _ := d.CreateProject("Game")

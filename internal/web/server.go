@@ -82,6 +82,7 @@ type Server struct {
 	backupDir  string
 	backupKeep int // days of copies to keep (db.Backup); 0: automatic copies are off
 	backupMu   sync.Mutex
+	blobMu     sync.Mutex // serializes files/<sha256> placement/removal with DB attachment refs
 
 	// passwords being checked or hashed, at most one per processor (limits.go)
 	hashSlots chan struct{}
@@ -107,7 +108,7 @@ type Server struct {
 
 	// knocking at the door (accounts.go)
 	ipLogins, netLogins, accountLogins, deviceLogins *throttle
-	ipRegistrations                                  *throttle
+	ipRegistrations, netRegistrations                *throttle
 	guesses                                          *guesses
 	deviceKey                                        []byte
 
@@ -207,6 +208,7 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	s.deviceLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
 	s.guesses = newGuesses()
 	s.ipRegistrations = newThrottle(10, 10*time.Minute, 6*time.Hour, 24*time.Hour)
+	s.netRegistrations = newThrottle(50, 10*time.Minute, 6*time.Hour, 24*time.Hour)
 	// wrong codes from an app: 5 for an account, or for a browser known to
 	// it, then waits as for passwords
 	s.halfLogins = newHalfLogins()
@@ -499,6 +501,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg stri
 	if code >= 500 && code != http.StatusServiceUnavailable {
 		log.Printf("%s %s from %s: %s", loggedMethod(r), loggedPath(r), s.clientIP(r), msg)
 	}
+	shown := msg
+	if code >= 500 && code != http.StatusServiceUnavailable && !s.isAdmin(s.currentUser(r)) {
+		shown = "Внутренняя ошибка сервера. Попробуйте позже или сообщите админу."
+	}
 	title := "Ошибка"
 	switch code {
 	case http.StatusForbidden:
@@ -512,7 +518,7 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, code int, msg stri
 	case http.StatusServiceUnavailable:
 		title = "Сервер занят"
 	}
-	s.pageStatus(w, r, code, "error", map[string]any{"Title": title, "Code": code, "Message": msg})
+	s.pageStatus(w, r, code, "error", map[string]any{"Title": title, "Code": code, "Message": shown})
 }
 
 // ---------- wording ----------
@@ -808,7 +814,12 @@ func filterFrom(lang string, q url.Values, langs []string) db.Filter {
 // a save would then land. Without {lang} it is the first language. On failure
 // the response has been written.
 func (s *Server) language(w http.ResponseWriter, r *http.Request, p *db.Project) (lang string, langs []string, ok bool) {
-	langs, _ = s.db.ListLanguages(p.ID)
+	var err error
+	langs, err = s.db.ListLanguages(p.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return "", nil, false
+	}
 	lang = r.PathValue("lang")
 	switch {
 	case lang == "" && len(langs) > 0:
@@ -1897,7 +1908,12 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	// Markup the game cannot read is better met here than in the game: show
 	// the lines first. The list has a button to export regardless.
 	if r.URL.Query().Get("force") != "1" {
-		if problems, _, _ := s.db.IssueCounts(p.ID, lang, ""); problems > 0 {
+		problems, _, err := s.db.IssueCounts(p.ID, lang, "")
+		if err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if problems > 0 {
 			s.setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
 				plural(problems, "перевод", "перевода", "переводов")))
 			http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: lang, Status: db.StatusErrors}, 1), http.StatusSeeOther)
@@ -2203,13 +2219,18 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	}
 	s.stopFileJobs(p.ID, "")
 	// the contents of its attachments are on disk, and go once nothing else has them
+	s.blobMu.Lock()
 	contents, _ := s.db.AttachmentHashes(p.ID)
-	if err := s.db.DeleteProject(p.ID); err != nil {
+	err := s.db.DeleteProject(p.ID)
+	if err == nil {
+		for _, hash := range contents {
+			s.dropBlobLocked(hash)
+		}
+	}
+	s.blobMu.Unlock()
+	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
-	}
-	for _, hash := range contents {
-		s.dropBlob(hash)
 	}
 	s.audit(r, "project deleted", "project=%s name=%s", p.Slug, logged(p.Name))
 	s.setFlash(w, "ok", "Проект «"+p.Name+"» удалён."+s.copyNote())
@@ -2309,7 +2330,7 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	found, _ := s.db.FindSuggestions(row, f.Lang, 8)
+	found, _ := s.db.FindSuggestions(row, f.Lang, 8, u.ID, s.isAdmin(u))
 	suggestions := make([]sugg, len(found))
 	for i, sg := range found {
 		suggestions[i].Suggestion = sg

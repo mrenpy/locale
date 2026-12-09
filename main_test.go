@@ -545,7 +545,9 @@ func TestAccountCommands(t *testing.T) {
 	if ann.Role != "admin" || bob.Role != "translator" || bcrypt.CompareHashAndPassword([]byte(ann.PassHash), []byte("long-enough")) != nil {
 		t.Errorf("made: %+v %+v", ann, bob)
 	}
-	d.CreateSession("ann-session", ann.ID, time.Hour, true)
+	if err := d.OpenSession("ann-session", ann.ID, ann.PassHash, "", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
 	d.Close()
 
 	for _, c := range []struct {
@@ -659,7 +661,9 @@ func TestTOTPOffCommand(t *testing.T) {
 	}
 	ann, _ := d.UserByName("ann")
 	d.SetTOTP(ann.ID, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", 1, []string{"h1", "h2"})
-	d.CreateSession("ann-session", ann.ID, time.Hour, true)
+	if err := d.OpenSession("ann-session", ann.ID, ann.PassHash, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
 	d.Close()
 
 	if out, err := run("totp-off", "ann"); err != nil || !strings.Contains(out, "Вход с кодом для ann выключен") || !strings.Contains(out, "Админу") {
