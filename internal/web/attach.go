@@ -395,13 +395,25 @@ func readUpload(fh *multipart.FileHeader) (data []byte, problem string) {
 // says in the user's words why the file was not taken.
 func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place string, fh *multipart.FileHeader, data []byte,
 	generated map[string]bool, used *int64, count *attachCount) (problem string) {
+	incoming := fh.Size
+	if data != nil {
+		incoming = int64(len(data))
+	}
 	switch {
-	case fh.Size > attachMaxFile:
+	case incoming > attachMaxFile:
 		return "больше " + sizeLimit(attachMaxFile)
-	case *used+fh.Size > attachMaxProject:
-		return "вложениям проекта отведено " + sizeLimit(attachMaxProject) + ", и места не осталось"
 	case lang != "" && generated[strings.ToLower(place)]:
 		return "файл с таким именем locale собирает сам из переводов строк"
+	}
+	var prevSize int64
+	if existing, err := s.db.AttachmentByPath(p.ID, lang, place); err == nil {
+		prevSize = existing.Size
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("attachments: %v", err)
+		return "не удалось сохранить на сервере"
+	}
+	if *used-prevSize+incoming > attachMaxProject {
+		return "вложениям проекта отведено " + sizeLimit(attachMaxProject) + ", и места не осталось"
 	}
 	var src io.Reader
 	if data != nil {
@@ -422,6 +434,31 @@ func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place str
 	defer os.Remove(tmpPath)
 
 	s.blobMu.Lock()
+	// Recheck the project quota against the live database under blobMu so
+	// concurrent uploads cannot slip past the cap and replacements are
+	// charged only the net change in size.
+	liveUsed, _, err := s.db.AttachmentsSize(p.ID)
+	if err != nil {
+		s.blobMu.Unlock()
+		log.Printf("attachments: %v", err)
+		return "не удалось сохранить на сервере"
+	}
+	var livePrev int64
+	if existing, err := s.db.AttachmentByPath(p.ID, lang, place); err == nil {
+		livePrev = existing.Size
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		s.blobMu.Unlock()
+		log.Printf("attachments: %v", err)
+		return "не удалось сохранить на сервере"
+	}
+	if size > attachMaxFile {
+		s.blobMu.Unlock()
+		return "больше " + sizeLimit(attachMaxFile)
+	}
+	if liveUsed-livePrev+size > attachMaxProject {
+		s.blobMu.Unlock()
+		return "вложениям проекта отведено " + sizeLimit(attachMaxProject) + ", и места не осталось"
+	}
 	if err := s.placeBlobLocked(tmpPath, hash); err != nil {
 		s.blobMu.Unlock()
 		log.Printf("attachments: %v", err)
@@ -437,12 +474,12 @@ func (s *Server) storeAttachment(r *http.Request, p *db.Project, lang, place str
 		s.dropBlobLocked(old)
 	}
 	s.blobMu.Unlock()
+	*used = liveUsed - livePrev + size
 	// it goes into the game, and a script there runs on every player's computer
 	file := logged(db.AttachmentDir(lang) + place)
 	switch {
 	case old == "":
 		count.added++
-		*used += size
 		s.audit(r, "attachment added", "project=%s file=%s size=%d", p.Slug, file, size)
 	case old == hash:
 		count.same++

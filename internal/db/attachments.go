@@ -85,6 +85,18 @@ func (d *DB) Attachment(projectID, id int64) (*Attachment, error) {
 	return &a, nil
 }
 
+// AttachmentByPath returns the file at a place of the project (lang "") or of
+// a language; sql.ErrNoRows if nothing is there.
+func (d *DB) AttachmentByPath(projectID int64, lang, path string) (*Attachment, error) {
+	a, err := scanAttachment(d.QueryRow(`SELECT `+attachmentColumns+` FROM attachments a
+		LEFT JOIN users u ON u.id = a.added_by
+		WHERE a.project_id = ? AND a.language = ? AND a.path_key = ?`, projectID, lang, pathKey(path)))
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 // PutAttachment records a file at a place, instead of the one that was there
 // if there was one. It returns the hash of the content the place held before,
 // "" for a new place: the caller keeps the contents and may have one to drop.

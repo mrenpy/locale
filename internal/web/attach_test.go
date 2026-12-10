@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"locale/internal/db"
 )
@@ -479,6 +480,227 @@ func TestImportWholeTLFolder(t *testing.T) {
 	msg = a.importFolder(a.translator(), map[string]string{"tl/russian/ending.rpy": endingTL, "tl/russian/gui/bob.png": "x", "tl/russian/zz_bob.rpy": patchRPY})
 	if !strings.Contains(msg, "Импорт переводов: 1 файл") || !strings.Contains(msg, "в папке 2: вложения добавляет только админ") || len(a.attached()) != 4 {
 		t.Errorf("a translator's folder: %q, %d files", msg, len(a.attached()))
+	}
+}
+
+// Re-importing a tl folder replaces existing language attachments at the same
+// (project, language, path), updates the database and full archive, removes
+// unreferenced old blobs from disk while preserving shared blobs, enforces
+// project quota by net size delta, preserves security checks (translator and
+// unconfirmed admin cannot add or replace), keeps the generated-translation
+// filename guard, and logs audit events.
+func TestReimportTLFolderReplacesAttachments(t *testing.T) {
+	a := newApp(t, nil)
+	german := strings.ReplaceAll(sampleTL, "translate russian", "translate german")
+	logged := watchLog(t)
+
+	importOrdered := func(c *http.Client, files [][2]string) string {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		mw.WriteField("autofill", "1")
+		for _, f := range files {
+			h := textproto.MIMEHeader{}
+			h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "folder", "filename": f[0]}))
+			h.Set("Content-Type", "application/octet-stream")
+			part, _ := mw.CreatePart(h)
+			io.WriteString(part, f[1])
+		}
+		mw.Close()
+		resp, err := c.Post(a.url+"/Game/import", mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		page, _ := io.ReadAll(resp.Body)
+		return flashOf(string(page))
+	}
+
+	// 1. Confirmed admin imports tl folder with translations and attachments,
+	// including one blob shared across two languages.
+	msg := importOrdered(a.client, [][2]string{
+		{"tl/russian/script.rpy", sampleTL},
+		{"tl/russian/gui/menu.png", "PNG-menu-v1"},
+		{"tl/russian/fonts/font.ttf", "TTF-font-v1"},
+		{"tl/russian/gui/shared.png", "PNG-shared"},
+		{"tl/german/script.rpy", german},
+		{"tl/german/gui/shared.png", "PNG-shared"},
+	})
+	if !strings.Contains(msg, "Вложения языков: добавлено 4.") {
+		t.Fatalf("first import flash: %q", msg)
+	}
+	if !a.kept("PNG-menu-v1") || !a.kept("TTF-font-v1") || !a.kept("PNG-shared") {
+		t.Fatalf("expected initial attachment blobs on disk")
+	}
+	lines := auditLines(t, logged)
+	if !strings.Contains(strings.Join(lines, "\n"), "audit: attachment added:") {
+		t.Errorf("missing attachment added audit line: %v", lines)
+	}
+	logged.Reset()
+
+	// 2. Confirmed admin re-imports the same tl folder (without overwrite=1)
+	// with modified menu.png and russian/shared.png, and unchanged font.ttf.
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/script.rpy", sampleTL},
+		{"tl/russian/GUI/Menu.png", "PNG-menu-v2-updated"},
+		{"tl/russian/fonts/font.ttf", "TTF-font-v1"},
+		{"tl/russian/gui/shared.png", "PNG-ru-only"},
+	})
+	if !strings.Contains(msg, "Вложения языков: добавлено 0, заменено 2, уже были такими же: 1.") {
+		t.Fatalf("re-import flash: %q", msg)
+	}
+	have := a.attached()
+	if len(have) != 4 {
+		t.Fatalf("expected 4 attachments after replacement, got %d: %v", len(have), have)
+	}
+	menu, ok := have["game/tl/russian/GUI/Menu.png"]
+	if !ok {
+		t.Fatalf("replaced menu attachment missing (or path casing not updated): %v", have)
+	}
+	wantSum := sha256.Sum256([]byte("PNG-menu-v2-updated"))
+	if menu.Hash != hex.EncodeToString(wantSum[:]) || menu.Size != int64(len("PNG-menu-v2-updated")) {
+		t.Errorf("menu DB row not updated: %+v", menu)
+	}
+	// Download endpoint and full archive must serve the updated content.
+	if code, _, body := a.fetch(a.client, "GET", "/Game/attachments/"+strconv.FormatInt(menu.ID, 10), nil); code != http.StatusOK || body != "PNG-menu-v2-updated" {
+		t.Errorf("download replaced attachment: HTTP %d, body=%q", code, body)
+	}
+	files, _ := a.archive("/Game/russian/export?format=full")
+	if files["game/tl/russian/GUI/Menu.png"] != "PNG-menu-v2-updated" || files["game/tl/russian/gui/shared.png"] != "PNG-ru-only" {
+		t.Errorf("full archive does not hold updated attachments: %v", files)
+	}
+	// Old unreferenced blob is removed; shared blob still referenced by german stays.
+	if a.kept("PNG-menu-v1") {
+		t.Errorf("old unreferenced blob PNG-menu-v1 still on disk")
+	}
+	if !a.kept("PNG-menu-v2-updated") || !a.kept("PNG-ru-only") {
+		t.Errorf("new attachment blobs missing from disk")
+	}
+	if !a.kept("PNG-shared") {
+		t.Errorf("shared blob PNG-shared was removed while german still references it")
+	}
+	// Audit log must record replacement for the two modified files only.
+	auditText := strings.Join(auditLines(t, logged), "\n")
+	if !strings.Contains(auditText, "audit: attachment replaced:") || !strings.Contains(auditText, "game/tl/russian/GUI/Menu.png") ||
+		!strings.Contains(auditText, "game/tl/russian/gui/shared.png") {
+		t.Errorf("missing attachment replaced audit lines:\n%s", auditText)
+	}
+	if strings.Contains(auditText, "font.ttf") {
+		t.Errorf("unchanged font.ttf should not be audited as replaced:\n%s", auditText)
+	}
+
+	// 3. Generated-translation filename guard still rejects non-translation script.rpy
+	// while replacing legitimate attachments in the same folder import.
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/script.rpy", patchRPY},
+		{"tl/russian/fonts/font.ttf", "TTF-font-v2"},
+	})
+	if !strings.Contains(msg, "locale собирает сам из переводов строк") || !strings.Contains(msg, "заменено 1") {
+		t.Errorf("generated filename guard + replacement flash: %q", msg)
+	}
+	if _, bad := a.attached()["game/tl/russian/script.rpy"]; bad {
+		t.Errorf("generated script.rpy must not be stored as an attachment")
+	}
+	if a.kept("TTF-font-v1") || !a.kept("TTF-font-v2") {
+		t.Errorf("font.ttf blob was not swapped cleanly")
+	}
+
+	// 4. Security invariants: translator and unconfirmed admin cannot replace or add attachments.
+	bob := a.translator()
+	msg = importOrdered(bob, [][2]string{
+		{"tl/russian/script.rpy", sampleTL},
+		{"tl/russian/GUI/Menu.png", "PNG-by-bob"},
+		{"tl/russian/gui/bob.png", "PNG-bob-new"},
+	})
+	if !strings.Contains(msg, "вложения добавляет только админ") || a.kept("PNG-by-bob") || a.kept("PNG-bob-new") {
+		t.Errorf("translator must not replace or add attachments: %q", msg)
+	}
+	if a.attached()["game/tl/russian/GUI/Menu.png"].Hash != menu.Hash {
+		t.Errorf("translator modified existing attachment")
+	}
+
+	// Expire admin password confirmation: unconfirmed admin must not replace or add.
+	if _, err := a.db.Exec(`UPDATE sessions SET confirmed_at = ?`, time.Now().Add(-confirmFor-time.Minute).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/script.rpy", sampleTL},
+		{"tl/russian/GUI/Menu.png", "PNG-unconfirmed"},
+		{"tl/russian/gui/unconfirmed.png", "PNG-unconfirmed-new"},
+	})
+	if !strings.Contains(msg, "нужно подтвердить пароль") || a.kept("PNG-unconfirmed") || a.kept("PNG-unconfirmed-new") {
+		t.Errorf("unconfirmed admin must not replace or add attachments: %q", msg)
+	}
+	if a.attached()["game/tl/russian/GUI/Menu.png"].Hash != menu.Hash {
+		t.Errorf("unconfirmed admin modified existing attachment")
+	}
+	// Restore password confirmation for quota checks.
+	if _, err := a.db.Exec(`UPDATE sessions SET confirmed_at = ?`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Project quota accounting on replacement:
+	// Set existing menu.png recorded size so the project sits 5 bytes below the 1 GB cap.
+	usedNow, _, err := a.db.AttachmentsSize(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSize := usedNow - menu.Size
+	nearCapMenuSize := attachMaxProject - 5 - otherSize
+	if _, err := a.db.Exec(`UPDATE attachments SET size = ? WHERE id = ?`, nearCapMenuSize, menu.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing menu.png with a 31-byte file shrinks net project usage and must succeed
+	// (even though used + 31 > attachMaxProject).
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/GUI/Menu.png", "PNG-menu-v3-replaces-near-quota"},
+	})
+	if !strings.Contains(msg, "Вложения языков: добавлено 0, заменено 1.") {
+		t.Fatalf("replacement near 1 GB quota should succeed, got flash: %q", msg)
+	}
+	if a.kept("PNG-menu-v2-updated") || !a.kept("PNG-menu-v3-replaces-near-quota") {
+		t.Errorf("blob swap near quota failed")
+	}
+
+	// Now fill the cap via german/shared.png so total used == attachMaxProject,
+	// with menu.png holding 100 bytes. Replacing menu.png with 101 bytes must fail,
+	// while shrinking menu.png to 10 bytes frees 90 bytes for a 50-byte new file
+	// in the very same tl folder upload.
+	germanShared := a.attached()["game/tl/german/gui/shared.png"]
+	menu = a.attached()["game/tl/russian/GUI/Menu.png"]
+	usedNow, _, _ = a.db.AttachmentsSize(1)
+	rest := usedNow - germanShared.Size - menu.Size
+	if _, err := a.db.Exec(`UPDATE attachments SET size = ? WHERE id = ?`, 100, menu.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE attachments SET size = ? WHERE id = ?`, attachMaxProject-rest-100, germanShared.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Exceeding the net cap by 1 byte must be rejected and leave menu.png intact.
+	tooBig := strings.Repeat("X", 101)
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/GUI/Menu.png", tooBig},
+	})
+	if !strings.Contains(msg, "места не осталось") || a.kept(tooBig) {
+		t.Errorf("replacement exceeding net quota should be rejected: %q", msg)
+	}
+	// Shrinking menu.png from 100 to 10 bytes frees 90 bytes, so a 50-byte new file
+	// in the same upload must succeed too.
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/GUI/Menu.png", "0123456789"},
+		{"tl/russian/gui/freed.png", strings.Repeat("A", 50)},
+	})
+	if !strings.Contains(msg, "Вложения языков: добавлено 1, заменено 1.") || !a.kept("0123456789") || !a.kept(strings.Repeat("A", 50)) {
+		t.Errorf("shrinking replacement + new file in same upload failed: %q", msg)
+	}
+	// Conversely, growing menu.png from 10 to 45 bytes leaves only 5 bytes free,
+	// so a 20-byte file later in the same upload must be rejected (no *used drift).
+	msg = importOrdered(a.client, [][2]string{
+		{"tl/russian/GUI/Menu.png", strings.Repeat("B", 45)},
+		{"tl/russian/gui/overflow.png", strings.Repeat("C", 20)},
+	})
+	if !strings.Contains(msg, "Вложения языков: добавлено 0, заменено 1.") || !strings.Contains(msg, "места не осталось") || a.kept(strings.Repeat("C", 20)) {
+		t.Errorf("growing replacement + overflowing file in same upload: %q", msg)
 	}
 }
 

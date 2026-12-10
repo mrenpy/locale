@@ -65,6 +65,12 @@ func TestAttachments(t *testing.T) {
 	if old := put(game, "", "GUI/Flags/RU.png", "h-ru2", 60); old != "h-ru" {
 		t.Errorf("replacing: the place held %q", old)
 	}
+	if byPath, err := d.AttachmentByPath(game, "", "gui/flags/ru.png"); err != nil || byPath.Path != "GUI/Flags/RU.png" || byPath.Hash != "h-ru2" || byPath.Size != 60 {
+		t.Errorf("AttachmentByPath case-insensitive: %+v, %v", byPath, err)
+	}
+	if _, err := d.AttachmentByPath(game, "german", "gui/flags/ru.png"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("AttachmentByPath missing language: %v", err)
+	}
 	list, _ = d.Attachments(game)
 	if len(list) != 4 || list[0].Path != "GUI/Flags/RU.png" || list[0].Hash != "h-ru2" || list[0].Size != 60 {
 		t.Errorf("after replacing: %+v", list)

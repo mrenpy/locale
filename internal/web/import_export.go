@@ -172,19 +172,26 @@ func (s *Server) importFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	var attached attachCount
 	if len(extras) > 0 {
-		known, _ := s.db.ListLanguages(p.ID)
-		generated := s.generatedTL(p.ID)
-		used, _, _ := s.db.AttachmentsSize(p.ID)
-		for _, x := range extras {
-			var problem string
-			place := x.place
-			if !contains(known, x.lang) {
-				problem = "в проекте нет языка «" + x.lang + "»: в его папке не нашлось файлов перевода"
-			} else if place, problem = attachPath(x.lang, "", x.place); problem == "" {
-				problem = s.storeAttachment(r, p, x.lang, place, x.fh, x.data, generated, &used, &attached)
-			}
-			if problem != "" {
-				problems = append(problems, x.name+" — "+problem)
+		known, err := s.db.ListLanguages(p.ID)
+		if err != nil {
+			log.Printf("import %s: list languages: %v", p.Slug, err)
+			problems = append(problems, "не удалось проверить языки проекта для вложений")
+		} else if used, _, err := s.db.AttachmentsSize(p.ID); err != nil {
+			log.Printf("import %s: attachments size: %v", p.Slug, err)
+			problems = append(problems, "не удалось проверить размер вложений проекта")
+		} else {
+			generated := s.generatedTL(p.ID)
+			for _, x := range extras {
+				var problem string
+				place := x.place
+				if !contains(known, x.lang) {
+					problem = "в проекте нет языка «" + x.lang + "»: в его папке не нашлось файлов перевода"
+				} else if place, problem = attachPath(x.lang, "", x.place); problem == "" {
+					problem = s.storeAttachment(r, p, x.lang, place, x.fh, x.data, generated, &used, &attached)
+				}
+				if problem != "" {
+					problems = append(problems, x.name+" — "+problem)
+				}
 			}
 		}
 	}
