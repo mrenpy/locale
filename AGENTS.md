@@ -28,7 +28,7 @@ HTTP, и на сервере в интернете по HTTPS.
     сервисы — своим клиентом на `net/http` (`internal/llm/openai.go`).
 - **HTTP**: `net/http` с шаблонами путей Go 1.22 и ручным `route()` для
   адресов проектов. Без роутеров, ORM, фреймворков.
-- **HTML**: `html/template`, страницы рендерятся на сервере. **htmx 2.0.4**
+- **HTML**: `html/template`, страницы рендерятся на сервере. **htmx 2.0.11**
   лежит в репозитории (`static/htmx.min.js`) и нужен в трёх местах; остальное
   — обычные формы. `static/app.js` — постепенное улучшение без сборки.
 - **Тесты**: `go test`, без сети и без настоящих ключей моделей.
@@ -48,12 +48,13 @@ HTTP, и на сервере в интернете по HTTPS.
 | миграция на настоящей базе | `LOCALE_TEST_DB=<копия базы> go test ./internal/db -run TestMigrateCopyOfRealDB` (работает с копией во временной папке) |
 | первый админ | `go run . adduser -admin ИМЯ` — с тем же `DB`, что у сервера |
 | новый пароль | `go run . passwd ИМЯ` |
+| выключить вход с кодом | `go run . totp-off ИМЯ` — если потерян телефон; завершает все входы |
 | целая копия | `go run . backup ПАПКА` — база и вложения, для переноса с сервера |
 | версия, справка | `go run . --version`, `go run . help`; собранная программа — `.\locale.exe --version` (Windows) или `./locale --version` (просто `locale` в Linux и macOS — системная команда) |
 
 Перед отправкой должно быть чисто то же, что проверяет CI: `gofmt -l .`
-(только Linux в CI), `go vet ./...`, `go test ./...` под Windows, Linux и
-macOS.
+(только Linux в CI), `go vet ./...`, `go test -race ./...` под Linux и macOS
+(`go test ./...` под Windows) и `govulncheck ./...` (Linux).
 
 **Посмотреть в браузере.** `.claude/launch.json` описывает три сервера на
 `127.0.0.1:8097` с одноразовой базой `%TEMP%\locale-dev\locale.db`:
@@ -92,31 +93,41 @@ amd64/arm64) с `SHA256SUMS.txt` и публикует релиз с текст�
 
 ```
 main.go            запуск: версия, команды, настройка сети, база, модель, сервер, остановка
-cmd.go             консольные команды adduser / passwd / backup / help (на русском)
+cmd.go             консольные команды adduser / passwd / totp-off / backup / help (на русском)
 data.go            openData: как сервер и команды открывают базу (метка, права)
 listen.go          как сервер слушает: HTTP, за прокси, свой HTTPS (autocert); serve()
 journal_*.go       под systemd убрать свою дату из журнала (Linux)
-internal/db/       всё про базу: схема и миграции (db.go), строки, переводы,
-                   история, импорт, сверка, автоподстановка (autofill.go),
-                   вложения, приглашения (invites.go), ссылки для нового
-                   пароля (resets.go), копии (backup.go),
-                   правки человека и их откат (edits.go), лимит
-                   подсказок модели (quota.go),
-                   адреса проектов (slug.go), настройки (settings.go),
-                   номер базы и метка рядом с ней (identity.go), права на
-                   файлы (private.go)
+internal/db/       всё про базу:
+  db.go              открытие БД (Open), пулы d.DB/d.read, прагмы, sqliteURI, Healthy
+  migrate.go         схема таблиц, индексы и идемпотентные миграции
+  users.go           пользователи, сессии и права доступа к проектам
+  projects.go        проекты, языки, прогресс и персонажи
+  import_sync.go     импорт .rpy (ImportEntries/ImportTranslations) и сверка SyncSources
+  strings.go         фильтрация, навигация, контекст, подсказки, экспорт строк
+  history.go         запись переводов, история версий и QA-перепроверка
+  autofill.go        автоподстановка, approve.go — массовое одобрение/очистка
+  attachments.go     вложения, glossary.go — глоссарий, replace.go — поиск-замена,
+                     similar.go — похожие устаревшие, machine.go — переводы модели
+  invites.go         приглашения, resets.go — ссылки нового пароля, totp.go — TOTP
+  edits.go           правки человека и откат, quota.go — лимит подсказок модели
+  backup.go          копии, delete.go — удаление, slug.go — адреса, settings.go — meta,
+                     identity.go — метка базы, private.go — права на файлы
 internal/web/      HTTP и интерфейс:
-  server.go          Server, New, Handler, route(), почти все страницы
-  accounts.go        вход, ограничители попыток, знакомые браузеры,
-                     регистрация, приглашения, ссылки для нового пароля,
-                     уборка раз в час
+  server.go          Server, New, рендеринг page/fail, флеш-сообщения, подписи
+  routes.go          Handler, route(), legacy-адреса и конструкторы URL
+  projects.go        главная, страница проекта, массовые действия, автоподстановка, удаление
+  import_export.go   импорт .rpy и папки tl, сверка syncSources, потоковый экспорт
+  editor.go          редактор строки, сохранение, история и подсказки модели (stringSuggest)
+  context.go         контекст игры, персонажи, глоссарий и поиск-замена
+  admin.go           страница сервера и копий, пользователи, откат правок, настройки аккаунта
+  throttle.go        ограничители попыток в памяти (throttle, guesses) и защита от перебора
+  accounts.go        вход, знакомые браузеры, регистрация, приглашения, сброс пароля, уборка
   network.go         PUBLIC_URL, прокси, адрес клиента, куки, заголовки, CSRF
-  limits.go          тайм-ауты, пределы тел запросов, слоты для bcrypt,
-                     фоновые задачи, Close
+  limits.go          тайм-ауты, пределы тел запросов, слоты для bcrypt, фоновые задачи, Close
   attach.go          вложения и «полный архив»
   watch.go           строки audit:, журнал запросов (ACCESS_LOG), /healthz
-  twofactor.go       вход с кодом (второй шаг входа, страница «Вход с
-                     кодом»), пароль ещё раз перед важными действиями
+  twofactor.go       вход с кодом (второй шаг входа, страница «Вход с кодом»),
+                     пароль ещё раз перед важными действиями
   translate.go       перевод файла моделью в фоне
   templates/         страницы; каждая рендерится вместе с base.html
   static/            app.js, theme.js, style.css, htmx.min.js, favicon.svg

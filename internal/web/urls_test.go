@@ -395,3 +395,43 @@ func TestProjectPageHTMXListPartialAndStreamingExport(t *testing.T) {
 		t.Errorf("admin users page missing user's projects")
 	}
 }
+
+// Project name length is measured in Unicode characters (runes), not UTF-8
+// bytes, and database errors in AddMember / RemoveMember return HTTP 500
+// instead of redirecting silently.
+func TestProjectNameLengthInRunesAndMemberErrorsReturn500(t *testing.T) {
+	a := newApp(t, nil)
+	a.translator() // creates user id 2 ("bob")
+
+	// 60 Cyrillic letters = 120 bytes > 100, but <= 100 runes: must succeed
+	okName := strings.Repeat("Я", 60)
+	code, to, _ := a.fetch(a.client, "POST", "/new", url.Values{"name": {okName}})
+	if code != http.StatusSeeOther || to == "/new" {
+		t.Fatalf("60-rune Cyrillic project name rejected: HTTP %d to %q", code, to)
+	}
+
+	// 101 Cyrillic letters > 100 runes: must be rejected
+	tooLong := strings.Repeat("Я", 101)
+	page := a.post("/new", url.Values{"name": {tooLong}})
+	if !strings.Contains(flashOf(page), "до 100 символов") {
+		t.Errorf("101-rune project name was not rejected: %q", flashOf(page))
+	}
+
+	// DB errors during AddMember / RemoveMember must surface as HTTP 500
+	if _, err := a.db.Exec(`CREATE TRIGGER fail_member_ins BEFORE INSERT ON project_members BEGIN SELECT RAISE(ABORT, 'insert boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`CREATE TRIGGER fail_member_del BEFORE DELETE ON project_members BEGIN SELECT RAISE(ABORT, 'delete boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := a.fetch(a.client, "POST", "/Game/members/remove", url.Values{"user_id": {"2"}}); code != http.StatusInternalServerError {
+		t.Errorf("RemoveMember DB error returned HTTP %d, want 500", code)
+	}
+	if _, err := a.db.Exec(`DROP TRIGGER fail_member_del`); err != nil {
+		t.Fatal(err)
+	}
+	a.db.RemoveMember(1, 2)
+	if code, _, _ := a.fetch(a.client, "POST", "/Game/members/add", url.Values{"user_id": {"2"}}); code != http.StatusInternalServerError {
+		t.Errorf("AddMember DB error returned HTTP %d, want 500", code)
+	}
+}

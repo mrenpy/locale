@@ -95,7 +95,7 @@ func (d *DB) SuggestionsOn(day string) ([]Usage, error) {
 	return out, rows.Err()
 }
 
-// DeleteOldUsage forgets the counts older than a month.
+// DeleteOldUsage forgets counts older than usageKept days (2 days).
 func (d *DB) DeleteOldUsage() error {
 	_, err := d.Exec(`DELETE FROM model_usage WHERE day < date('now', ?)`, "-"+strconv.Itoa(usageKept)+" days")
 	return err

@@ -121,7 +121,7 @@
         {{end}}
       </div>
       {{end}}
-      {{if eq (len .History) 30}}<p class="hint">Показаны последние 30 версий.</p>{{end}}
+      {{if eq (len .History) .HistoryShown}}<p class="hint">Показаны последние {{.HistoryShown}} версий.</p>{{end}}
     </details>
     {{end}}
   </div>

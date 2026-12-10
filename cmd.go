@@ -26,6 +26,7 @@ import (
 //
 //	locale adduser [-admin] NAME   make an account (an admin with -admin)
 //	locale passwd NAME             give an account a new password
+//	locale totp-off NAME           turn off two-factor codes for an account
 //	locale backup DIR              a whole copy, for taking off the server
 //
 // The first admin is made this way and only this way: through the website
