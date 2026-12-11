@@ -3,6 +3,7 @@ package web
 import (
 	"database/sql"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -66,6 +67,21 @@ func (s *Server) findingCtx(w http.ResponseWriter, r *http.Request) (*db.Project
 	return p, lang, filterFrom(lang, r.URL.Query(), langs), finding, row, true
 }
 
+// nextFindingURL returns the editor URL of the next string after cur in script
+// order that has a live review finding (preserving filter f), or the project
+// review list if no later finding remains.
+func (s *Server) nextFindingURL(p *db.Project, lang string, cur *db.String, f db.Filter) string {
+	nextNum, err := s.db.NextFindingStringID(p.ID, lang, cur.ID)
+	if err != nil {
+		log.Printf("next finding after %s/%s/%d: %v", p.Slug, lang, cur.Num, err)
+		return stringURL(p.Slug, cur.Num, f)
+	}
+	if nextNum > 0 {
+		return stringURL(p.Slug, nextNum, f)
+	}
+	return projectURL(p.Slug, db.Filter{Lang: lang, Status: db.StatusReview}, 1)
+}
+
 // acceptFinding applies a suggested review fix through SetTranslation with
 // source=review (machine=0). Before writing, it verifies TextMark so a manual
 // edit made after the review is never overwritten, and re-runs qa.Check as
@@ -123,6 +139,7 @@ func (s *Server) acceptFinding(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	back = s.nextFindingURL(p, lang, row, f)
 	s.audit(r, "review finding accepted", "project=%s lang=%s finding=%d string=%d status=%s",
 		p.Slug, lang, finding.ID, row.Num, finalStatus)
 
@@ -157,6 +174,7 @@ func (s *Server) rejectFinding(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	back = s.nextFindingURL(p, lang, row, f)
 	s.audit(r, "review finding rejected", "project=%s lang=%s finding=%d string=%d",
 		p.Slug, lang, finding.ID, row.Num)
 	s.setFlash(w, "toast", "Замечание отклонено")
@@ -180,6 +198,7 @@ func (s *Server) dismissOpenFinding(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	back = s.nextFindingURL(p, lang, row, f)
 	s.audit(r, "review finding rejected", "project=%s lang=%s finding=%d string=%d",
 		p.Slug, lang, finding.ID, row.Num)
 	s.setFlash(w, "toast", "Замечание отклонено")

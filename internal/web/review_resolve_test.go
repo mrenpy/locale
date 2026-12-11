@@ -207,3 +207,174 @@ func TestAcceptFindingTranslatedAndApprovedAndHistoryAndPermissions(t *testing.T
 		t.Errorf("f4 state = %q, want rejected", got.State)
 	}
 }
+
+func TestResolveFindingRedirectsToNextFindingOrReviewList(t *testing.T) {
+	a := newApp(t, &reviewMock{})
+	rows, _, err := a.db.ListStrings(1, db.Filter{Lang: "russian"}, 1, 50)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("ListStrings: len=%d err=%v", len(rows), err)
+	}
+	r1, r2, r3 := rows[0], rows[1], rows[2]
+	if r1.Num != 1 || r2.Num != 2 || r3.Num != 3 {
+		t.Fatalf("unexpected string nums: %d, %d, %d", r1.Num, r2.Num, r3.Num)
+	}
+	_ = a.db.SetTranslation(r1.ID, "russian", "Перевод 1", "translated", 1, db.SourceEdit)
+	_ = a.db.SetTranslation(r2.ID, "russian", "Перевод 2", "translated", 1, db.SourceEdit)
+	_ = a.db.SetTranslation(r3.ID, "russian", "Перевод 3", "translated", 1, db.SourceEdit)
+
+	// Findings on Num=1 and Num=3; Num=2 has no finding.
+	f1, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r1.ID, Language: "russian",
+		Category: "non_idiomatic", Reason: "R1", State: db.FindingSuggested,
+		TranslationMark: db.TextMark("Перевод 1"),
+		Suggestion:      "Улучшенный 1", Rationale: "Better 1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f3, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r3.ID, Language: "russian",
+		Category: "grammar", Reason: "R3", State: db.FindingSuggested,
+		TranslationMark: db.TextMark("Перевод 3"),
+		Suggestion:      "Улучшенный 3", Rationale: "Better 3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Accept finding on Num=1 -> skips Num=2 and redirects straight to Num=3, preserving filter.
+	code, loc, _ := a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/accept?status=review", f1), nil)
+	if code != http.StatusSeeOther {
+		t.Fatalf("accept f1: HTTP %d, want 303", code)
+	}
+	if want := "/Game/russian/3?status=review"; loc != want {
+		t.Errorf("accept f1 Location = %q, want %q", loc, want)
+	}
+
+	// Reject the last remaining finding on Num=3 -> redirects to the project review list.
+	code, loc, _ = a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/reject?status=review", f3), nil)
+	if code != http.StatusSeeOther {
+		t.Fatalf("reject f3: HTTP %d, want 303", code)
+	}
+	if want := "/Game/russian?status=review"; loc != want {
+		t.Errorf("reject f3 Location = %q, want %q", loc, want)
+	}
+
+	// Dismiss open finding on Num=1 while an open finding exists on Num=3 -> skips Num=2 to Num=3,
+	// then dismissing Num=3 falls back to the review list.
+	f1Open, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r1.ID, Language: "russian",
+		Category: "ambiguity", Reason: "Open 1", State: db.FindingOpen,
+		TranslationMark: db.TextMark("Улучшенный 1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f3Open, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r3.ID, Language: "russian",
+		Category: "ambiguity", Reason: "Open 3", State: db.FindingOpen,
+		TranslationMark: db.TextMark("Перевод 3"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Check editor navigation links on Num=1 under status=review point to Num=3 (skipping Num=2).
+	page := a.get("/Game/russian/1?status=review")
+	if !strings.Contains(page, `href="/Game/russian/3?status=review"`) {
+		t.Errorf("editor NextURL under status=review should point to string 3")
+	}
+
+	code, loc, _ = a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/dismiss?status=review", f1Open), nil)
+	if code != http.StatusSeeOther || loc != "/Game/russian/3?status=review" {
+		t.Errorf("dismiss f1Open: HTTP %d Location=%q, want 303 /Game/russian/3?status=review", code, loc)
+	}
+	code, loc, _ = a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/dismiss?status=review", f3Open), nil)
+	if code != http.StatusSeeOther || loc != "/Game/russian?status=review" {
+		t.Errorf("dismiss f3Open: HTTP %d Location=%q, want 303 /Game/russian?status=review", code, loc)
+	}
+
+	// Accept+approve on Num=1 with an outdated finding on Num=3 -> skips Num=2 to Num=3,
+	// dropping approve=1 from the redirect query while keeping status=review.
+	f1Appr, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r1.ID, Language: "russian",
+		Category: "non_idiomatic", Reason: "R1 again", State: db.FindingSuggested,
+		TranslationMark: db.TextMark("Улучшенный 1"), WasApproved: true,
+		Suggestion: "Финальный 1", Rationale: "Final 1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: r3.ID, Language: "russian",
+		Category: "grammar", Reason: "Outdated 3", State: db.FindingOutdated,
+		TranslationMark: db.TextMark("Старый 3"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, loc, _ = a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/accept?approve=1&status=review", f1Appr), nil)
+	if code != http.StatusSeeOther || loc != "/Game/russian/3?status=review" {
+		t.Errorf("accept+approve f1Appr: HTTP %d Location=%q, want 303 /Game/russian/3?status=review", code, loc)
+	}
+}
+
+func TestResolveFindingFollowsScriptOrderAcrossFiles(t *testing.T) {
+	a := newApp(t, &reviewMock{})
+	// newApp imported game/script.rpy (Num 1..3). Now import game/a.rpy so its
+	// strings get larger Num (4, 5) while sorting BEFORE script.rpy in script order.
+	const earlierFile = `# game/a.rpy:10
+translate russian a_1:
+
+    # "Alpha one"
+    "Альфа один"
+
+# game/a.rpy:20
+translate russian a_2:
+
+    # "Alpha two"
+    "Альфа два"
+`
+	a.upload(a.client, "/Game/import", map[string]string{"a.rpy": earlierFile})
+
+	rows, _, err := a.db.ListStrings(1, db.Filter{Lang: "russian"}, 1, 50)
+	if err != nil || len(rows) != 5 {
+		t.Fatalf("ListStrings: len=%d err=%v", len(rows), err)
+	}
+	// Script order: a.rpy:10 (Num 4), a.rpy:20 (Num 5), script.rpy:10 (Num 1), ...
+	a1, script1 := rows[0], rows[2]
+	if a1.RefFile != "a.rpy" || script1.RefFile != "script.rpy" || a1.Num <= script1.Num {
+		t.Fatalf("expected a.rpy Num (%d) > script.rpy Num (%d)", a1.Num, script1.Num)
+	}
+
+	fA1, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: a1.ID, Language: "russian",
+		Category: "non_idiomatic", Reason: "R a1", State: db.FindingSuggested,
+		TranslationMark: db.TextMark(a1.Text),
+		Suggestion:      "Альфа 1 (лучше)", Rationale: "Better",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.CreateFinding(db.Finding{
+		ProjectID: 1, StringID: script1.ID, Language: "russian",
+		Category: "grammar", Reason: "R script1", State: db.FindingSuggested,
+		TranslationMark: db.TextMark(script1.Text),
+		Suggestion:      "Привет! Как занятия?", Rationale: "Better",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Editor NextURL on a.rpy:10 (Num 4) under status=review points to script.rpy:10 (Num 1).
+	wantLoc := fmt.Sprintf("/Game/russian/%d?status=review", script1.Num)
+	page := a.get(fmt.Sprintf("/Game/russian/%d?status=review", a1.Num))
+	if !strings.Contains(page, `href="`+wantLoc+`"`) {
+		t.Errorf("editor NextURL on Num=%d should point to %s", a1.Num, wantLoc)
+	}
+
+	// Accepting the finding on a.rpy:10 (Num 4) must redirect to the exact same string (Num 1),
+	// even though 1 < 4.
+	code, loc, _ := a.fetch(a.client, "POST", fmt.Sprintf("/Game/russian/review/%d/accept?status=review", fA1), nil)
+	if code != http.StatusSeeOther || loc != wantLoc {
+		t.Errorf("accept fA1: HTTP %d Location=%q, want 303 %q", code, loc, wantLoc)
+	}
+}

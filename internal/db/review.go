@@ -365,3 +365,72 @@ func (d *DB) FindingsForStrings(projectID int64, lang string, stringIDs []int64)
 	}
 	return out, rows.Err()
 }
+
+// NextFindingStringID returns the string number (for URLs) of the first
+// non-obsolete string after afterID in script order (ref_rank, ref_file,
+// ref_line, id — matching Navigate) that has a live review finding (open,
+// suggested or outdated) in project and lang, or 0 if none exists. When
+// afterID <= 0 it returns the first matching string in script order.
+func (d *DB) NextFindingStringID(projectID int64, lang string, afterID int64) (int, error) {
+	var num int
+	var err error
+	if afterID <= 0 {
+		err = d.read.QueryRow(`SELECT s.num
+			FROM review_findings rf
+			JOIN strings s ON s.id = rf.string_id
+			WHERE rf.project_id = ? AND rf.language = ?
+			  AND rf.state IN (?, ?, ?)
+			  AND s.project_id = ? AND s.obsolete = 0
+			ORDER BY `+stringOrder+`
+			LIMIT 1`,
+			projectID, lang, FindingOpen, FindingSuggested, FindingOutdated,
+			projectID,
+		).Scan(&num)
+	} else {
+		err = d.read.QueryRow(`SELECT s.num
+			FROM strings cur
+			JOIN review_findings rf ON rf.project_id = ? AND rf.language = ?
+			  AND rf.state IN (?, ?, ?)
+			JOIN strings s ON s.id = rf.string_id
+			WHERE cur.id = ? AND cur.project_id = ?
+			  AND s.project_id = ? AND s.obsolete = 0
+			  AND `+stringKey+` > (cur.ref_rank, cur.ref_file, cur.ref_line, cur.id)
+			ORDER BY `+stringOrder+`
+			LIMIT 1`,
+			projectID, lang, FindingOpen, FindingSuggested, FindingOutdated,
+			afterID, projectID, projectID,
+		).Scan(&num)
+	}
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return num, err
+}
+
+// PrevFindingStringID returns the string number (for URLs) of the last
+// non-obsolete string before beforeID in script order (ref_rank, ref_file,
+// ref_line, id — matching Navigate) that has a live review finding (open,
+// suggested or outdated) in project and lang, or 0 if none exists.
+func (d *DB) PrevFindingStringID(projectID int64, lang string, beforeID int64) (int, error) {
+	if beforeID <= 0 {
+		return 0, nil
+	}
+	var num int
+	err := d.read.QueryRow(`SELECT s.num
+		FROM strings cur
+		JOIN review_findings rf ON rf.project_id = ? AND rf.language = ?
+		  AND rf.state IN (?, ?, ?)
+		JOIN strings s ON s.id = rf.string_id
+		WHERE cur.id = ? AND cur.project_id = ?
+		  AND s.project_id = ? AND s.obsolete = 0
+		  AND `+stringKey+` < (cur.ref_rank, cur.ref_file, cur.ref_line, cur.id)
+		ORDER BY `+stringOrderDesc+`
+		LIMIT 1`,
+		projectID, lang, FindingOpen, FindingSuggested, FindingOutdated,
+		beforeID, projectID, projectID,
+	).Scan(&num)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return num, err
+}

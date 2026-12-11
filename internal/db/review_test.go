@@ -161,3 +161,109 @@ func TestSupersedeOpenAndScope(t *testing.T) {
 		t.Errorf("fAccA after project supersede = %q, want accepted", f.State)
 	}
 }
+
+func TestNextAndPrevFindingStringID(t *testing.T) {
+	d := open(t)
+	uid, _ := d.CreateUser("ann", "hash", "admin")
+	pid, _ := d.CreateProject("Game")
+	_ = d.EnsureLanguage(pid, "russian", "russian")
+	_ = d.EnsureLanguage(pid, "french", "french")
+	// Import deliberately out of script order so s.num differs from
+	// (ref_rank, ref_file, ref_line, id):
+	//   Num 1: game/z.rpy:10            (rank 0) -> 3rd live in script order
+	//   Num 2: renpy/common/00gui.rpy:5 (rank 1) -> 4th live in script order
+	//   Num 3: game/b.rpy:10            (rank 0) -> no russian finding (french only)
+	//   Num 4: game/b.rpy:20            (rank 0) -> accepted finding (closed)
+	//   Num 5: game/b.rpy:30            (rank 0) -> obsolete string with open finding
+	//   Num 6: game/a.rpy:20            (rank 0) -> 2nd live in script order
+	//   Num 7: game/a.rpy:10            (rank 0) -> 1st live in script order
+	_, err := d.ImportEntries(pid, []rpy.Entry{
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "z_1", Source: "Z1", SourceRef: "game/z.rpy:10", Target: "З1", HasTarget: true},
+		{Kind: rpy.KindStrings, Lang: "russian", RenpyID: "", Source: "Engine", SourceRef: "renpy/common/00gui.rpy:5", Target: "Движок", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "b_1", Source: "B1", SourceRef: "game/b.rpy:10", Target: "Б1", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "b_2", Source: "B2", SourceRef: "game/b.rpy:20", Target: "Б2", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "b_3", Source: "B3", SourceRef: "game/b.rpy:30", Target: "Б3", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "a_2", Source: "A2", SourceRef: "game/a.rpy:20", Target: "А2", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "a_1", Source: "A1", SourceRef: "game/a.rpy:10", Target: "А1", HasTarget: true},
+	}, false, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ListStrings returns script order:
+	//   rows[0]: a.rpy:10 (Num 7)
+	//   rows[1]: a.rpy:20 (Num 6)
+	//   rows[2]: b.rpy:10 (Num 3)
+	//   rows[3]: b.rpy:20 (Num 4)
+	//   rows[4]: b.rpy:30 (Num 5)
+	//   rows[5]: z.rpy:10 (Num 1)
+	//   rows[6]: renpy/common/00gui.rpy:5 (Num 2)
+	rows, _, err := d.ListStrings(pid, Filter{Lang: "russian"}, 1, 50)
+	if err != nil || len(rows) != 7 {
+		t.Fatalf("ListStrings: len=%d err=%v", len(rows), err)
+	}
+	a1, a2, b1, b2, b3, z1, eng := rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6]
+	if a1.Num <= z1.Num {
+		t.Fatalf("expected a.rpy:10 Num (%d) > z.rpy:10 Num (%d) for out-of-order test", a1.Num, z1.Num)
+	}
+
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: a1.ID, Language: "russian", State: FindingSuggested, TranslationMark: TextMark(a1.Text)})
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: a2.ID, Language: "russian", State: FindingOpen, TranslationMark: TextMark(a2.Text)})
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: b1.ID, Language: "french", State: FindingOpen, TranslationMark: ""})
+	fClosed, _ := d.CreateFinding(Finding{ProjectID: pid, StringID: b2.ID, Language: "russian", State: FindingSuggested, TranslationMark: TextMark(b2.Text)})
+	_ = d.ResolveFinding(fClosed, FindingAccepted, uid)
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: b3.ID, Language: "russian", State: FindingOpen, TranslationMark: TextMark(b3.Text)})
+	_ = d.SetObsolete(b3.ID, true)
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: z1.ID, Language: "russian", State: FindingOutdated, TranslationMark: TextMark(z1.Text)})
+	_, _ = d.CreateFinding(Finding{ProjectID: pid, StringID: eng.ID, Language: "russian", State: FindingOpen, TranslationMark: TextMark(eng.Text)})
+
+	// Expected live sequence in script order: a1 -> a2 -> z1 -> eng.
+	for _, tc := range []struct {
+		afterID int64
+		want    int
+	}{
+		{0, a1.Num},
+		{a1.ID, a2.Num},
+		{a2.ID, z1.Num}, // skips b1 (french), b2 (accepted), b3 (obsolete); z1.Num < a2.Num!
+		{z1.ID, eng.Num},
+		{eng.ID, 0},
+	} {
+		got, err := d.NextFindingStringID(pid, "russian", tc.afterID)
+		if err != nil || got != tc.want {
+			t.Errorf("NextFindingStringID(afterID=%d) = (%d, %v), want (%d, nil)", tc.afterID, got, err, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		beforeID int64
+		want     int
+	}{
+		{0, 0},
+		{eng.ID, z1.Num},
+		{z1.ID, a2.Num},
+		{a2.ID, a1.Num},
+		{a1.ID, 0},
+	} {
+		got, err := d.PrevFindingStringID(pid, "russian", tc.beforeID)
+		if err != nil || got != tc.want {
+			t.Errorf("PrevFindingStringID(beforeID=%d) = (%d, %v), want (%d, nil)", tc.beforeID, got, err, tc.want)
+		}
+	}
+
+	// Verify exact agreement with Navigate(row, Filter{Status: StatusReview}) on every live string.
+	rf := Filter{Lang: "russian", Status: StatusReview}
+	for _, r := range []StringRow{a1, a2, b1, z1, eng} {
+		s := r.String
+		nav, err := d.Navigate(&s, rf)
+		if err != nil {
+			t.Fatalf("Navigate(%d): %v", s.Num, err)
+		}
+		gotNext, err := d.NextFindingStringID(pid, "russian", s.ID)
+		if err != nil || gotNext != nav.Next {
+			t.Errorf("string num=%d: NextFindingStringID=%d (err=%v), Navigate.Next=%d", s.Num, gotNext, err, nav.Next)
+		}
+		gotPrev, err := d.PrevFindingStringID(pid, "russian", s.ID)
+		if err != nil || gotPrev != nav.Prev {
+			t.Errorf("string num=%d: PrevFindingStringID=%d (err=%v), Navigate.Prev=%d", s.Num, gotPrev, err, nav.Prev)
+		}
+	}
+}
