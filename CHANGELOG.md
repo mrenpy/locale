@@ -9,6 +9,11 @@
 
 ## [Не выпущено]
 
+## [0.3.1] — 2026-12-12
+
+Экспорт одного файла и выбранных файлов вместо выгрузки «Одним файлом»,
+которая конфликтовала с файлами в `game/tl/<язык>/`.
+
 ### Важно при обновлении
 
 - **Экспорта «Одним файлом» больше нет.** Рядом с файлами, которые уже лежат
@@ -430,7 +435,8 @@
   для модели.
 - Резервные копии базы раз в сутки и перед массовыми изменениями.
 
-[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.0...HEAD
+[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/mrenpy/locale/releases/tag/v0.3.1
 [0.3.0]: https://github.com/mrenpy/locale/releases/tag/v0.3.0
 [0.2.2]: https://github.com/mrenpy/locale/releases/tag/v0.2.2
 [0.2.1]: https://github.com/mrenpy/locale/releases/tag/v0.2.1
