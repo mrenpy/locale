@@ -68,7 +68,7 @@ func TestSyncWithUpdatedGame(t *testing.T) {
 	}
 
 	// the export has only what the game has
-	export := a.get("/Game/russian/export")
+	export := a.exported("/Game/russian/export")
 	if strings.Contains(export, "translate russian start_a:") {
 		t.Errorf("an obsolete line is exported:\n%s", export)
 	}

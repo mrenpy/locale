@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"locale/internal/db"
+	"locale/internal/qa"
 	"locale/internal/rpy"
 )
 
@@ -454,6 +457,20 @@ func someOf(names []string, n int) string {
 	return fmt.Sprintf("%s и ещё %d", strings.Join(names[:n], ", "), len(names)-n)
 }
 
+// ---------- export ----------
+
+// What ?format= asks the export for (see exportLinks).
+const (
+	exportZip  = "zip"  // game/tl/<lang>/ as an archive; also what an address without a format gets
+	exportFull = "full" // the same with the attachments, laid out from the folder that holds game/
+	exportRPY  = "rpy"  // one file of game/tl/<lang>/, the one ?tl= names
+)
+
+// exportLang serves a language for download. A file of game/tl/<lang>/ is
+// named by its place there (see rpy.TLPath): ?tl= narrows the archive to the
+// files it names, and names the one file a .rpy download is. The full
+// archive is always the whole language. Markup the game cannot read stops
+// the download, unless ?force=1.
 func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.project(w, r, false)
 	if !ok {
@@ -464,67 +481,90 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowLong(w, false) // the full archive carries the attachments, up to a gigabyte
-	// Markup the game cannot read is better met here than in the game: show
-	// the lines first. The list has a button to export regardless.
-	if r.URL.Query().Get("force") != "1" {
-		problems, _, err := s.db.IssueCounts(p.ID, lang, "")
-		if err != nil {
-			s.fail(w, r, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if problems > 0 {
-			s.setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
-				plural(problems, "перевод", "перевода", "переводов")))
-			http.Redirect(w, r, projectURL(p.Slug, db.Filter{Lang: lang, Status: db.StatusErrors}, 1), http.StatusSeeOther)
-			return
+	q := r.URL.Query()
+	back := projectURL(p.Slug, db.Filter{Lang: lang}, 1)
+	format := q.Get("format")
+	if format != exportFull && format != exportRPY {
+		// an address without a format once gave every translation in one
+		// file; the archive takes its place, as next to the files already in
+		// game/tl that file gave Ren'Py two translations of each line
+		format = exportZip
+	}
+	// the files asked for, nil for all of them; the form that picks them
+	// says it is one (picked=1), so that ticking none does not mean all
+	var picked map[string]bool
+	if format != exportFull && (q.Has("tl") || q.Get("picked") == "1") {
+		picked = map[string]bool{}
+		for _, tl := range q["tl"] {
+			picked[tl] = true
 		}
 	}
+	switch {
+	case format == exportRPY && len(picked) != 1:
+		s.fail(w, r, http.StatusBadRequest, "Не указано, какой файл скачать.")
+		return
+	case picked != nil && len(picked) == 0:
+		s.setFlash(w, "err", "Отметьте файлы, которые нужно скачать.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+
 	rows, err := s.db.AllStringsForExport(p.ID, lang)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	format := r.URL.Query().Get("format")
-	packedArchive := format == "zip" || format == "full"
-	var entries []rpy.Entry
-	var byFile map[string][]rpy.Entry
-	if packedArchive {
-		byFile = map[string][]rpy.Entry{}
-	} else {
-		entries = make([]rpy.Entry, 0, len(rows))
-	}
+	byFile := map[string][]rpy.Entry{}
+	broken := 0
+	brokenIn := map[string]bool{} // the source files of the broken translations
 	for _, row := range rows {
-		// A string without a translation goes out with its original text, as
-		// Ren'Py itself fills its templates. Leaving it out would do for a
-		// string the game has no block for, but not for one whose block in
-		// game/tl is an empty placeholder: half-translated, the game would
-		// show blank lines there. The import reads such a copy back as
-		// untranslated.
-		target := row.Text
-		if target == "" {
-			target = row.SourceText
+		file := rpy.TLPath(row.RefFile, row.RefRank == 1)
+		if picked != nil && !picked[file] {
+			continue
 		}
-		e := rpy.Entry{
-			Kind:      row.Kind,
-			Lang:      lang,
-			RenpyID:   row.RenpyID,
-			Source:    row.SourceText,
-			Target:    target,
-			Speaker:   row.Speaker,
-			SayFlags:  row.SayFlags,
-			Pre:       row.Pre,
-			SourceRef: row.SourceRef,
-			Seq:       row.Seq,
+		if row.Text != "" && row.QA == qa.Error {
+			broken++
+			brokenIn[row.RefFile] = true
 		}
-		if packedArchive {
-			file := rpy.TLPath(row.RefFile, row.RefRank == 1)
-			byFile[file] = append(byFile[file], e)
-		} else {
-			entries = append(entries, e)
-		}
+		byFile[file] = append(byFile[file], exportEntry(row, lang))
+	}
+	if picked != nil && len(byFile) == 0 {
+		// taken out of the project, or renamed by a sync, since the page was shown
+		s.setFlash(w, "err", "Этих файлов в проекте больше нет. Обновите страницу и выберите файлы снова.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
 	}
 
-	if format == "full" {
+	// Markup the game cannot read is better met here than in the game: show
+	// the lines first. Their list has a button to download regardless; for
+	// picked files the address of the list carries what was asked for, and
+	// the button asks for the same (see stoppedExport).
+	if broken > 0 && q.Get("force") != "1" {
+		s.setFlash(w, "err", fmt.Sprintf("Экспорт остановлен: %s с ошибками разметки. В игре такие строки вызывают сбой или показываются испорченными.",
+			plural(broken, "перевод", "перевода", "переводов")))
+		f := db.Filter{Lang: lang, Status: db.StatusErrors}
+		to := projectURL(p.Slug, f, 1)
+		if picked != nil {
+			if len(brokenIn) == 1 {
+				for file := range brokenIn {
+					f.File = file // all of them in one file: the list of that file
+				}
+			}
+			v := filterValues(f)
+			v.Set("export", format)
+			for tl := range picked {
+				v.Add("tl", tl)
+			}
+			sort.Strings(v["tl"])
+			to = withQuery(projectURL(p.Slug, db.Filter{Lang: lang}, 1), v)
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+		return
+	}
+
+	name := rpy.ExportName(p.Name, lang)
+	switch format {
+	case exportFull:
 		// the translation with the files that go into the game along with it
 		// (see attach.go), laid out from the folder that holds game/
 		all, err := s.db.Attachments(p.ID)
@@ -541,39 +581,63 @@ func (s *Server) exportLang(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		name := strings.TrimSuffix(rpy.FileName(p.Name, lang), ".rpy") + "_full.zip"
 		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s_full.zip"`, name))
 		if err := s.writeFullArchive(w, byFile, lang, files); err != nil {
 			log.Printf("export %s (%s): %v", p.Slug, lang, err)
 		}
-		return
-	}
-	if format != "zip" {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rpy.FileName(p.Name, lang)))
-		bw := bufio.NewWriterSize(w, 32<<10)
-		if err := rpy.WriteExport(bw, entries, lang); err != nil {
-			log.Printf("export %s (%s): %v", p.Slug, lang, err)
-			return
+	case exportRPY:
+		for file, entries := range byFile { // the one file asked for
+			// named as Ren'Py names it in game/tl/<lang>/, to go in its place
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(file)}))
+			bw := bufio.NewWriterSize(w, 32<<10)
+			err := writeTLFile(bw, entries, lang)
+			if err == nil {
+				err = bw.Flush()
+			}
+			if err != nil {
+				log.Printf("export %s (%s): %v", p.Slug, lang, err)
+			}
 		}
-		if err := bw.Flush(); err != nil {
+	default:
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s_tl.zip"`, name))
+		if err := writeTLArchive(w, byFile, lang); err != nil {
 			log.Printf("export %s (%s): %v", p.Slug, lang, err)
 		}
-		return
-	}
-
-	name := strings.TrimSuffix(rpy.FileName(p.Name, lang), ".rpy") + "_tl.zip"
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
-	if err := writeTLArchive(w, byFile, lang); err != nil {
-		log.Printf("export %s (%s): %v", p.Slug, lang, err)
 	}
 }
 
-// exportLinks are the ways to download a language: as an archive laid out
-// like game/tl/, as one combined .rpy file, or — with the project's
-// attachments — as an archive laid out like the folder of the game.
+// exportEntry is a string as the export writes it. A string without a
+// translation goes out with its original text, as Ren'Py itself fills its
+// templates. Leaving it out would do for a string the game has no block
+// for, but not for one whose block in game/tl is an empty placeholder:
+// half-translated, the game would show blank lines there. The import reads
+// such a copy back as untranslated.
+func exportEntry(row db.ExportRow, lang string) rpy.Entry {
+	target := row.Text
+	if target == "" {
+		target = row.SourceText
+	}
+	return rpy.Entry{
+		Kind:      row.Kind,
+		Lang:      lang,
+		RenpyID:   row.RenpyID,
+		Source:    row.SourceText,
+		Target:    target,
+		Speaker:   row.Speaker,
+		SayFlags:  row.SayFlags,
+		Pre:       row.Pre,
+		SourceRef: row.SourceRef,
+		Seq:       row.Seq,
+	}
+}
+
+// exportLinks are the ways to download a whole language: as an archive laid
+// out like game/tl/, or — with the project's attachments — as an archive
+// laid out like the folder of the game. Picked is where the form of picked
+// files sends them; one file has its own link (see exportFileURL).
 func exportLinks(slug, lang, force string) map[string]string {
 	if lang == "" {
 		return nil // nothing to export until the project has a language
@@ -583,22 +647,50 @@ func exportLinks(slug, lang, force string) map[string]string {
 	if force != "" {
 		v.Set("force", force)
 	}
-	file := withQuery(base, v)
-	v.Set("format", "zip")
+	v.Set("format", exportZip)
 	zip := withQuery(base, v)
-	v.Set("format", "full")
-	return map[string]string{"Zip": zip, "File": file, "Full": withQuery(base, v)}
+	v.Set("format", exportFull)
+	return map[string]string{"Zip": zip, "Full": withQuery(base, v), "Picked": base}
+}
+
+// exportFileURL downloads one file of game/tl/<lang>/; tl is its place
+// there (see rpy.TLPath).
+func exportFileURL(slug, lang, tl string) string {
+	return withQuery(toolURL(slug, lang, "export"), url.Values{"format": {exportRPY}, "tl": {tl}})
+}
+
+// againLink is a download that the errors of a language stopped, offered
+// once more past the stop.
+type againLink struct {
+	URL, Label, Title string
+}
+
+// stoppedExport reads back from the address of the errors list the download
+// of picked files that the errors stopped (see exportLang). It is nil when
+// the list was opened otherwise: its button then downloads the whole
+// language.
+func stoppedExport(slug, lang string, q url.Values) *againLink {
+	files, format := q["tl"], q.Get("export")
+	if lang == "" || len(files) == 0 {
+		return nil
+	}
+	again := withQuery(toolURL(slug, lang, "export"), url.Values{"format": {format}, "tl": files, "force": {"1"}})
+	switch {
+	case format == exportRPY && len(files) == 1:
+		return &againLink{again, "Скачать " + path.Base(files[0]) + " как есть", "Скачать файл, не дожидаясь исправлений"}
+	case format == exportZip:
+		return &againLink{again, "Скачать выбранные как есть",
+			fmt.Sprintf("Архив из %s, не дожидаясь исправлений", plural(len(files), "файла", "файлов", "файлов"))}
+	}
+	return nil
 }
 
 // writeTLArchive streams translations packed the way game/tl/ holds them: a
 // folder named after the language with one .rpy per source file of the game,
 // and common.rpy for the engine's own strings. Unpacked into game/tl/ over
 // what is there, it replaces those files one for one and touches nothing else
-// — which a single combined file cannot do: next to the old files it would
-// give Ren'Py two translations of every line.
-//
-// Each file has its dialogue first, then one strings block, as Ren'Py
-// writes them.
+// — which is why there is no single combined file to download: next to the
+// old files it would give Ren'Py two translations of every line.
 func writeTLArchive(w io.Writer, byFile map[string][]rpy.Entry, lang string) error {
 	zw := zip.NewWriter(w)
 	if err := writeTL(zw, lang+"/", byFile, lang, time.Now()); err != nil {
@@ -616,17 +708,22 @@ func writeTL(zw *zip.Writer, dir string, byFile map[string][]rpy.Entry, lang str
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		entries := byFile[name]
-		sort.SliceStable(entries, func(i, j int) bool {
-			return entries[i].Kind == rpy.KindDialog && entries[j].Kind != rpy.KindDialog
-		})
 		f, err := zw.CreateHeader(&zip.FileHeader{Name: dir + name, Method: zip.Deflate, Modified: now})
 		if err != nil {
 			return err
 		}
-		if err := rpy.WriteExport(f, entries, lang); err != nil {
+		if err := writeTLFile(f, byFile[name], lang); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// writeTLFile writes one file of game/tl/<lang>/: its dialogue first, then
+// one strings block, as Ren'Py writes them.
+func writeTLFile(w io.Writer, entries []rpy.Entry, lang string) error {
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].Kind == rpy.KindDialog && entries[j].Kind != rpy.KindDialog
+	})
+	return rpy.WriteExport(w, entries, lang)
 }

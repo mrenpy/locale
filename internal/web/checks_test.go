@@ -1,6 +1,7 @@
 package web
 
 import (
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,9 +21,8 @@ func TestChecksInListAndExport(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		body := make([]byte, 1<<16)
-		n, _ := resp.Body.Read(body)
-		return resp.StatusCode, resp.Header.Get("Content-Disposition"), string(body[:n])
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("Content-Disposition"), unpacked(raw)
 	}
 
 	// a clean project: no check tabs, export just works
@@ -183,7 +183,7 @@ func TestEditorStripsNULBytes(t *testing.T) {
 	if got := a.text(2); got != "Эй… {i}Эмм{/i}…" {
 		t.Errorf("stored text kept NUL: %q", got)
 	}
-	if exported := a.get("/Game/russian/export"); strings.Contains(exported, "\x00") {
+	if exported := a.get("/Game/russian/export?format=rpy&tl=script.rpy"); strings.Contains(exported, "\x00") {
 		t.Errorf("export contained raw NUL byte")
 	}
 }

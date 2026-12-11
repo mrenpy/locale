@@ -105,10 +105,29 @@
           <b>Архив по файлам игры</b>
           <span>.zip с папкой <code>{{.F.Lang}}</code>: распакуйте в <code>game/tl/</code> с заменой файлов</span>
         </a>
-        <a href="{{.Export.File}}">
-          <b>Одним файлом</b>
-          <span>.rpy — только если в <code>game/tl/{{.F.Lang}}/</code> нет других файлов с переводом</span>
-        </a>
+        {{if .ExportFiles}}
+        {{/* a choice of files: the same archive with only the ticked ones */}}
+        <details class="export-pick">
+          <summary>
+            <b>Выбранные файлы</b>
+            <span>.zip с папкой <code>{{.F.Lang}}</code>, в ней только отмеченные файлы — остальные в <code>game/tl/</code> останутся как были</span>
+          </summary>
+          <form method="get" action="{{.Export.Picked}}" class="export-pick-form">
+            <input type="hidden" name="format" value="zip">
+            <input type="hidden" name="picked" value="1">
+            <label class="check" hidden data-check-all-row><input type="checkbox" data-check-all="tl"><span data-check-all-label data-on="Снять все" data-off="Выбрать все">Выбрать все</span></label>
+            <div class="export-files">
+              {{range .ExportFiles}}
+              <label class="check" title="{{if .Engine}}Все встроенные файлы Ren'Py переводятся в один common.rpy{{else}}{{.Path}}{{end}}">
+                <input type="checkbox" name="tl" value="{{.Path}}">
+                <span class="export-file"><span class="name">{{.Path}}{{if .Engine}} <span class="faint">· встроенные Ren'Py</span>{{end}}</span><span class="n">{{.Done}} / {{.Total}}</span></span>
+              </label>
+              {{end}}
+            </div>
+            <button class="btn small block" data-check-count="Скачать выбранные (.zip)">Скачать выбранные (.zip)</button>
+          </form>
+        </details>
+        {{end}}
       </div>
     </details>
     {{end}}
@@ -267,17 +286,25 @@
 {{end}}
 
 {{/* a file in the list: a translated one goes quiet — a tick instead of its bar — so the eye finds the rest;
-     what an admin does to one file is under its "⋯" */}}
+     what is done to one file is under its "⋯": anyone downloads it, an admin also gives it to the model or deletes it */}}
 {{define "fileitem"}}
 <div class="file-row">
   <a class="file-item{{if .Cur}} cur{{end}}{{if not .Remaining}} done{{end}}" href="{{.URL}}" title="{{.File}}">
     <span class="name">{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</span><span class="n">{{if not .Remaining}}<i class="done-mark" aria-hidden="true">✓</i>{{end}}{{.Done}} / {{.Total}}</span>
     {{if .Remaining}}<div class="bar thin"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>{{end}}
   </a>
-  {{with .Menu}}{{if or .TranslateURL .DeleteURL}}
+  {{if .Download.URL}}
   <details class="menu file-menu">
-    <summary title="Действия с файлом" aria-label="Действия с файлом {{$.File}}">⋯</summary>
+    <summary title="Действия с файлом" aria-label="Действия с файлом {{.File}}">⋯</summary>
     <div class="file-actions">
+      {{with .Download}}
+      {{if .Empty}}
+      <button type="button" class="file-action" disabled title="Нет перевода">Экспорт файла <span class="faint">· нет перевода</span></button>
+      {{else}}
+      <a class="file-action" href="{{.URL}}" download title="{{if .Engine}}Все встроенные файлы Ren'Py переводятся в один {{.Name}}: он скачивается целиком{{else}}Положите в game/tl/ на место прежнего{{end}}">Экспорт файла <span class="faint">· {{.Name}}</span></a>
+      {{end}}
+      {{end}}
+      {{with .Menu}}
       {{if .TranslateURL}}
       {{if not $.Remaining}}
       <span class="file-action off">Строк без перевода нет ({{.Lang}})</span>
@@ -298,9 +325,10 @@
         <button class="file-action danger">Удалить файл из проекта</button>
       </form>
       {{end}}
+      {{end}}
     </div>
   </details>
-  {{end}}{{end}}
+  {{end}}
 </div>
 {{end}}
 
@@ -316,8 +344,9 @@
   {{if eq .F.Status "errors"}}
   <div class="list-note err">
     <span>Эти переводы Ren'Py, скорее всего, не сможет показать: игра остановится с ошибкой или выведет строку испорченной. Что исправить, написано под каждым.</span>
-    {{if .Problems}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>
-    <a class="small" href="{{.ForceExport.File}}">одним файлом</a>
+    {{if .Problems}}{{with .ExportAgain}}<a class="btn small" href="{{.URL}}" title="{{.Title}}">{{.Label}}</a>
+    <a class="small" href="{{$.ForceExport.Zip}}">весь язык архивом</a>
+    {{else}}<a class="btn small" href="{{.ForceExport.Zip}}" title="Скачать архив, не дожидаясь исправлений">Экспортировать как есть</a>{{end}}
     {{if .Attached}}<a class="small" href="{{.ForceExport.Full}}">полным архивом</a>{{end}}{{end}}
   </div>
   {{else if eq .F.Status "warnings"}}

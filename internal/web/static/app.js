@@ -47,7 +47,7 @@
 
     // drop-down menus close on a click anywhere else, and once a choice is made
     $$('details.menu[open]').forEach(function (menu) {
-      if (!menu.contains(e.target) || e.target.closest('.menu-list a')) menu.open = false;
+      if (!menu.contains(e.target) || e.target.closest('.menu-list a, .file-actions a')) menu.open = false;
     });
   });
   document.addEventListener('keydown', function (e) {
@@ -101,6 +101,40 @@
   });
   countPicks();
   document.addEventListener('htmx:afterSwap', countPicks); // the list is swapped in while searching
+
+  // a choice of files in a form: data-check-all="name" ticks or unticks
+  // every box of that name in its form, and the button says how many are
+  // ticked. Without this script the boxes are ticked one by one, so the
+  // box for all of them stays hidden.
+  function countChecks(form) {
+    var all = $('[data-check-all]', form);
+    if (!all) return;
+    var boxes = $$('input[name="' + all.getAttribute('data-check-all') + '"]', form);
+    var on = boxes.filter(function (b) { return b.checked; }).length;
+    all.checked = on > 0 && on === boxes.length;
+    all.indeterminate = on > 0 && on < boxes.length;
+    var label = $('[data-check-all-label]', form);
+    if (label) label.textContent = label.getAttribute(all.checked ? 'data-on' : 'data-off');
+    $$('[data-check-count]', form).forEach(function (button) {
+      button.textContent = button.getAttribute('data-check-count') + (on ? ' · ' + on : '');
+      button.disabled = on === 0;
+    });
+  }
+  $$('[data-check-all]').forEach(function (all) {
+    var row = all.closest('[data-check-all-row]');
+    if (row) row.hidden = false;
+    countChecks(all.form);
+  });
+  document.addEventListener('change', function (e) {
+    var form = e.target.form;
+    var all = form && $('[data-check-all]', form);
+    if (!all) return;
+    var name = all.getAttribute('data-check-all');
+    if (e.target === all) {
+      $$('input[name="' + name + '"]', form).forEach(function (b) { b.checked = all.checked; });
+    }
+    if (e.target === all || e.target.name === name) countChecks(form);
+  });
 
   // file picker / drop zone: show what was chosen
   $$('[data-drop]').forEach(function (zone) {

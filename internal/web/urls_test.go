@@ -345,8 +345,8 @@ func TestProjectPageHTMXListPartialAndStreamingExport(t *testing.T) {
 		t.Errorf("Vary header = %q, want HX-Target", resp.Header.Get("Vary"))
 	}
 
-	// streaming single .rpy and .zip exports
-	single := a.get("/Game/russian/export")
+	// streaming one .rpy file and .zip exports
+	single := a.get("/Game/russian/export?format=rpy&tl=script.rpy")
 	if !strings.Contains(single, "translate russian start_a:") || !strings.Contains(single, "Привет! Как прошли занятия?") {
 		t.Errorf("single export:\n%s", single)
 	}

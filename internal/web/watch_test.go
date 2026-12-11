@@ -595,8 +595,8 @@ func TestLanguageAndExportFailClosedOnDBError(t *testing.T) {
 		t.Errorf("language on DB error: ok=%v HTTP %d, want false / 500", ok, rec.Code)
 	}
 
-	// exportLang must fail with 500 when IssueCounts errors even if
-	// AllStringsForExport could still read the rows (fail closed, never skip QA).
+	// exportLang must fail with 500 when the verdicts of the checks cannot
+	// be read, rather than export without them (fail closed, never skip QA).
 	a2 := newApp(t, nil)
 	if _, err := a2.db.Exec(`DROP TABLE translations;
 		CREATE TABLE translations(string_id INTEGER, language TEXT, text TEXT);
@@ -605,6 +605,6 @@ func TestLanguageAndExportFailClosedOnDBError(t *testing.T) {
 	}
 	code, _, body := a2.fetch(a2.client, "GET", "/Game/russian/export", nil)
 	if code != http.StatusInternalServerError {
-		t.Errorf("exportLang when IssueCounts fails: HTTP %d (body len %d), want 500", code, len(body))
+		t.Errorf("exportLang when the checks cannot be read: HTTP %d (body len %d), want 500", code, len(body))
 	}
 }

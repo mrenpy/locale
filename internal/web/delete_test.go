@@ -131,7 +131,7 @@ func TestDeleteFile(t *testing.T) {
 	if code, _, page := a.fetch(a.client, "GET", "/Game/russian/4", nil); code != http.StatusNotFound || !strings.Contains(page, "нет строки № 4") {
 		t.Errorf("editor of a deleted string: HTTP %d", code)
 	}
-	if export := a.get("/Game/russian/export"); strings.Contains(export, "end_a") || !strings.Contains(export, "start_a") {
+	if export := a.exported("/Game/russian/export"); strings.Contains(export, "end_a") || !strings.Contains(export, "start_a") {
 		t.Errorf("export after the deletion:\n%s", export)
 	}
 	// imported again, the file is new strings with numbers of their own

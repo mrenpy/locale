@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -177,9 +178,10 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 
 	type fileItem struct {
 		db.FileProgress
-		URL  string
-		Cur  bool
-		Menu *fileMenu // shared by every file; filled in once the runs are known
+		URL      string
+		Cur      bool
+		Download fileDownload // anyone's: the file of game/tl/<lang>/ this one is translated in
+		Menu     *fileMenu    // an admin's, shared by every file; filled in once the runs are known
 	}
 	menu := &fileMenu{}
 	var (
@@ -189,6 +191,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		engineFiles []fileItem
 		engine      db.Progress // Ren'Py's built-in files, shown as one folded group
 		engineOpen  bool
+		tlFiles     []tlFile // what the Export menu offers to pick
 		langTabs    []link
 		startURL    string
 		chars       map[string]db.Character
@@ -207,6 +210,14 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		stats = st
 		langProgress, _, _ := s.db.LanguageProgress(p.ID)
 
+		// the files of game/tl/<lang>/ the export writes: one for each file of
+		// the game, and common.rpy for all of Ren'Py's own (see rpy.TLPath)
+		tlFiles = tlFilesOf(files)
+		tlDone := make(map[string]int, len(tlFiles))
+		for _, tf := range tlFiles {
+			tlDone[tf.Path] = tf.Done()
+		}
+
 		// counts on the status tabs follow the file filter
 		scope = stats
 		for _, fp := range files {
@@ -215,7 +226,9 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 			ff := f
 			ff.File = fp.File
-			it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File, menu}
+			tl := rpy.TLPath(fp.File, fp.Engine)
+			download := fileDownload{exportFileURL(p.Slug, f.Lang, tl), path.Base(tl), fp.Engine, tlDone[tl] == 0}
+			it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File, download, menu}
 			if it.Cur {
 				scope = fp.Progress
 			}
@@ -373,6 +386,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		"Export":      exportLinks(p.Slug, f.Lang, ""),
 		"ForceExport": exportLinks(p.Slug, f.Lang, "1"), // past the stop that errors put up
 		"Problems":    problems,
+		"ExportFiles": tlFiles,
 		"SettingsURL": settingsURL(p.Slug, f.Lang),
 		// search and replace starts from what the list is searching for
 		"ReplaceURL": withQuery(toolURL(p.Slug, f.Lang, "replace"), func() url.Values {
@@ -385,6 +399,13 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 			return v
 		}()),
+		// a download of picked files that the errors stopped, to repeat past the stop
+		"ExportAgain": func() *againLink {
+			if f.Status != db.StatusErrors {
+				return nil
+			}
+			return stoppedExport(p.Slug, f.Lang, r.URL.Query())
+		}(),
 		"Picking":    picking,
 		"PickAllOn":  waiting,
 		"CanApprove": canApprove,
@@ -507,9 +528,51 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	s.page(w, r, "project", data)
 }
 
-// fileMenu is what the "⋯" of a file in the project's list offers an admin:
-// giving the file to the model and taking it out of the project. An empty
-// URL leaves its item out; Busy says why the model cannot take a file now.
+// fileDownload is the first item under the "⋯" of a file in the project's
+// list, there for everyone: the file of game/tl/<lang>/ that holds the
+// file's translations. Ren'Py's built-in files share one, common.rpy, and
+// download it whole: a part of it would take the place of all of it in the
+// game. Empty: nothing in that file is translated yet.
+type fileDownload struct {
+	URL    string
+	Name   string
+	Engine bool
+	Empty  bool
+}
+
+// tlFile is a file of game/tl/<lang>/ as the export writes it, with the
+// progress of the strings in it.
+type tlFile struct {
+	Path   string
+	Engine bool
+	db.Progress
+}
+
+// tlFilesOf groups the files of a project by the file of game/tl/<lang>/
+// their translations go into (see rpy.TLPath), in the order of the list:
+// the game's files, then common.rpy for Ren'Py's own.
+func tlFilesOf(files []db.FileProgress) []tlFile {
+	var out []tlFile
+	at := map[string]int{}
+	for _, fp := range files {
+		tl := rpy.TLPath(fp.File, fp.Engine)
+		i, ok := at[tl]
+		if !ok {
+			i = len(out)
+			at[tl] = i
+			out = append(out, tlFile{Path: tl, Engine: fp.Engine})
+		}
+		out[i].Total += fp.Total
+		out[i].Translated += fp.Translated
+		out[i].Approved += fp.Approved
+	}
+	return out
+}
+
+// fileMenu is what the "⋯" of a file in the project's list offers an admin
+// besides the download: giving the file to the model and taking it out of
+// the project. An empty URL leaves its item out; Busy says why the model
+// cannot take a file now.
 type fileMenu struct {
 	TranslateURL string
 	DeleteURL    string

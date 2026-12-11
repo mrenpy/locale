@@ -422,13 +422,14 @@ func (d *DB) MachineSuggestionsFor(stringID int64, lang string) (*MachineSuggest
 // ExportRow is a string with its translation, for export.
 type ExportRow struct {
 	String
-	Text string // "" if the string is not translated
+	Text string      // "" if the string is not translated
+	QA   qa.Severity // the verdict of the checks on Text, as Translation.QA
 }
 
 // AllStringsForExport returns the strings of a project that are in the game,
 // each with its translation into lang, in script order.
 func (d *DB) AllStringsForExport(projectID int64, lang string) ([]ExportRow, error) {
-	rows, err := d.read.Query(`SELECT `+stringCols+`, COALESCE(t.text,'')
+	rows, err := d.read.Query(`SELECT `+stringCols+`, COALESCE(t.text,''), COALESCE(t.qa,0)
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 ORDER BY `+stringOrder, lang, projectID)
 	if err != nil {
@@ -438,7 +439,7 @@ func (d *DB) AllStringsForExport(projectID int64, lang string) ([]ExportRow, err
 	var out []ExportRow
 	for rows.Next() {
 		var r ExportRow
-		if err := rows.Scan(append(r.String.scanDest(), &r.Text)...); err != nil {
+		if err := rows.Scan(append(r.String.scanDest(), &r.Text, &r.QA)...); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

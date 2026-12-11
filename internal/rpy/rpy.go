@@ -22,7 +22,6 @@ package rpy
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"regexp"
 	"strconv"
@@ -701,13 +700,14 @@ func TLPath(file string, engine bool) string {
 	return path
 }
 
-// FileName suggests an export file name for a language.
-func FileName(project, lang string) string {
+// ExportName suggests how the archives of a language are named, before
+// their ending: "The_Question_russian".
+func ExportName(project, lang string) string {
 	name := strings.Trim(sanitize(project), "_")
 	if name == "" { // e.g. a project name written in Cyrillic
 		name = "translation"
 	}
-	return fmt.Sprintf("%s_%s.rpy", name, sanitize(lang))
+	return name + "_" + sanitize(lang)
 }
 
 func sanitize(s string) string {
