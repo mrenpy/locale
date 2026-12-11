@@ -1,6 +1,6 @@
 module locale
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.20.0
