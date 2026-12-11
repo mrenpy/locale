@@ -126,8 +126,11 @@ func TestAttachmentsGoIntoTheFullArchive(t *testing.T) {
 		`<form method="post" action="/Game/attachments" enctype="multipart/form-data"`,
 		`<option value="russian">Язык russian — в game/tl/russian/</option>`, `name="folder" webkitdirectory`,
 	)
-	if project := a.get("/Game/russian"); strings.Contains(project, "format=full") || !strings.Contains(project, "Добавить вложения") {
-		t.Errorf("the project page before anything is attached")
+	if project := a.get("/Game/russian"); strings.Contains(project, "format=full") {
+		t.Errorf("the project page offers the full archive before anything is attached")
+	}
+	if settings := a.get("/Game/settings?lang=russian"); !strings.Contains(settings, "Добавить вложения") {
+		t.Errorf("the settings page before anything is attached")
 	}
 
 	// for the game: a patch into game/, and a folder of flags into game/gui/
@@ -170,7 +173,10 @@ func TestAttachmentsGoIntoTheFullArchive(t *testing.T) {
 		"Всего: 5 файлов", `data-confirm="Удалить game/zz_language.rpy из вложений?"`,
 	)
 	lacks(t, "the project page", a.get("/Game/russian"),
-		`href="/Game/russian/export?format=full"`, "перевод и 5 вложений", `Вложения <span class="count">5</span>`, "Открыть вложения",
+		`href="/Game/russian/export?format=full"`, "перевод и 5 вложений",
+	)
+	lacks(t, "the settings page", a.get("/Game/settings?lang=russian"),
+		`Вложения <span class="count">5</span>`, "Открыть вложения", `href="/Game/attachments?lang=russian"`,
 	)
 
 	// the archive: the folder of the game, every file in its place

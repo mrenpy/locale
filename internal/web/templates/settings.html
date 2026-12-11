@@ -1,0 +1,166 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="/">Проекты</a> / <a href="{{.BackURL}}">{{.Project.Name}}</a> /</div>
+    <h1>Управление проектом</h1>
+    <p class="muted">{{if .IsAdmin}}Всё, что настраивает проект: контекст для переводчиков и модели, импорт, вложения, команда, языки.{{else}}Контекст игры для переводчиков и импорт готовых переводов.{{end}}</p>
+  </div>
+  <div class="head-actions">
+    <a class="btn" href="{{.BackURL}}">← К переводу</a>
+  </div>
+</div>
+
+<div class="settings-grid">
+  <section class="card card-pad" id="context">
+    <h3>Контекст и правила</h3>
+    {{if .Project.Notes}}<p class="about clamp">{{.Project.Notes}}</p>{{else}}<p class="muted small">Заметок об игре пока нет: о чём она, в каком тоне, кто с кем на «ты».</p>{{end}}
+    <ul class="keys settings-keys">
+      <li><span>Персонажи</span><span>{{if .Speakers}}подписано {{.Named}} из {{.Speakers}}{{else}}появятся после импорта{{end}}</span></li>
+      {{if .IsAdmin}}<li><span>Указания модели для всех проектов</span><span>{{if .RulesSet}}заданы{{else}}не заданы{{end}} · <a href="/admin/server">«Сервер»</a></span></li>{{end}}
+    </ul>
+    <p class="hint">Заметки, имена и манера речи персонажей и глоссарий видны переводчикам в редакторе, их же читает модель.</p>
+    <a class="btn block" href="{{.ContextURL}}">{{if or .Named .Project.Notes}}Открыть контекст{{else}}Заполнить контекст{{end}}</a>
+  </section>
+
+  <section class="card card-pad" id="import">
+    <h3>Ресурсы</h3>
+    {{if or .Attachments .IsAdmin}}
+    <div class="settings-sub">
+      <h4>Вложения{{if .Attachments}} <span class="count">{{.Attachments}}</span>{{end}}</h4>
+      <p class="muted small">Скрипты и картинки, которые идут в игру вместе с переводом. Попадают в «Полный архив» экспорта.</p>
+      <a class="btn block" href="{{.AttachURL}}">{{if .Attachments}}Открыть вложения{{else}}Добавить вложения{{end}}</a>
+    </div>
+    {{end}}
+
+    <div class="settings-sub">
+      <h4>Импорт</h4>
+      <form method="post" action="/{{.Project.Slug}}/import" enctype="multipart/form-data" class="form">
+        <label class="drop" data-drop>
+          <input type="file" name="files" accept=".rpy" multiple>
+          <b data-drop-label>Выберите .rpy файлы</b>
+          <span data-drop-hint>или перетащите их сюда</span>
+        </label>
+        <label class="pick-folder"><span>или папка <code>tl</code> целиком</span>
+          <input type="file" name="folder" webkitdirectory multiple>
+        </label>
+        <label class="check"><input type="checkbox" name="overwrite" value="1"><span>Заменять переводы, которые отличаются от файла</span></label>
+        <label class="check"><input type="checkbox" name="autofill" value="1" checked><span>Подставить то, что уже известно: строки без слов и готовые переводы таких же строк</span></label>
+        <button class="btn block">Импортировать</button>
+      </form>
+      {{if .IsAdmin}}<p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена первая галочка.</p>
+      {{else}}<p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Берутся переводы строк, которые уже есть в проекте, на его языки; новые строки и языки добавляет админ. Готовые переводы не меняются, пока не отмечена первая галочка.</p>{{end}}
+      {{if .IsAdmin}}<p class="hint">Из папки <code>tl</code> берутся все языки, кроме <code>None</code>: файлы перевода идут в строки, остальное — скрипты, картинки, шрифты языка — во <a href="{{.AttachURL}}">вложения</a> (уже существующие вложения по тому же пути заменяются). Можно выбрать и папку одного языка.</p>
+      {{else}}<p class="hint">Из папки <code>tl</code> берутся переводы на языки проекта; скрипты, картинки и шрифты языка добавляет админ. Можно выбрать и папку одного языка.</p>{{end}}
+
+      {{if and .Lang .Remaining}}
+      <details class="fold">
+        <summary>Подставить известные переводы</summary>
+        <p class="hint">То же, что делает вторая галочка при импорте, — для строк, которые уже в проекте и ещё без перевода ({{.Lang}}):</p>
+        <ul class="hint steps">
+          <li>строка без слов (<code>...</code>, <code>!!!</code>, <code>[name]</code>) получает саму себя;</li>
+          <li>строка интерфейса — меню, кнопки, тексты Ren'Py из <code>common.rpy</code> — получает перевод такой же строки из любого проекта на этом сервере;</li>
+          <li>реплика — перевод такой же реплики того же персонажа в этом проекте, если он один.</li>
+        </ul>
+        <form method="post" action="/{{.Project.Slug}}/{{.Lang}}/autofill" class="form">
+          <button class="btn block">Подставить</button>
+        </form>
+        <p class="hint">Готовые переводы не меняются. Подставленное получает статус «переведено», в истории строки оно помечено как автоподстановка.</p>
+      </details>
+      {{end}}
+
+      {{if .IsAdmin}}
+      <details class="fold">
+        <summary>Игра обновилась? Сверка строк</summary>
+        <p class="hint">Когда реплику правят в игре, Ren'Py заводит для неё новый блок, а старый оставляет в файлах. Чтобы убрать такие строки из работы:</p>
+        <ol class="hint steps">
+          <li>В лаунчере Ren'Py запустите <b>Generate Translations</b> для языка, которого у игры ещё нет, например <code>fresh</code>.</li>
+          <li>Загрузите сюда все файлы из <code>game/tl/fresh/</code>.</li>
+        </ol>
+        <form method="post" action="/{{.Project.Slug}}/sync" enctype="multipart/form-data" class="form">
+          <label class="drop" data-drop>
+            <input type="file" name="files" accept=".rpy" multiple required>
+            <b data-drop-label>Выберите свежие .rpy</b>
+            <span data-drop-hint>все файлы папки сразу</span>
+          </label>
+          <label class="check"><input type="checkbox" name="complete" value="1"><span>Это вся игра: файлов, которых нет в наборе, в ней больше нет</span></label>
+          <button class="btn block">Сверить</button>
+        </form>
+        <p class="hint">Строки, которых в свежем наборе нет, станут устаревшими: уйдут из списков, статистики и экспорта, но останутся в базе вместе с переводом. Новые строки добавятся. Сами переводы из этих файлов не берутся.</p>
+        <p class="hint">Без отметки сверяются только файлы, которые есть в наборе, остальные не трогаются. С отметкой устаревшими станут и строки файлов, которые разработчик удалил или переименовал; строки переименованного файла при этом сами переедут под новое имя. Если вы дописывали в <code>game/tl/</code> строки, которых Ren'Py не находит, допишите их и в свежий набор, иначе они тоже уйдут в устаревшие.</p>
+      </details>
+      {{end}}
+    </div>
+  </section>
+
+  {{if .IsAdmin}}
+  <section class="card card-pad" id="members">
+    <h3>Команда и доступы <span class="count">{{len .Members}}</span></h3>
+    {{if .Members}}
+    <ul class="members">
+      {{range .Members}}
+      <li>
+        <span class="avatar">{{initial .Username}}</span> {{.Username}}
+        <form method="post" action="/{{$.Project.Slug}}/members/remove" data-confirm="Убрать {{.Username}} из проекта?">
+          <input type="hidden" name="user_id" value="{{.ID}}"><button class="linkbtn">убрать</button>
+        </form>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}<p class="muted small" style="margin-bottom:10px">Переводчиков пока нет. Админам проект доступен и так.</p>{{end}}
+    {{if .NonMembers}}
+    <form method="post" action="/{{.Project.Slug}}/members/add" class="inline-form">
+      <select class="input" name="user_id" aria-label="Переводчик">
+        {{range .NonMembers}}<option value="{{.ID}}">{{.Username}}</option>{{end}}
+      </select>
+      <button class="btn">Добавить</button>
+    </form>
+    {{else}}<p class="hint">Новых людей сначала нужно одобрить на странице <a href="/admin/users">Пользователи</a>.</p>{{end}}
+  </section>
+
+  <section class="card card-pad" id="languages">
+    <h3>Языки <span class="count">{{len .Langs}}</span></h3>
+    {{if .Langs}}
+    <ul class="keys settings-keys">
+      {{range .Langs}}<li><a href="{{.URL}}">{{.Label}}</a><span>готово {{.Pct}}% · {{plural .Count "строка" "строки" "строк"}}</span></li>{{end}}
+    </ul>
+    {{end}}
+    <form method="post" action="/{{.Project.Slug}}/languages" class="inline-form">
+      <input class="input" name="code" placeholder="например, russian" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="32" required aria-label="Название языка">
+      <button class="btn">Добавить язык</button>
+    </form>
+    <p class="hint">Имя папки из <code>game/tl/</code>. При импорте язык добавляется сам.</p>
+  </section>
+
+  <section class="card card-pad danger-zone" id="danger">
+    <h3>Опасная зона</h3>
+    {{if .SourceFiles}}
+    <details class="fold">
+      <summary>Удалить файл из проекта</summary>
+      <form method="post" action="/{{.Project.Slug}}/files/delete" class="form" data-confirm-fields
+            data-confirm="Удалить из проекта файл {file}? Его строки и их переводы на всех языках исчезнут насовсем.">
+        <select class="input" name="file" aria-label="Файл, который нужно удалить" required>
+          <option value="">Выберите файл…</option>
+          {{range .SourceFiles}}{{if not .Engine}}<option value="{{.File}}">{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
+          {{if .EngineSources}}<optgroup label="Встроенные Ren'Py">
+            {{range .SourceFiles}}{{if .Engine}}<option value="{{.File}}">{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
+          </optgroup>{{end}}
+        </select>
+        <button class="btn block danger">Удалить файл</button>
+      </form>
+      <p class="hint">Для файла, который попал в проект по ошибке или которого в игре больше нет. Вместе с ним удаляются его строки, их переводы на всех языках и история правок. То же есть в меню «⋯» у файла на странице проекта. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть удалённое будет нельзя.{{end}}</p>
+    </details>
+    {{end}}
+    <details class="fold">
+      <summary>Удалить проект</summary>
+      <form method="post" action="/{{.Project.Slug}}/delete" class="form">
+        <label class="field">Для подтверждения введите название проекта
+          <input class="input" name="name" placeholder="{{.Project.Name}}" required autocomplete="off">
+        </label>
+        <button class="btn block danger">Удалить проект насовсем</button>
+      </form>
+      <p class="hint">Удалятся все строки проекта, переводы на всех языках с историей правок, глоссарий и заметки о персонажах. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть проект будет нельзя.{{end}}</p>
+    </details>
+  </section>
+  {{end}}
+</div>
+{{end}}

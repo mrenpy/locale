@@ -94,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 //	/{project}/{lang}/autofill           filling in what is known already
 //	/{project}/{lang}/approve, /clear    acting on the ticked rows of the list
 //	/{project}/context, /import …        tools of the project
+//	/{project}/settings                 the forms that set the project up
 //	/{project}/files/delete, /delete     removing a file, or the project
 //	/{project}/attachments, /{id}        files that go into the game with a translation
 //
@@ -129,6 +130,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			h = pick(nil, s.deleteProject)
 		case "attachments":
 			h = pick(s.attachPage, s.attachUpload)
+		case "settings":
+			h = pick(s.projectSettings, nil)
 		default:
 			lang, h = seg[1], pick(s.projectPage, nil)
 		}
@@ -149,7 +152,21 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		case seg[2] == "replace":
 			lang, h = seg[1], pick(s.replacePage, s.replaceApply)
 		case seg[2] == "translate":
-			lang, h = seg[1], pick(s.fileTranslateStatus, s.fileTranslateStart)
+			if r.URL.Query().Get("scope") == db.RunScopeProject {
+				post := s.startProjectTranslate
+				if r.URL.Query().Get("resume") == "1" {
+					post = s.resumeProjectTranslate
+				}
+				lang, h = seg[1], pick(s.projectTranslateStatus, post)
+			} else {
+				lang, h = seg[1], pick(s.fileTranslateStatus, s.fileTranslateStart)
+			}
+		case seg[2] == "review":
+			post := s.startReviewA
+			if r.URL.Query().Get("resume") == "1" {
+				post = s.resumeReviewA
+			}
+			lang, h = seg[1], pick(s.projectReviewStatus, post)
 		case seg[2] == "autofill":
 			lang, h = seg[1], pick(nil, s.autoFill)
 		case seg[2] == "approve":
@@ -163,8 +180,30 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		lang, num = seg[1], seg[2]
 		switch {
 		case seg[2] == "translate":
-			if num = ""; seg[3] == "stop" {
-				h = pick(nil, s.fileTranslateStop)
+			num = ""
+			switch seg[3] {
+			case "stop":
+				if r.URL.Query().Get("scope") == db.RunScopeProject {
+					h = pick(nil, s.stopProjectTranslate)
+				} else {
+					h = pick(nil, s.fileTranslateStop)
+				}
+			case "abandon":
+				h = pick(nil, s.abandonProjectTranslate)
+			}
+		case seg[2] == "review":
+			num = ""
+			switch seg[3] {
+			case "stop":
+				h = pick(nil, s.stopReviewA)
+			case "abandon":
+				h = pick(nil, s.abandonReviewA)
+			case "b":
+				post := s.startReviewB
+				if r.URL.Query().Get("resume") == "1" {
+					post = s.resumeReviewB
+				}
+				h = pick(s.projectReviewStatus, post)
 			}
 		case seg[3] == "save":
 			h = pick(nil, s.stringSave)
@@ -174,6 +213,22 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			h = pick(nil, s.stringRestore)
 		case seg[3] == "obsolete":
 			h = pick(nil, s.stringObsolete)
+		}
+	case 5:
+		if seg[2] == "review" {
+			lang = seg[1]
+			switch {
+			case seg[3] == "b" && seg[4] == "stop":
+				h = pick(nil, s.stopReviewB)
+			case seg[3] == "b" && seg[4] == "abandon":
+				h = pick(nil, s.abandonReviewB)
+			case seg[4] == "accept":
+				num, h = seg[3], pick(nil, s.acceptFinding)
+			case seg[4] == "reject":
+				num, h = seg[3], pick(nil, s.rejectFinding)
+			case seg[4] == "dismiss":
+				num, h = seg[3], pick(nil, s.dismissOpenFinding)
+			}
 		}
 	}
 	if h == nil || contains(seg, "") {
@@ -258,7 +313,7 @@ func filterFrom(lang string, q url.Values, langs []string) db.Filter {
 		f.Lang = langs[0]
 	}
 	switch f.Status {
-	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings, db.StatusMachine:
+	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings, db.StatusMachine, db.StatusReview:
 	default:
 		f.Status = ""
 	}

@@ -142,6 +142,48 @@ CREATE TABLE IF NOT EXISTS recovery_codes(
   hash TEXT NOT NULL,
   PRIMARY KEY(user_id, hash)
 );
+CREATE TABLE IF NOT EXISTS llm_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  language TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'project',
+  scope_ref TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'running',
+  cursor_file TEXT NOT NULL DEFAULT '',
+  cursor_seq INTEGER NOT NULL DEFAULT 0,
+  include_approved INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  note TEXT NOT NULL DEFAULT '',
+  stats TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_llm_runs_proj ON llm_runs(project_id, language, kind, status);
+CREATE TABLE IF NOT EXISTS review_findings(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  string_id INTEGER NOT NULL REFERENCES strings(id) ON DELETE CASCADE,
+  language TEXT NOT NULL,
+  run_a_id INTEGER REFERENCES llm_runs(id) ON DELETE SET NULL,
+  run_b_id INTEGER REFERENCES llm_runs(id) ON DELETE SET NULL,
+  scope TEXT NOT NULL DEFAULT 'project',
+  scope_ref TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'open',
+  translation_mark TEXT NOT NULL DEFAULT '',
+  was_approved INTEGER NOT NULL DEFAULT 0,
+  suggestion TEXT NOT NULL DEFAULT '',
+  rationale TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_findings_live ON review_findings(project_id, language, state);
+CREATE INDEX IF NOT EXISTS idx_review_findings_string ON review_findings(string_id, language, id DESC);
 `); err != nil {
 		return err
 	}
@@ -187,6 +229,9 @@ CREATE TABLE IF NOT EXISTS recovery_codes(
 		// whether a version is a model's text nobody has checked: undoing
 		// someone's edits brings the mark back with the text (see RevertEdits)
 		{"translation_history", "machine", "INTEGER NOT NULL DEFAULT 0"},
+		// how a character speaks — tone, register, verbal quirks — kept apart
+		// from general notes for prompts and review passes
+		{"characters", "speech_style", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := d.addColumn(c.table, c.name, c.decl); err != nil {
 			return err

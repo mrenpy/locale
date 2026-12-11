@@ -177,9 +177,11 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 
 	type fileItem struct {
 		db.FileProgress
-		URL string
-		Cur bool
+		URL  string
+		Cur  bool
+		Menu *fileMenu // shared by every file; filled in once the runs are known
 	}
+	menu := &fileMenu{}
 	var (
 		stats       db.Progress
 		scope       db.Progress
@@ -190,8 +192,6 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		langTabs    []link
 		startURL    string
 		chars       map[string]db.Character
-		speakerCnt  int
-		named       int
 	)
 	if listOnly {
 		// live search only replaces #list: skip file list, all-language progress,
@@ -215,7 +215,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 			ff := f
 			ff.File = fp.File
-			it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File}
+			it := fileItem{fp, projectURL(p.Slug, ff, 1), fp.File == f.File, menu}
 			if it.Cur {
 				scope = fp.Progress
 			}
@@ -245,16 +245,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// the "Context" box and row speaker labels share one Speakers lookup
-		speakers, _ := s.db.Speakers(p.ID)
-		speakerCnt = len(speakers)
-		chars = make(map[string]db.Character, len(speakers))
-		for _, sp := range speakers {
-			chars[sp.Code] = sp.Character
-			if sp.Name != "" {
-				named++
-			}
-		}
+		chars, _ = s.db.Characters(p.ID)
 	}
 	allFiles := f
 	allFiles.File = ""
@@ -277,6 +268,11 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	if drafts, _ := s.db.MachineCount(p.ID, f.Lang, f.File); drafts > 0 || f.Status == db.StatusMachine {
 		statusTabs = append(statusTabs, link{Label: "От модели", Value: db.StatusMachine, Count: drafts})
 	}
+	// what the two-phase model review flagged and nobody has resolved yet
+	reviewCount, _ := s.db.LiveFindingsCountInFile(p.ID, f.Lang, f.File)
+	if reviewCount > 0 || f.Status == db.StatusReview {
+		statusTabs = append(statusTabs, link{Label: "Проверка", Value: db.StatusReview, Count: reviewCount})
+	}
 	// strings the game no longer has
 	if gone, _ := s.db.ObsoleteCount(p.ID, f.File); gone > 0 || f.Status == db.StatusObsolete {
 		statusTabs = append(statusTabs, link{Label: "Устаревшие", Value: db.StatusObsolete, Count: gone})
@@ -297,17 +293,30 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	waiting := f.Status == "translated" || f.Status == db.StatusMachine
 	narrowed := waiting || f.Q != "" || f.Status == "approved" || f.Status == db.StatusErrors || f.Status == db.StatusWarnings
 	picking, canApprove := false, false
+	var findingsByString map[int64]db.Finding
+	if len(rows) > 0 && (reviewCount > 0 || f.Status == db.StatusReview) {
+		ids := make([]int64, len(rows))
+		for i, sr := range rows {
+			ids[i] = sr.ID
+		}
+		findingsByString, _ = s.db.FindingsForStrings(p.ID, f.Lang, ids)
+	}
 	type row struct {
 		db.StringRow
-		URL    string
-		Who    who
-		Issues []qa.Issue // what the checks say, for rows that have something
-		Pick   string     // names the translation as shown here; see approveMany and clearMany
-		PickOn bool
+		URL     string
+		Who     who
+		Issues  []qa.Issue  // what the checks say, for rows that have something
+		Finding *db.Finding // active review finding on this string, if any
+		Pick    string      // names the translation as shown here; see approveMany and clearMany
+		PickOn  bool
 	}
 	list := make([]row, len(rows))
 	for i, sr := range rows {
 		list[i] = row{StringRow: sr, URL: stringURL(p.Slug, sr.Num, f), Who: describe(chars, sr.Speaker)}
+		if fnd, ok := findingsByString[sr.ID]; ok {
+			copyFnd := fnd
+			list[i].Finding = &copyFnd
+		}
 		if sr.QA != qa.None {
 			for _, issue := range qa.Check(sr.SourceText, sr.Text, sr.Kind == rpy.KindDialog) {
 				// on an approved translation only what breaks the game is
@@ -364,7 +373,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		"Export":      exportLinks(p.Slug, f.Lang, ""),
 		"ForceExport": exportLinks(p.Slug, f.Lang, "1"), // past the stop that errors put up
 		"Problems":    problems,
-		"ContextURL":  contextURL(p.Slug, f.Lang),
+		"SettingsURL": settingsURL(p.Slug, f.Lang),
 		// search and replace starts from what the list is searching for
 		"ReplaceURL": withQuery(toolURL(p.Slug, f.Lang, "replace"), func() url.Values {
 			v := url.Values{}
@@ -405,24 +414,186 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(buf.Bytes())
 		return
 	}
-	data["Speakers"] = speakerCnt
-	data["Named"] = named
-	// the model's run over a file of this language, if there is or was one
-	data["Job"] = s.jobView(p, f.Lang, admin)
-	// files that go into the game with the translation: all of them, and
-	// those the full archive of this language would hold
-	data["AttachURL"] = attachURL(p.Slug, f.Lang)
+	// active or recently finished single-file, project-wide and review model runs
+	fileJob := s.jobView(p, f.Lang, admin)
+	projectJob := s.projectJobView(p, f.Lang, admin)
+	reviewJob := s.reviewJobView(p, f.Lang, admin)
+	var latestRun, latestReviewA, latestReviewB *db.LLMRun
+	reviewOpenCount := 0
+	if f.Lang != "" {
+		latestRun, _ = s.db.LatestRun(p.ID, f.Lang, db.RunKindTranslate)
+		latestReviewA, _ = s.db.LatestRun(p.ID, f.Lang, db.RunKindReviewA)
+		latestReviewB, _ = s.db.LatestRun(p.ID, f.Lang, db.RunKindReviewB)
+		if latestReviewA != nil && latestReviewA.Status == db.RunStatusDone {
+			reviewOpenCount, _ = s.db.CountOpenFindings(p.ID, f.Lang, latestReviewA.Scope, latestReviewA.ScopeRef)
+		}
+	}
+	fileRunning := fileJob != nil && fileJob.Running
+	projectRunning := projectJob != nil && projectJob.Running
+	reviewRunning := reviewJob != nil && reviewJob.Running
+	anyRunActive := projectRunning || reviewRunning || s.runJobActive(p.ID, f.Lang)
+	reviewAPaused := !anyRunActive && latestReviewA != nil && latestReviewA.Status == db.RunStatusPaused
+	reviewBPaused := !anyRunActive && latestReviewB != nil && latestReviewB.Status == db.RunStatusPaused
+	reviewBReady := !anyRunActive && !reviewAPaused && !reviewBPaused && latestReviewA != nil && latestReviewA.Status == db.RunStatusDone && reviewOpenCount > 0
+	gameRemaining := 0
+	reviewFiles := make([]string, len(gameFiles))
+	for i, gf := range gameFiles {
+		gameRemaining += gf.Remaining()
+		reviewFiles[i] = gf.File
+	}
+	data["Files"] = reviewFiles
+	data["Job"] = fileJob
+	data["ProjectJob"] = projectJob
+	data["ReviewJob"] = reviewJob
+	data["LatestRun"] = latestRun
+	data["LatestReviewA"] = latestReviewA
+	data["LatestReviewB"] = latestReviewB
+	data["RunPaused"] = !anyRunActive && latestRun != nil && latestRun.Status == db.RunStatusPaused
+	data["FileRunning"] = fileRunning
+	data["ProjectRunning"] = projectRunning
+	data["ReviewRunning"] = reviewRunning
+	data["ReviewARunning"] = reviewRunning && reviewJob.Kind == db.RunKindReviewA
+	data["ReviewBRunning"] = reviewRunning && reviewJob.Kind == db.RunKindReviewB
+	data["ReviewAPaused"] = reviewAPaused
+	data["ReviewBPaused"] = reviewBPaused
+	data["ReviewBReady"] = reviewBReady
+	data["ReviewOpenCount"] = reviewOpenCount
+	data["ReviewAAvailable"] = stats.Total > 0
+	data["ApprovedCount"] = stats.Approved
+	data["AnyRunActive"] = anyRunActive
+	data["GameRemaining"] = gameRemaining
+	// files that go into the game with the translation: those the full
+	// archive of this language would hold
 	if attached, err := s.db.Attachments(p.ID); err == nil {
-		data["Attachments"] = len(attached)
 		data["Attached"] = len(attachmentsFor(attached, f.Lang))
 	}
 	if admin && s.llm != nil && f.Lang != "" {
-		// giving a file to the model
-		data["TranslateURL"] = toolURL(p.Slug, f.Lang, "translate")
+		// giving a file or the whole project to the model
+		base := toolURL(p.Slug, f.Lang, "translate")
+		data["TranslateURL"] = base
+		data["ProjectTranslateURL"] = base + "?scope=project"
+		data["ProjectResumeURL"] = base + "?scope=project&resume=1"
+		data["ProjectAbandonURL"] = toolURL(p.Slug, f.Lang, "translate/abandon") + "?scope=project"
+		revBase := toolURL(p.Slug, f.Lang, "review")
+		data["ReviewStartURL"] = revBase
+		data["ReviewAResumeURL"] = revBase + "?resume=1"
+		data["ReviewAAbandonURL"] = revBase + "/abandon"
+		data["ReviewBStartURL"] = revBase + "/b"
+		data["ReviewBResumeURL"] = revBase + "/b?resume=1"
+		data["ReviewBAbandonURL"] = revBase + "/b/abandon"
 		data["Model"] = s.llm.Describe()
 		data["BatchLines"] = s.batchLines
+
+		// a file is given to the model from its menu, one at a time
+		menu.TranslateURL = base
+		menu.Lang = f.Lang
+		switch {
+		case fileRunning:
+			menu.Busy = "Сейчас модель переводит " + fileJob.File + ". Следующий файл можно будет отдать ей, когда она закончит."
+		case projectRunning:
+			menu.Busy = "Идёт перевод проекта целиком — дождитесь окончания или остановите его."
+		case reviewRunning:
+			menu.Busy = "Идёт проверка перевода моделью — дождитесь окончания или остановите её."
+		case anyRunActive:
+			menu.Busy = "Уже идёт другой прогон модели — дождитесь окончания или остановите его."
+		}
 	}
 	if admin {
+		// taking a file out of the project; the form says whether a copy of
+		// the database is made first
+		menu.DeleteURL = "/" + p.Slug + "/files/delete"
+		menu.Backups = s.backupKeep > 0
+	}
+	s.page(w, r, "project", data)
+}
+
+// fileMenu is what the "⋯" of a file in the project's list offers an admin:
+// giving the file to the model and taking it out of the project. An empty
+// URL leaves its item out; Busy says why the model cannot take a file now.
+type fileMenu struct {
+	TranslateURL string
+	DeleteURL    string
+	Lang         string
+	Busy         string
+	Backups      bool
+}
+
+// ---------- project settings ----------
+//
+// The list of strings is where the day's work is, and its side holds only the
+// files. What sets a project up — its context, imports, attachments, the
+// team, languages and deleting — lives on a page of its own.
+
+// settingsURL is the project's settings page; lang is the language the tools
+// on it that work per language start from (known translations, the glossary,
+// the place of a new attachment).
+func settingsURL(slug, lang string) string {
+	v := url.Values{}
+	if lang != "" {
+		v.Set("lang", lang)
+	}
+	return withQuery("/"+slug+"/settings", v)
+}
+
+// projectSettings shows the forms that set a project up. Every member sees
+// the context and the import; the team, languages and deleting are for
+// admins, and so is what posting the forms changes.
+func (s *Server) projectSettings(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, false)
+	if !ok {
+		return
+	}
+	admin := s.isAdmin(s.currentUser(r))
+	langProgress, _, err := s.db.LanguageProgress(p.ID)
+	if err != nil {
+		s.fail(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// the language of ?lang=, as on the context page: one the project lacks
+	// falls back to the first
+	lang := r.URL.Query().Get("lang")
+	var cur db.Progress
+	known := false
+	for _, lp := range langProgress {
+		if lp.Lang == lang {
+			cur, known = lp.Progress, true
+		}
+	}
+	if !known {
+		lang = ""
+		if len(langProgress) > 0 {
+			lang, cur = langProgress[0].Lang, langProgress[0].Progress
+		}
+	}
+	langs := make([]link, len(langProgress))
+	for i, lp := range langProgress {
+		langs[i] = link{Label: lp.Lang, URL: projectURL(p.Slug, db.Filter{Lang: lp.Lang}, 1), Cur: lp.Lang == lang, Pct: lp.Ready(), Count: lp.Total}
+	}
+	speakers, _ := s.db.Speakers(p.ID)
+	named := 0
+	for _, sp := range speakers {
+		if sp.Name != "" {
+			named++
+		}
+	}
+	data := map[string]any{
+		"Title":      "Управление · " + p.Name,
+		"Section":    "projects",
+		"Project":    p,
+		"Lang":       lang,
+		"Langs":      langs,
+		"Remaining":  cur.Remaining(), // for known translations, in lang
+		"Speakers":   len(speakers),
+		"Named":      named,
+		"BackURL":    projectURL(p.Slug, db.Filter{Lang: lang}, 1),
+		"ContextURL": contextURL(p.Slug, lang),
+		"AttachURL":  attachURL(p.Slug, lang),
+	}
+	if attached, err := s.db.Attachments(p.ID); err == nil {
+		data["Attachments"] = len(attached)
+	}
+	if admin {
+		data["RulesSet"] = s.modelRules() != ""
 		members, _ := s.db.ListMembers(p.ID)
 		translators, _ := s.db.ListTranslators()
 		memberIDs := map[int64]bool{}
@@ -444,7 +615,7 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		data["EngineSources"] = len(sources) > 0 && sources[len(sources)-1].Engine
 		data["Backups"] = s.backupKeep > 0
 	}
-	s.page(w, r, "project", data)
+	s.page(w, r, "settings", data)
 }
 
 // pickedRows reads what a page of the list sends about its ticked rows: each
@@ -595,12 +766,12 @@ func (s *Server) addLanguage(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(r.FormValue("code"))
 	if !reLangCode.MatchString(code) {
 		s.setFlash(w, "err", "Язык называется так же, как его папка в game/tl/: латинские буквы, цифры и _ (например, russian).")
-		http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
+		http.Redirect(w, r, settingsURL(p.Slug, "")+"#languages", http.StatusSeeOther)
 		return
 	}
 	if db.ReservedLanguages[strings.ToLower(code)] {
 		s.setFlash(w, "err", "Язык не может называться «"+code+"»: это слово занято адресом страницы проекта.")
-		http.Redirect(w, r, "/"+p.Slug, http.StatusSeeOther)
+		http.Redirect(w, r, settingsURL(p.Slug, "")+"#languages", http.StatusSeeOther)
 		return
 	}
 	langs, _ := s.db.ListLanguages(p.ID)
@@ -637,7 +808,7 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	http.Redirect(w, r, "/"+p.Slug+"#members", http.StatusSeeOther)
+	http.Redirect(w, r, settingsURL(p.Slug, "")+"#members", http.StatusSeeOther)
 }
 
 func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
@@ -663,7 +834,7 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	http.Redirect(w, r, "/"+p.Slug+"#members", http.StatusSeeOther)
+	http.Redirect(w, r, settingsURL(p.Slug, "")+"#members", http.StatusSeeOther)
 }
 
 // ---------- deleting ----------
@@ -727,6 +898,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.stopFileJobs(p.ID, file) // a model translating the file has nothing left to write to
+	s.stopRunJobs(p.ID)
 	n, err := s.db.DeleteFile(p.ID, file)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
@@ -746,7 +918,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	back := "/" + p.Slug
+	back := settingsURL(p.Slug, "") // where the form is
 	if !s.confirmed(w, r, back) {
 		return
 	}
@@ -759,6 +931,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.stopFileJobs(p.ID, "")
+	s.stopRunJobs(p.ID)
 	// the contents of its attachments are on disk, and go once nothing else has them
 	s.blobMu.Lock()
 	contents, _ := s.db.AttachmentHashes(p.ID)

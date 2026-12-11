@@ -381,7 +381,7 @@ func TestProtectedActionsAskForThePassword(t *testing.T) {
 	}{
 		{"POST", "/admin/users/2/role", url.Values{"role": {"admin"}}, "/admin/users"},
 		{"POST", "/admin/users/2/delete", url.Values{}, "/admin/users"},
-		{"POST", "/Game/delete", url.Values{"name": {"Game"}}, "/Game"},
+		{"POST", "/Game/delete", url.Values{"name": {"Game"}}, "/Game/settings"},
 		{"POST", "/Game/attachments/delete", url.Values{"id": {"1"}}, "/Game/attachments"},
 		// a download is made again from its page: sent straight back to it, the
 		// browser would stay on the password page

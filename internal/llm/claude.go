@@ -219,6 +219,123 @@ func (c *Client) TranslateLines(ctx context.Context, req FileRequest) (*FileResu
 	return fileResult(answer.String(), req, string(msg.Model), msg.StopReason == anthropic.BetaStopReasonMaxTokens)
 }
 
+var reviewASchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"findings": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"n":        map[string]any{"type": "integer"},
+					"category": map[string]any{"type": "string"},
+					"reason":   map[string]any{"type": "string"},
+				},
+				"required":             []string{"n", "category", "reason"},
+				"additionalProperties": false,
+			},
+		},
+	},
+	"required":             []string{"findings"},
+	"additionalProperties": false,
+}
+
+var reviewBSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"results": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"n":          map[string]any{"type": "integer"},
+					"verdict":    map[string]any{"type": "string", "enum": []string{"fix", "false_positive"}},
+					"suggestion": map[string]any{"type": "string"},
+					"rationale":  map[string]any{"type": "string"},
+					"category":   map[string]any{"type": "string"},
+				},
+				"required":             []string{"n", "verdict", "suggestion", "rationale", "category"},
+				"additionalProperties": false,
+			},
+		},
+	},
+	"required":             []string{"results"},
+	"additionalProperties": false,
+}
+
+// streamBetaJSON sends a streaming Beta Messages request with a cached system
+// block and a strict JSON schema output format.
+func (c *Client) streamBetaJSON(ctx context.Context, system, user string, schema map[string]any) (text, model string, err error) {
+	params := anthropic.BetaMessageNewParams{
+		Model:     anthropic.Model(c.model),
+		MaxTokens: 32000,
+		System: []anthropic.BetaTextBlockParam{{
+			Text:         system,
+			CacheControl: anthropic.NewBetaCacheControlEphemeralParam(),
+		}},
+		Messages: []anthropic.BetaMessageParam{
+			anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user)),
+		},
+		OutputConfig: anthropic.BetaOutputConfigParam{
+			Effort: c.effort,
+			Format: anthropic.BetaJSONSchemaOutputFormat(schema),
+		},
+	}
+	if serverFallback[c.model] {
+		params.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
+		params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01}
+	}
+	stream := c.api.Beta.Messages.NewStreaming(ctx, params)
+	defer stream.Close()
+	var msg anthropic.BetaMessage
+	for stream.Next() {
+		if err := msg.Accumulate(stream.Current()); err != nil {
+			return "", "", &Error{Kind: KindAnswer, Detail: "broken stream: " + err.Error()}
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return "", "", classify(err)
+	}
+	if msg.StopReason == anthropic.BetaStopReasonRefusal {
+		return "", "", &Error{Kind: KindRefused, Detail: string(msg.StopDetails.Category)}
+	}
+	var answer strings.Builder
+	for _, block := range msg.Content {
+		if t, ok := block.AsAny().(anthropic.BetaTextBlock); ok {
+			answer.WriteString(t.Text)
+		}
+	}
+	return answer.String(), string(msg.Model), nil
+}
+
+// ReviewA runs Phase A (blind read) over a batch of translated lines.
+func (c *Client) ReviewA(ctx context.Context, req ReviewARequest) (*ReviewAResult, error) {
+	answer, model, err := c.streamBetaJSON(ctx, reviewASystemPrompt(req), reviewAUserPrompt(req), reviewASchema)
+	if err != nil {
+		return nil, err
+	}
+	res, err := reviewAFromJSON(answer, req.Batch)
+	if err != nil {
+		return nil, err
+	}
+	res.Model = model
+	return res, nil
+}
+
+// ReviewB runs Phase B (source comparison) over a batch of flagged candidates.
+func (c *Client) ReviewB(ctx context.Context, req ReviewBRequest) (*ReviewBResult, error) {
+	answer, model, err := c.streamBetaJSON(ctx, reviewBSystemPrompt(req), reviewBUserPrompt(req), reviewBSchema)
+	if err != nil {
+		return nil, err
+	}
+	res, err := reviewBFromJSON(answer, req.Batch)
+	if err != nil {
+		return nil, err
+	}
+	res.Model = model
+	return res, nil
+}
+
 func classify(err error) error {
 	var apierr *anthropic.Error
 	if !errors.As(err, &apierr) {

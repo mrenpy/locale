@@ -102,6 +102,7 @@ func main() {
 	// How a whole file is given to the model: lines per request, and about
 	// how many tokens of the file go along as context. Unset keeps the defaults.
 	srv.SetFileTranslation(envInt("LLM_BATCH_LINES", 1, 200), envInt("LLM_CONTEXT_TOKENS", 2000, 2000000))
+	srv.SetReviewBatches(envInt("LLM_REVIEW_BATCH_LINES", 10, 80), envInt("LLM_REVIEW_B_BATCH_LINES", 5, 30))
 
 	// Copies of the database: one a day into <data dir>/backups. Kept are the
 	// newest few and one for each of the last BACKUP_KEEP days (0 turns the

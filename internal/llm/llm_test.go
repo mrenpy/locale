@@ -180,6 +180,40 @@ func TestSuggestOtherModel(t *testing.T) {
 	}
 }
 
+func TestWriteCharactersSpeechStyle(t *testing.T) {
+	// Without SpeechStyle the section is unchanged and omits speech_style.
+	var without strings.Builder
+	writeCharacters(&without, []Character{
+		{Code: "s", Name: "Сильви", Note: "подруга детства"},
+		{Code: "m", Name: "Мэри"},
+		{Code: "x"},
+	})
+	if strings.Contains(without.String(), "speech_style") {
+		t.Errorf("empty SpeechStyle must not emit speech_style:\n%s", without.String())
+	}
+
+	// Non-empty SpeechStyle is emitted cleanly on the character line, even alone.
+	var with strings.Builder
+	writeCharacters(&with, []Character{
+		{Code: "s", Name: "Сильви", Note: "подруга детства", SpeechStyle: "  живо,\nна «ты» "},
+		{Code: "m", Name: "Мэри"},
+		{Code: "k", SpeechStyle: "сухо, на «вы»"},
+	})
+	got := with.String()
+	for _, want := range []string{
+		"k — speech_style: сухо, на «вы»\n",
+		"m — Мэри\n",
+		"s — Сильви. подруга детства. speech_style: живо, на «ты»\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("characters block lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "m — Мэри. speech_style") {
+		t.Errorf("character with empty SpeechStyle emitted speech_style:\n%s", got)
+	}
+}
+
 func TestSuggestFailures(t *testing.T) {
 	apiError := func(kind string) string {
 		return `{"type":"error","error":{"type":"` + kind + `","message":"nope"}}`

@@ -167,7 +167,8 @@ func (d *DB) IssueCounts(projectID int64, lang, file string) (errors, warnings i
 
 // ---------- history ----------
 
-// Where a version of a translation came from.
+// Where a version of a translation came from:
+// edit | import | restore | initial | replace | machine | auto | revert | review.
 const (
 	SourceEdit    = "edit"    // saved in the editor
 	SourceImport  = "import"  // read from an imported .rpy file
@@ -177,6 +178,7 @@ const (
 	SourceMachine = "machine" // written by a model translating a file
 	SourceAuto    = "auto"    // filled in from what was known already, see autofill.go
 	SourceRevert  = "revert"  // someone's edits undone by an admin, see edits.go
+	SourceReview  = "review"  // accepted from a model review suggestion
 )
 
 // Version is one state a translation has been in. Every change of text or

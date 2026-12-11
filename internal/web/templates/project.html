@@ -4,8 +4,94 @@
     <div class="crumbs"><a href="/">Проекты</a> /</div>
     <h1>{{.Project.Name}}</h1>
   </div>
-  {{if .F.Lang}}
+  {{/* what is done to the project as a whole; the forms that set it up are on its settings page */}}
   <div class="head-actions">
+    {{if .TranslateURL}}{{/* admins, with a model connected */}}
+    <details class="menu">
+      <summary class="btn">Перевести проект{{if .RunPaused}} <span class="menu-flag">прервано</span>{{end}}</summary>
+      <div class="menu-list menu-panel">
+        {{if .ProjectRunning}}
+        <p class="hint">Сейчас модель переводит проект целиком.</p>
+        {{else if .RunPaused}}
+        <p class="hint">Прервано: файл <code>{{.LatestRun.CursorFile}}</code>, строка {{.LatestRun.CursorSeq}}.</p>
+        <form method="post" action="{{.ProjectResumeURL}}" class="form">
+          <button class="btn block"{{if or .FileRunning .ReviewRunning}} disabled title="Уже идёт другой прогон модели — дождитесь окончания или остановите его"{{end}}>Продолжить перевод проекта</button>
+        </form>
+        <form method="post" action="{{.ProjectAbandonURL}}" class="form"
+              data-confirm="Отменить прерванный перевод проекта? Уже переведённые строки останутся.">
+          <button class="btn block ghost">Отменить</button>
+        </form>
+        {{else if .GameRemaining}}
+        <form method="post" action="{{.ProjectTranslateURL}}" class="form"
+              data-confirm="Отдать модели все файлы игры ({{.F.Lang}})? Она переведёт строки без перевода (встроенные файлы Ren'Py не трогает). Запросы к модели оплачиваются по тарифу её сервиса.">
+          <button class="btn primary block"{{if or .FileRunning .ReviewRunning}} disabled title="Уже идёт другой прогон модели — дождитесь окончания или остановите его"{{end}}>Перевести проект целиком</button>
+        </form>
+        <p class="hint">Модель пройдёт по всем файлам игры (без встроенных файлов Ren'Py), сохраняя прогресс после каждой порции. Если перевод прервётся, его можно продолжить с того же места.</p>
+        {{else}}
+        <p class="hint">В файлах игры нет строк без перевода ({{.F.Lang}}).</p>
+        {{end}}
+        <p class="hint">Один файл модели можно отдать из меню «⋯» у файла в списке справа. Модель читает контекст игры, глоссарий и весь файл, а переводит только строки без перевода — готовые не трогает. Идёт порциями (до {{.BatchLines}} строк за запрос) и сразу записывает результат; то, что ещё никто не проверил, собрано на вкладке «От модели». Сейчас подключена: {{.Model}}.</p>
+      </div>
+    </details>
+    <details class="menu">
+      <summary class="btn">Проверить проект{{if or .ReviewAPaused .ReviewBPaused}} <span class="menu-flag">приостановлено</span>{{else if .ReviewBReady}} <span class="menu-flag">{{.ReviewOpenCount}}</span>{{end}}</summary>
+      <div class="menu-list menu-panel">
+        {{if .ReviewARunning}}
+        <p class="hint">Идёт проверка перевода.</p>
+        {{else if .ReviewBRunning}}
+        <p class="hint">Идёт сверка замечаний с оригиналом.</p>
+        {{else if .ReviewAPaused}}
+        <p class="hint">Проверка приостановлена (файл <code>{{.LatestReviewA.CursorFile}}</code>, строка {{.LatestReviewA.CursorSeq}}). Продолжить?</p>
+        <form method="post" action="{{.ReviewAResumeURL}}" class="form">
+          <button class="btn block"{{if or .FileRunning .ProjectRunning}} disabled{{end}}>Продолжить проверку</button>
+        </form>
+        <form method="post" action="{{.ReviewAAbandonURL}}" class="form"
+              data-confirm="Отменить приостановленную проверку перевода? Найденные замечания останутся.">
+          <button class="btn block ghost">Отменить проверку</button>
+        </form>
+        {{else if .ReviewBPaused}}
+        <p class="hint">Сверка замечаний с оригиналом приостановлена. Продолжить?</p>
+        <form method="post" action="{{.ReviewBResumeURL}}" class="form">
+          <button class="btn block"{{if or .FileRunning .ProjectRunning}} disabled{{end}}>Продолжить сверку</button>
+        </form>
+        <form method="post" action="{{.ReviewBAbandonURL}}" class="form"
+              data-confirm="Отменить приостановленную сверку? Уже сформированные предложения останутся.">
+          <button class="btn block ghost">Отменить сверку</button>
+        </form>
+        {{else if .ReviewAAvailable}}
+          {{if .ReviewBReady}}
+          <p class="hint">После проверки осталось открытых замечаний: {{.ReviewOpenCount}}.</p>
+          <form method="post" action="{{.ReviewBStartURL}}" class="form">
+            <button class="btn primary block"{{if or .FileRunning .ProjectRunning}} disabled{{end}}>Сформировать предложения</button>
+          </form>
+          {{end}}
+          <form method="post" action="{{.ReviewStartURL}}" class="form"
+                data-confirm="Отдать модели проверку перевода? Модель прочитает перевод без оригинала, затем сверит помеченные строки с оригиналом. Запросы к модели оплачиваются по тарифу её сервиса.">
+            <div class="radio-row">
+              <label class="check"><input type="radio" name="scope" value="project" checked><span>Весь проект</span></label>
+              <label class="check"><input type="radio" name="scope" value="file"><span>Только файл</span></label>
+            </div>
+            <select class="input" name="scope_ref" aria-label="Файл для проверки">
+              {{range .Files}}<option value="{{.}}"{{if eq . $.F.File}} selected{{end}}>{{.}}</option>{{end}}
+            </select>
+            <label class="check">
+              <input type="checkbox" name="include_approved" value="1">
+              <span>Проверять также одобренные строки <span class="muted">({{.ApprovedCount}} шт.)</span></span>
+            </label>
+            <label class="check">
+              <input type="checkbox" name="auto_fix" value="1" checked>
+              <span>Сразу сформировать предложения</span>
+            </label>
+            <button class="btn block"{{if or .FileRunning .ProjectRunning}} disabled{{end}}>Запустить проверку</button>
+          </form>
+          <p class="hint">Модель прочитает перевод без оригинала и пометит подозрительные места. Потом сверит их с оригиналом и предложит исправления, которые вы примете или отклоните вручную.</p>
+        {{else}}
+        <p class="hint">Проверять пока нечего: в проекте нет строк ({{.F.Lang}}).</p>
+        {{end}}
+      </div>
+    </details>
+    {{end}}
+    {{if .F.Lang}}
     <details class="menu">
       <summary class="btn">Экспорт</summary>
       <div class="menu-list">
@@ -25,9 +111,13 @@
         </a>
       </div>
     </details>
+    {{end}}
+    <a class="btn" href="{{.SettingsURL}}" title="Контекст, импорт, вложения, переводчики, языки">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      Управление
+    </a>
     {{if .StartURL}}<a class="btn primary" href="{{.StartURL}}">Начать перевод →</a>{{end}}
   </div>
-  {{end}}
 </div>
 
 {{if .LangTabs}}
@@ -37,6 +127,8 @@
 {{end}}
 
 {{if .Job}}{{template "job" .Job}}{{end}}
+{{if .ProjectJob}}{{template "project_job" .ProjectJob}}{{end}}
+{{if .ReviewJob}}{{template "review_job" .ReviewJob}}{{end}}
 
 {{if .Stats.Total}}
 {{/* How far the language is. One figure leads — ready, the mean of the two measures next to it: translated, approved strings among them, and approved. The bar draws both: its coloured length is what is translated, and the green start of it what is approved. */}}
@@ -68,7 +160,7 @@
 </section>
 {{end}}
 
-<div class="layout">
+<div class="layout files-layout">
   <section class="card">
     {{if .Stats.Total}}
     <form class="toolbar" method="get" action="{{.ListURL}}">
@@ -94,188 +186,24 @@
     {{template "list" .}}
   </section>
 
+  {{/* the files of the project and nothing else: what one switches between all day */}}
   <aside class="side">
-    {{if or .GameFiles .EngineFiles .SourceFiles}}
-    <section class="card card-pad">
+    {{if or .GameFiles .EngineFiles}}
+    <section class="card files-card">
       <h3>Файлы</h3>
       <div class="file-list">
-        <a class="file-item{{if not .F.File}} cur{{end}}" href="{{.AllFiles}}"><span class="name">Все файлы</span><span class="n">{{.Stats.Done}} / {{.Stats.Total}}</span></a>
+        <a class="file-item{{if not .F.File}} cur{{end}}{{if and .Stats.Total (not .Stats.Remaining)}} done{{end}}" href="{{.AllFiles}}"><span class="name">Все файлы</span><span class="n">{{.Stats.Done}} / {{.Stats.Total}}</span></a>
         {{range .GameFiles}}{{template "fileitem" .}}{{end}}
         {{if .EngineFiles}}
         <details {{if .EngineOpen}}open{{end}}>
-          <summary class="file-item" title="Меню, диалоги и сообщения самого движка">
-            <span class="name">Встроенные Ren'Py <span class="faint">· {{plural (len .EngineFiles) "файл" "файла" "файлов"}}</span></span><span class="n">{{.Engine.Done}} / {{.Engine.Total}}</span>
-            <div class="bar thin"><i class="appr" style="width:{{.Engine.ApprovedPct}}%"></i><i class="tr" style="width:{{.Engine.TranslatedPct}}%"></i></div>
+          <summary class="file-item{{if and .Engine.Total (not .Engine.Remaining)}} done{{end}}" title="Меню, диалоги и сообщения самого движка">
+            <span class="name">Встроенные Ren'Py <span class="faint">· {{plural (len .EngineFiles) "файл" "файла" "файлов"}}</span></span><span class="n">{{if and .Engine.Total (not .Engine.Remaining)}}<i class="done-mark" aria-hidden="true">✓</i>{{end}}{{.Engine.Done}} / {{.Engine.Total}}</span>
+            {{if .Engine.Remaining}}<div class="bar thin"><i class="appr" style="width:{{.Engine.ApprovedPct}}%"></i><i class="tr" style="width:{{.Engine.TranslatedPct}}%"></i></div>{{end}}
           </summary>
           {{range .EngineFiles}}{{template "fileitem" .}}{{end}}
         </details>
         {{end}}
       </div>
-      {{if .TranslateURL}}{{/* admins, with a model connected */}}
-      <details class="fold">
-        <summary>Перевести файл моделью</summary>
-        {{if and .Job .Job.Running}}
-        <p class="hint">Сейчас модель переводит {{.Job.File}}. Следующий файл можно будет отдать ей, когда она закончит.</p>
-        {{else if .Stats.Remaining}}
-        <form method="post" action="{{.TranslateURL}}" class="form" data-confirm-fields
-              data-confirm="Отдать модели файл {file}? Она переведёт в нём все строки без перевода ({{.F.Lang}}). Запросы к модели оплачиваются по тарифу её сервиса.">
-          <select class="input" name="file" aria-label="Файл, который нужно перевести" required>
-            <option value="">Выберите файл…</option>
-            {{range .GameFiles}}{{if .Remaining}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.File}} — без перевода: {{.Remaining}}</option>{{end}}{{end}}
-            {{$engine := false}}{{range .EngineFiles}}{{if .Remaining}}{{$engine = true}}{{end}}{{end}}
-            {{if $engine}}<optgroup label="Встроенные Ren'Py">
-              {{range .EngineFiles}}{{if .Remaining}}<option value="{{.File}}" {{if .Cur}}selected{{end}}>{{.File}} — без перевода: {{.Remaining}}</option>{{end}}{{end}}
-            </optgroup>{{end}}
-          </select>
-          <button class="btn block">Перевести моделью</button>
-        </form>
-        <p class="hint">Модель читает контекст игры, глоссарий и весь файл, а переводит только строки без перевода — готовые не трогает. Идёт по файлу порциями (до {{.BatchLines}} строк за запрос) и сразу записывает результат; то, что ещё никто не проверил, собрано на вкладке «От модели». Сейчас подключена: {{.Model}}.</p>
-        {{else}}
-        <p class="hint">Строк без перевода нет ({{.F.Lang}}).</p>
-        {{end}}
-      </details>
-      {{end}}
-      {{if .SourceFiles}}{{/* admins only */}}
-      <details class="fold">
-        <summary>Удалить файл из проекта</summary>
-        <form method="post" action="/{{.Project.Slug}}/files/delete" class="form" data-confirm-fields
-              data-confirm="Удалить из проекта файл {file}? Его строки и их переводы на всех языках исчезнут насовсем.">
-          <select class="input" name="file" aria-label="Файл, который нужно удалить" required>
-            <option value="">Выберите файл…</option>
-            {{range .SourceFiles}}{{if not .Engine}}<option value="{{.File}}" {{if eq .File $.F.File}}selected{{end}}>{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
-            {{if .EngineSources}}<optgroup label="Встроенные Ren'Py">
-              {{range .SourceFiles}}{{if .Engine}}<option value="{{.File}}" {{if eq .File $.F.File}}selected{{end}}>{{.File}} — {{plural .Strings "строка" "строки" "строк"}}</option>{{end}}{{end}}
-            </optgroup>{{end}}
-          </select>
-          <button class="btn block danger">Удалить файл</button>
-        </form>
-        <p class="hint">Для файла, который попал в проект по ошибке или которого в игре больше нет. Вместе с ним удаляются его строки, их переводы на всех языках и история правок. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть удалённое будет нельзя.{{end}}</p>
-      </details>
-      {{end}}
-    </section>
-    {{end}}
-
-    {{if .Stats.Total}}
-    <section class="card card-pad">
-      <h3>Контекст</h3>
-      {{if .Project.Notes}}<p class="about clamp">{{.Project.Notes}}</p>{{end}}
-      <p class="muted small">{{if .Speakers}}Персонажей подписано: {{.Named}} из {{.Speakers}}.{{else if not .Project.Notes}}Заметки об игре и персонажах для переводчиков.{{end}}</p>
-      <a class="btn block" href="{{.ContextURL}}">{{if or .Named .Project.Notes}}Открыть контекст{{else}}Заполнить контекст{{end}}</a>
-    </section>
-    {{end}}
-
-    {{if or .Attachments .IsAdmin}}
-    <section class="card card-pad">
-      <h3>Вложения{{if .Attachments}} <span class="count">{{.Attachments}}</span>{{end}}</h3>
-      <p class="muted small">Скрипты и картинки, которые идут в игру вместе с переводом. Попадают в «Полный архив» экспорта.</p>
-      <a class="btn block" href="{{.AttachURL}}">{{if .Attachments}}Открыть вложения{{else}}Добавить вложения{{end}}</a>
-    </section>
-    {{end}}
-
-    <section class="card card-pad">
-      <h3>Импорт</h3>
-      <form method="post" action="/{{.Project.Slug}}/import" enctype="multipart/form-data" class="form">
-        <label class="drop" data-drop>
-          <input type="file" name="files" accept=".rpy" multiple>
-          <b data-drop-label>Выберите .rpy файлы</b>
-          <span data-drop-hint>или перетащите их сюда</span>
-        </label>
-        <label class="pick-folder"><span>или папка <code>tl</code> целиком</span>
-          <input type="file" name="folder" webkitdirectory multiple>
-        </label>
-        <label class="check"><input type="checkbox" name="overwrite" value="1"><span>Заменять переводы, которые отличаются от файла</span></label>
-        <label class="check"><input type="checkbox" name="autofill" value="1" checked><span>Подставить то, что уже известно: строки без слов и готовые переводы таких же строк</span></label>
-        <button class="btn block">Импортировать</button>
-      </form>
-      {{if .IsAdmin}}<p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Новые строки добавятся; готовые переводы не меняются, пока не отмечена первая галочка.</p>
-      {{else}}<p class="hint">Файлы из <code>game/tl/&lt;язык&gt;/</code>. Берутся переводы строк, которые уже есть в проекте, на его языки; новые строки и языки добавляет админ. Готовые переводы не меняются, пока не отмечена первая галочка.</p>{{end}}
-      {{if .IsAdmin}}<p class="hint">Из папки <code>tl</code> берутся все языки, кроме <code>None</code>: файлы перевода идут в строки, остальное — скрипты, картинки, шрифты языка — во <a href="{{.AttachURL}}">вложения</a> (уже существующие вложения по тому же пути заменяются). Можно выбрать и папку одного языка.</p>
-      {{else}}<p class="hint">Из папки <code>tl</code> берутся переводы на языки проекта; скрипты, картинки и шрифты языка добавляет админ. Можно выбрать и папку одного языка.</p>{{end}}
-
-      {{if and .F.Lang .Stats.Remaining}}
-      <details class="fold">
-        <summary>Подставить известные переводы</summary>
-        <p class="hint">То же, что делает вторая галочка при импорте, — для строк, которые уже в проекте и ещё без перевода ({{.F.Lang}}):</p>
-        <ul class="hint steps">
-          <li>строка без слов (<code>...</code>, <code>!!!</code>, <code>[name]</code>) получает саму себя;</li>
-          <li>строка интерфейса — меню, кнопки, тексты Ren'Py из <code>common.rpy</code> — получает перевод такой же строки из любого проекта на этом сервере;</li>
-          <li>реплика — перевод такой же реплики того же персонажа в этом проекте, если он один.</li>
-        </ul>
-        <form method="post" action="/{{.Project.Slug}}/{{.F.Lang}}/autofill" class="form">
-          <button class="btn block">Подставить</button>
-        </form>
-        <p class="hint">Готовые переводы не меняются. Подставленное получает статус «переведено», в истории строки оно помечено как автоподстановка.</p>
-      </details>
-      {{end}}
-
-      {{if .IsAdmin}}
-      <details class="fold">
-        <summary>Игра обновилась? Сверка строк</summary>
-        <p class="hint">Когда реплику правят в игре, Ren'Py заводит для неё новый блок, а старый оставляет в файлах. Чтобы убрать такие строки из работы:</p>
-        <ol class="hint steps">
-          <li>В лаунчере Ren'Py запустите <b>Generate Translations</b> для языка, которого у игры ещё нет, например <code>fresh</code>.</li>
-          <li>Загрузите сюда все файлы из <code>game/tl/fresh/</code>.</li>
-        </ol>
-        <form method="post" action="/{{.Project.Slug}}/sync" enctype="multipart/form-data" class="form">
-          <label class="drop" data-drop>
-            <input type="file" name="files" accept=".rpy" multiple required>
-            <b data-drop-label>Выберите свежие .rpy</b>
-            <span data-drop-hint>все файлы папки сразу</span>
-          </label>
-          <label class="check"><input type="checkbox" name="complete" value="1"><span>Это вся игра: файлов, которых нет в наборе, в ней больше нет</span></label>
-          <button class="btn block">Сверить</button>
-        </form>
-        <p class="hint">Строки, которых в свежем наборе нет, станут устаревшими: уйдут из списков, статистики и экспорта, но останутся в базе вместе с переводом. Новые строки добавятся. Сами переводы из этих файлов не берутся.</p>
-        <p class="hint">Без отметки сверяются только файлы, которые есть в наборе, остальные не трогаются. С отметкой устаревшими станут и строки файлов, которые разработчик удалил или переименовал; строки переименованного файла при этом сами переедут под новое имя. Если вы дописывали в <code>game/tl/</code> строки, которых Ren'Py не находит, допишите их и в свежий набор, иначе они тоже уйдут в устаревшие.</p>
-      </details>
-      {{end}}
-    </section>
-
-    {{if .IsAdmin}}
-    <section class="card card-pad" id="members">
-      <h3>Переводчики <span class="count">{{len .Members}}</span></h3>
-      {{if .Members}}
-      <ul class="members">
-        {{range .Members}}
-        <li>
-          <span class="avatar">{{initial .Username}}</span> {{.Username}}
-          <form method="post" action="/{{$.Project.Slug}}/members/remove" data-confirm="Убрать {{.Username}} из проекта?">
-            <input type="hidden" name="user_id" value="{{.ID}}"><button class="linkbtn">убрать</button>
-          </form>
-        </li>
-        {{end}}
-      </ul>
-      {{else}}<p class="muted small" style="margin-bottom:10px">Пока никого. Админам проект доступен и так.</p>{{end}}
-      {{if .NonMembers}}
-      <form method="post" action="/{{.Project.Slug}}/members/add" class="inline-form">
-        <select class="input" name="user_id" aria-label="Переводчик">
-          {{range .NonMembers}}<option value="{{.ID}}">{{.Username}}</option>{{end}}
-        </select>
-        <button class="btn">Добавить</button>
-      </form>
-      {{else}}<p class="hint">Новых людей сначала нужно одобрить на странице <a href="/admin/users">Пользователи</a>.</p>{{end}}
-    </section>
-
-    <section class="card card-pad">
-      <h3>Добавить язык</h3>
-      <form method="post" action="/{{.Project.Slug}}/languages" class="inline-form">
-        <input class="input" name="code" placeholder="например, russian" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="32" required aria-label="Название языка">
-        <button class="btn">Добавить</button>
-      </form>
-      <p class="hint">Имя папки из <code>game/tl/</code>. При импорте язык добавляется сам.</p>
-    </section>
-
-    <section class="card card-pad">
-      <details class="fold">
-        <summary>Удалить проект</summary>
-        <form method="post" action="/{{.Project.Slug}}/delete" class="form">
-          <label class="field">Для подтверждения введите название проекта
-            <input class="input" name="name" placeholder="{{.Project.Name}}" required autocomplete="off">
-          </label>
-          <button class="btn block danger">Удалить проект насовсем</button>
-        </form>
-        <p class="hint">Удалятся все строки проекта, переводы на всех языках с историей правок, глоссарий и заметки о персонажах. {{if .Backups}}Перед удалением делается копия базы.{{else}}Автокопии базы выключены — вернуть проект будет нельзя.{{end}}</p>
-      </details>
     </section>
     {{end}}
   </aside>
@@ -300,11 +228,80 @@
 </section>
 {{end}}
 
+{{/* a persistent run of the model over the whole project; polled every 3s while active */}}
+{{define "project_job"}}
+<section id="project-job" class="card job"{{if .Running}} hx-get="{{.URL}}" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
+  <div class="job-top">
+    <span>{{if .Running}}<i class="spin" aria-hidden="true"></i>Модель переводит проект
+      {{else if eq .Status "done"}}Модель перевела проект
+      {{else}}Перевод проекта моделью прерван{{end}}</span>
+    <span class="muted">Файл {{.FilesPos}} из {{.FilesTotal}}{{if .CurrentFile}} ({{.CurrentFile}}){{end}} · Строк: {{.StringsDone}} из {{.StringsTotal}}{{if .StringsSkipped}} · пропущено: {{.StringsSkipped}}{{end}}{{if .LastError}} · Ошибка: {{.LastError}}{{end}}</span>
+    {{if .StopURL}}<form method="post" action="{{.StopURL}}"><button class="btn small">{{if .Running}}Остановить{{else}}Скрыть{{end}}</button></form>{{end}}
+  </div>
+  <div class="bar thin"><i class="tr" style="width:{{.Pct}}%"></i></div>
+  {{if and .Note (ne .Note .LastError)}}<p class="hint">{{.Note}}</p>{{end}}
+  {{if .Running}}<p class="hint">Переводы и позиция прогона сохраняются после каждой порции. Страницу можно закрыть: работа идёт на сервере{{if .By}}, запустил {{.By}}{{end}}.{{if .StringsDone}} <a href="{{.Review}}">Что уже переведено →</a>{{end}}</p>
+  {{else if .StringsDone}}<p class="hint"><a href="{{.Review}}">Просмотреть переводы модели →</a></p>{{end}}
+</section>
+{{end}}
+
+{{/* a persistent two-phase model review run; polled every 3s while active */}}
+{{define "review_job"}}
+<section id="review-job" class="card job"{{if .Running}} hx-get="{{.URL}}" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
+  <div class="job-top">
+    <span>{{if .Running}}<i class="spin" aria-hidden="true"></i>{{if eq .Kind "review_b"}}Модель сверяет замечания с оригиналом{{else}}Модель проверяет перевод{{end}}
+      {{else if eq .Status "done"}}{{if eq .Kind "review_b"}}Сверка замечаний завершена{{else}}Проверка перевода завершена{{end}}
+      {{else}}Проверка перевода прервана{{end}}</span>
+    <span class="muted">
+      {{if eq .Kind "review_b"}}Фаза: сверка · Проверено: {{.StringsChecked}} из {{.StringsTotal}} · Предложено: {{.Suggested}}, false_positive: {{.FalsePositive}}, устарело: {{.Outdated}}
+      {{else}}Файл {{.FilesPos}} из {{.FilesTotal}}{{if .CurrentFile}} ({{.CurrentFile}}){{end}} · Помечено: {{.Findings}} из {{.StringsChecked}} · Фаза: чтение{{end}}
+      {{if .LastError}} · Ошибка: {{.LastError}}{{end}}
+    </span>
+    {{if .StopURL}}<form method="post" action="{{.StopURL}}"><button class="btn small">{{if .Running}}Остановить{{else}}Скрыть{{end}}</button></form>{{end}}
+  </div>
+  <div class="bar thin"><i class="tr" style="width:{{.Pct}}%"></i></div>
+  {{if and .Note (ne .Note .LastError)}}<p class="hint">{{.Note}}</p>{{end}}
+  {{if .Running}}<p class="hint">Прогресс проверки сохраняется после каждой порции. Страницу можно закрыть: работа идёт на сервере{{if .By}}, запустил {{.By}}{{end}}.{{if or .Findings .Suggested}} <a href="{{.ReviewURL}}">Открыть замечания →</a>{{end}}</p>
+  {{else if or .Findings .Suggested}}<p class="hint"><a href="{{.ReviewURL}}">Просмотреть замечания проверки →</a></p>{{end}}
+</section>
+{{end}}
+
+{{/* a file in the list: a translated one goes quiet — a tick instead of its bar — so the eye finds the rest;
+     what an admin does to one file is under its "⋯" */}}
 {{define "fileitem"}}
-<a class="file-item{{if .Cur}} cur{{end}}" href="{{.URL}}" title="{{.File}}">
-  <span class="name">{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</span><span class="n">{{.Done}} / {{.Total}}</span>
-  <div class="bar thin"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>
-</a>
+<div class="file-row">
+  <a class="file-item{{if .Cur}} cur{{end}}{{if not .Remaining}} done{{end}}" href="{{.URL}}" title="{{.File}}">
+    <span class="name">{{if .Engine}}{{.Short}}{{else}}{{.File}}{{end}}</span><span class="n">{{if not .Remaining}}<i class="done-mark" aria-hidden="true">✓</i>{{end}}{{.Done}} / {{.Total}}</span>
+    {{if .Remaining}}<div class="bar thin"><i class="appr" style="width:{{.ApprovedPct}}%"></i><i class="tr" style="width:{{.TranslatedPct}}%"></i></div>{{end}}
+  </a>
+  {{with .Menu}}{{if or .TranslateURL .DeleteURL}}
+  <details class="menu file-menu">
+    <summary title="Действия с файлом" aria-label="Действия с файлом {{$.File}}">⋯</summary>
+    <div class="file-actions">
+      {{if .TranslateURL}}
+      {{if not $.Remaining}}
+      <span class="file-action off">Строк без перевода нет ({{.Lang}})</span>
+      {{else if .Busy}}
+      <button type="button" class="file-action" disabled title="{{.Busy}}">Перевести моделью <span class="faint">· сейчас нельзя</span></button>
+      {{else}}
+      <form method="post" action="{{.TranslateURL}}" data-confirm-fields
+            data-confirm="Отдать модели файл {file}? Она переведёт в нём все строки без перевода ({{.Lang}}). Запросы к модели оплачиваются по тарифу её сервиса.">
+        <input type="hidden" name="file" value="{{$.File}}">
+        <button class="file-action">Перевести моделью <span class="faint">· без перевода: {{$.Remaining}}</span></button>
+      </form>
+      {{end}}
+      {{end}}
+      {{if .DeleteURL}}
+      <form method="post" action="{{.DeleteURL}}" data-confirm-fields
+            data-confirm="Удалить из проекта файл {file}? Его строки и их переводы на всех языках исчезнут насовсем.{{if .Backups}} Перед удалением делается копия базы.{{else}} Автокопии базы выключены — вернуть удалённое будет нельзя.{{end}}">
+        <input type="hidden" name="file" value="{{$.File}}">
+        <button class="file-action danger">Удалить файл из проекта</button>
+      </form>
+      {{end}}
+    </div>
+  </details>
+  {{end}}{{end}}
+</div>
 {{end}}
 
 {{/* the filtered list of strings; live search asks for this block alone (HX-Target: list) */}}
@@ -331,6 +328,10 @@
   <div class="list-note">
     <span>Эти переводы написала модель, и их ещё никто не проверил. Откройте строку и сохраните, поправьте или одобрите перевод — он станет вашим и уйдёт из этого списка.</span>
   </div>
+  {{else if eq .F.Status "review"}}
+  <div class="list-note">
+    <span>Строки, на которые обратила внимание проверка модели. Откройте строку, чтобы увидеть причину, сравнить предложение и принять или отклонить его.</span>
+  </div>
   {{end}}
 
   {{if .Rows}}
@@ -353,6 +354,7 @@
     <a class="row st-{{.Status}}{{if .Obsolete}} obsolete{{end}}" href="{{.URL}}" title="{{if .Obsolete}}этой строки больше нет в игре · {{end}}{{status .Status}}">
       <span>{{if .Speaker}}<span class="speaker{{if .Who.Named}} named{{end}}" title="{{.Who.Title}}">{{.Who.Label}}</span>{{end}}{{if .SourceText}}{{hl (trunc .SourceText 240)}}{{else}}<span class="none">пусто</span>{{end}}</span>
       <span>{{if .Text}}{{hl (trunc .Text 240)}}{{else}}<span class="none">нет перевода</span>{{end}}
+        {{if .Finding}}<span class="badge review-cat" title="{{.Finding.Reason}}">{{.Finding.Category}}</span>{{end}}
         {{range .Issues}}<span class="issue{{if .IsError}} err{{end}}">{{.Text}}</span>{{end}}</span>
       <span class="row-meta">{{.ShortRef}}</span>
     </a>
@@ -376,6 +378,7 @@
       {{else if eq .F.Status "errors"}}Ошибок разметки нет — можно экспортировать.
       {{else if eq .F.Status "warnings"}}Замечаний нет.
       {{else if eq .F.Status "machine"}}Непроверенных переводов модели нет.
+      {{else if eq .F.Status "review"}}Замечаний нет.
       {{else}}По этим фильтрам строк нет.{{end}}</p>
     {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
   </div>
@@ -383,6 +386,7 @@
   <div class="empty-state">
     <h2>Строк пока нет</h2>
     {{if .IsAdmin}}<p>Запустите <b>Generate Translations</b> в лаунчере Ren'Py и импортируйте .rpy файлы из <code>game/tl/&lt;язык&gt;/</code>.</p>
+    {{if .SettingsURL}}<a class="btn" href="{{.SettingsURL}}#import">Импортировать файлы</a>{{end}}
     {{else}}<p>Строки и языки в проект добавляет админ. Когда они появятся, здесь можно будет переводить и импортировать готовые переводы.</p>{{end}}
   </div>
   {{end}}

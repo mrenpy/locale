@@ -90,6 +90,57 @@
 
     {{template "mt" .MT}}
 
+    {{if .Finding}}
+    <section class="card card-pad finding finding-{{if .Finding.Outdated}}outdated{{else}}{{.Finding.State}}{{end}}">
+      <h3>Проверка модели</h3>
+      <p class="muted finding-cat">{{.Finding.Category}}</p>
+      <p class="finding-reason">{{.Finding.Reason}}</p>
+      {{if eq .Finding.State "suggested"}}
+        <div class="diff" data-diff>
+          <div class="diff-cur">{{.Translation}}</div>
+          <div class="diff-sug">{{.Finding.Suggestion}}</div>
+        </div>
+        {{if .Finding.Rationale}}<p class="muted finding-rationale">{{.Finding.Rationale}}</p>{{end}}
+        {{if .Finding.Outdated}}
+          <p class="warn">Строка изменилась после проверки — предложение устарело. Откройте историю, чтобы увидеть актуальную версию.</p>
+          <div class="finding-actions">
+            <form method="post" action="{{.RejectURL}}">
+              <button class="btn ghost">Закрыть</button>
+            </form>
+          </div>
+        {{else}}
+          <div class="finding-actions">
+            <form method="post" action="{{.AcceptURL}}">
+              <button class="btn">Принять</button>
+            </form>
+            {{if .Finding.WasApproved}}
+            <form method="post" action="{{.AcceptApproveURL}}">
+              <button class="btn primary">Принять и одобрить</button>
+            </form>
+            {{end}}
+            <form method="post" action="{{.RejectURL}}">
+              <button class="btn ghost">Отклонить</button>
+            </form>
+          </div>
+        {{end}}
+      {{else if eq .Finding.State "open"}}
+        <p class="muted">Исправление ещё не сформировано.</p>
+        <div class="finding-actions">
+          <form method="post" action="{{.DismissURL}}">
+            <button class="btn ghost">Отклонить замечание</button>
+          </form>
+        </div>
+      {{else if eq .Finding.State "outdated"}}
+        <p class="warn">Предложение устарело — строка изменилась.</p>
+        <div class="finding-actions">
+          <form method="post" action="{{.RejectURL}}">
+            <button class="btn ghost">Закрыть</button>
+          </form>
+        </div>
+      {{end}}
+    </section>
+    {{end}}
+
     {{if .Suggestions}}
     <h3 class="sugg-title">Эта фраза уже переведена</h3>
     {{range .Suggestions}}

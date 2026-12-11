@@ -30,20 +30,23 @@ import (
 
 const maxVariants = 3
 
-// Suggester offers translations of a line, and translates lines of a file in
-// bulk (see file.go).
+// Suggester offers translations of a line, translates lines of a file in
+// bulk (see file.go), and runs two-phase translation reviews (see review.go).
 type Suggester interface {
 	Suggest(ctx context.Context, req Request) (*Result, error)
 	TranslateLines(ctx context.Context, req FileRequest) (*FileResult, error)
+	ReviewA(ctx context.Context, req ReviewARequest) (*ReviewAResult, error)
+	ReviewB(ctx context.Context, req ReviewBRequest) (*ReviewBResult, error)
 	// Describe names the provider and model, for the server log.
 	Describe() string
 }
 
 // Character is what the team wrote about one speaker code.
 type Character struct {
-	Code string
-	Name string
-	Note string
+	Code        string
+	Name        string
+	Note        string
+	SpeechStyle string
 }
 
 // Line is one string of the script.
@@ -304,7 +307,7 @@ func writeCharacters(b *strings.Builder, all []Character) {
 	// sorted, so the prompt is byte-for-byte the same for every line of a project
 	chars := make([]Character, 0, len(all))
 	for _, c := range all {
-		if c.Code != "" && (c.Name != "" || c.Note != "") {
+		if c.Code != "" && (c.Name != "" || c.Note != "" || c.SpeechStyle != "") {
 			chars = append(chars, c)
 		}
 	}
@@ -317,7 +320,11 @@ func writeCharacters(b *strings.Builder, all []Character) {
 		b.WriteString(c.Code)
 		b.WriteString(" — ")
 		// a character a line: a description written in paragraphs is told in one
-		b.WriteString(strings.Join(nonEmpty(c.Name, strings.Join(strings.Fields(c.Note), " ")), ". "))
+		parts := nonEmpty(c.Name, strings.Join(strings.Fields(c.Note), " "))
+		if style := strings.Join(strings.Fields(c.SpeechStyle), " "); style != "" {
+			parts = append(parts, "speech_style: "+style)
+		}
+		b.WriteString(strings.Join(parts, ". "))
 		b.WriteString("\n")
 	}
 	b.WriteString("</characters>\n")

@@ -160,38 +160,66 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		versions = nil
 	}
 
+	// live review finding for this string, with lazy outdated check against current TextMark
+	type findingView struct {
+		db.Finding
+		Outdated bool
+	}
+	var finding *findingView
+	var acceptURL, acceptApproveURL, rejectURL, dismissURL string
+	if fmap, err := s.db.FindingsForStrings(p.ID, f.Lang, []int64{row.ID}); err == nil {
+		if fnd, ok := fmap[row.ID]; ok {
+			outdated := fnd.State == db.FindingOutdated || db.TextMark(tr.Text) != fnd.TranslationMark
+			finding = &findingView{Finding: fnd, Outdated: outdated}
+			fv := filterValues(f)
+			base := fmt.Sprintf("/%s/%s/review/%d", p.Slug, f.Lang, fnd.ID)
+			acceptURL = withQuery(base+"/accept", fv)
+			fvAppr := filterValues(f)
+			fvAppr.Set("approve", "1")
+			acceptApproveURL = withQuery(base+"/accept", fvAppr)
+			rejectURL = withQuery(base+"/reject", fv)
+			dismissURL = withQuery(base+"/dismiss", fv)
+		}
+	}
+
 	title := row.RenpyID
 	if title == "" {
 		title = "Строка"
 	}
 	s.page(w, r, "string_edit", map[string]any{
-		"History":      versions,
-		"HistoryShown": historyShown,
-		"RestoreURL":   withQuery(stringPath(p.Slug, f.Lang, row.Num, "restore"), filterValues(f)),
-		"Title":        title + " · " + p.Name,
-		"Section":      "projects",
-		"Project":      p,
-		"String":       row,
-		"Trans":        tr,
-		"F":            f,
-		"LangTabs":     langTabs,
-		"Nav":          nav,
-		"Pos":          nav.Pos + 1,
-		"FilterDesc":   strings.Join(filterDesc, " · "),
-		"BackURL":      projectURL(p.Slug, f, nav.Pos/perPage+1),
-		"PrevURL":      urlOr(nav.Prev),
-		"NextURL":      urlOr(nav.Next),
-		"NextUntrURL":  urlOr(nextUntr),
-		"SaveURL":      withQuery(stringPath(p.Slug, f.Lang, row.Num, "save"), filterValues(f)),
-		"Before":       wrap(before),
-		"After":        wrap(after),
-		"Suggestions":  suggestions,
-		"Earlier":      earlier,
-		"Glossary":     s.glossaryFor(p.ID, f.Lang, row.SourceText),
-		"ObsoleteURL":  withQuery(stringPath(p.Slug, f.Lang, row.Num, "obsolete"), filterValues(f)),
-		"Who":          describe(chars, row.Speaker),
-		"ContextURL":   contextURL(p.Slug, f.Lang),
-		"MT":           s.machineBlock(p, row, f.Lang, s.isAdmin(u), ""),
+		"History":          versions,
+		"HistoryShown":     historyShown,
+		"RestoreURL":       withQuery(stringPath(p.Slug, f.Lang, row.Num, "restore"), filterValues(f)),
+		"Title":            title + " · " + p.Name,
+		"Section":          "projects",
+		"Project":          p,
+		"String":           row,
+		"Trans":            tr,
+		"Translation":      tr.Text,
+		"Finding":          finding,
+		"AcceptURL":        acceptURL,
+		"AcceptApproveURL": acceptApproveURL,
+		"RejectURL":        rejectURL,
+		"DismissURL":       dismissURL,
+		"F":                f,
+		"LangTabs":         langTabs,
+		"Nav":              nav,
+		"Pos":              nav.Pos + 1,
+		"FilterDesc":       strings.Join(filterDesc, " · "),
+		"BackURL":          projectURL(p.Slug, f, nav.Pos/perPage+1),
+		"PrevURL":          urlOr(nav.Prev),
+		"NextURL":          urlOr(nav.Next),
+		"NextUntrURL":      urlOr(nextUntr),
+		"SaveURL":          withQuery(stringPath(p.Slug, f.Lang, row.Num, "save"), filterValues(f)),
+		"Before":           wrap(before),
+		"After":            wrap(after),
+		"Suggestions":      suggestions,
+		"Earlier":          earlier,
+		"Glossary":         s.glossaryFor(p.ID, f.Lang, row.SourceText),
+		"ObsoleteURL":      withQuery(stringPath(p.Slug, f.Lang, row.Num, "obsolete"), filterValues(f)),
+		"Who":              describe(chars, row.Speaker),
+		"ContextURL":       contextURL(p.Slug, f.Lang),
+		"MT":               s.machineBlock(p, row, f.Lang, s.isAdmin(u), ""),
 	})
 }
 
@@ -276,7 +304,7 @@ func (s *Server) stringSuggest(w http.ResponseWriter, r *http.Request) {
 	}
 	chars, _ := s.db.Characters(p.ID)
 	for _, c := range chars {
-		req.Characters = append(req.Characters, llm.Character{Code: c.Code, Name: c.Name, Note: c.Note})
+		req.Characters = append(req.Characters, llm.Character{Code: c.Code, Name: c.Name, Note: c.Note, SpeechStyle: c.SpeechStyle})
 	}
 	before, after, _ := s.db.Context(row, f.Lang, llmLinesBefore)
 	if len(after) > llmLinesAfter {
@@ -511,6 +539,11 @@ func versionAuthor(v db.Version) string {
 			return v.User + " · откат правок"
 		}
 		return "откат правок"
+	case db.SourceReview:
+		if v.User != "" {
+			return v.User + " · проверка модели"
+		}
+		return "проверка модели"
 	}
 	if v.User != "" {
 		return v.User

@@ -48,10 +48,39 @@ func (s *Server) audit(r *http.Request, event, format string, args ...any) {
 // auditAs is audit for a request made before anyone is logged in: a login,
 // a registration.
 func (s *Server) auditAs(r *http.Request, name, event, detail string) {
+	auditLine(s.clientIP(r).String(), name, event, detail)
+}
+
+func auditLine(ip, name, event, detail string) {
+	if ip == "" {
+		ip = "-"
+	}
 	if detail != "" {
 		detail = " " + detail
 	}
-	log.Printf("audit: %s: ip=%s user=%s%s", event, s.clientIP(r), loggedName(name), detail)
+	log.Printf("audit: %s: ip=%s user=%s%s", event, ip, loggedName(name), detail)
+}
+
+// auditRunStart logs that a user started a persistent LLM run.
+func (s *Server) auditRunStart(r *http.Request, kind, scope, lang string, runID int64) {
+	s.audit(r, "llm run start", "kind=%s scope=%s lang=%s run=%d", kind, scope, lang, runID)
+}
+
+// auditRunResume logs that a user resumed a paused persistent LLM run.
+func (s *Server) auditRunResume(r *http.Request, kind, scope, lang string, runID int64) {
+	s.audit(r, "llm run start", "kind=%s scope=%s lang=%s run=%d resume=1", kind, scope, lang, runID)
+}
+
+// auditRunStop logs that a user stopped a persistent LLM run.
+func (s *Server) auditRunStop(r *http.Request, kind string, runID int64, status string) {
+	s.audit(r, "llm run stop", "kind=%s run=%d status=%s", kind, runID, status)
+}
+
+// auditRunFinish logs that a persistent LLM run ended in the background.
+// ip and user are captured when the run starts because no HTTP request is
+// alive when it finishes.
+func (s *Server) auditRunFinish(ip, user, kind string, runID int64, status string, stringsCount int) {
+	auditLine(ip, user, "llm run finish", fmt.Sprintf("kind=%s run=%d status=%s strings=%d", kind, runID, status, stringsCount))
 }
 
 // logged makes text someone typed — a project's name, a file's — safe for a

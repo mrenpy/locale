@@ -98,7 +98,7 @@ func TestAutoFillOnImport(t *testing.T) {
 	}
 
 	// the form offers it, ticked
-	if page := a.get("/Second"); !strings.Contains(page, `name="autofill" value="1" checked`) {
+	if page := a.get("/Second/settings"); !strings.Contains(page, `name="autofill" value="1" checked`) {
 		t.Errorf("the import form has no box for filling in what is known")
 	}
 
@@ -127,7 +127,7 @@ func TestAutoFillOnImport(t *testing.T) {
 	}
 
 	// later the word is translated in the first game; the button brings it over
-	page := a.get("/Second/russian")
+	page := a.get("/Second/settings?lang=russian")
 	if !strings.Contains(page, `action="/Second/russian/autofill"`) {
 		t.Fatalf("no button to fill in what is known")
 	}

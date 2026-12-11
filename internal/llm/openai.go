@@ -216,6 +216,75 @@ func (c *OpenAICompatible) TranslateLines(ctx context.Context, req FileRequest) 
 	return fileResult(messageText(choice.Message.Content), req, model, choice.FinishReason == "length")
 }
 
+// chatJSON sends a chat-completions request asking for a JSON object, dropping
+// response_format on 400/422 if the service does not support it.
+func (c *OpenAICompatible) chatJSON(ctx context.Context, system, user string) (text, model string, err error) {
+	body := chatRequest{
+		Model: c.model,
+		Messages: []chatMessage{
+			{Role: "system", Content: system + linesInstruction},
+			{Role: "user", Content: user},
+		},
+		ResponseFormat: map[string]string{"type": "json_object"},
+	}
+	status, raw, retryAfter, err := c.post(ctx, body)
+	if err == nil && (status == 400 || status == 422) && !tooLong(status, errorMessage(raw)) {
+		body.ResponseFormat = nil
+		status, raw, retryAfter, err = c.post(ctx, body)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if status != http.StatusOK {
+		detail := fmt.Sprintf("HTTP %d: %s", status, errorMessage(raw))
+		if tooLong(status, detail) {
+			return "", "", &Error{Kind: KindTooLong, Detail: detail}
+		}
+		return "", "", &Error{Kind: kindOfStatus(status), Detail: detail, RetryAfter: retryAfter}
+	}
+	var resp chatResponse
+	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Choices) == 0 {
+		return "", "", &Error{Kind: KindAnswer, Detail: "unexpected response: " + clipBytes(raw, 200)}
+	}
+	choice := resp.Choices[0]
+	if choice.FinishReason == "content_filter" {
+		return "", "", &Error{Kind: KindRefused, Detail: "content_filter"}
+	}
+	model = resp.Model
+	if model == "" {
+		model = c.model
+	}
+	return messageText(choice.Message.Content), model, nil
+}
+
+// ReviewA runs Phase A (blind read) over a batch of translated lines.
+func (c *OpenAICompatible) ReviewA(ctx context.Context, req ReviewARequest) (*ReviewAResult, error) {
+	answer, model, err := c.chatJSON(ctx, reviewASystemPrompt(req), reviewAUserPrompt(req))
+	if err != nil {
+		return nil, err
+	}
+	res, err := reviewAFromJSON(answer, req.Batch)
+	if err != nil {
+		return nil, err
+	}
+	res.Model = model
+	return res, nil
+}
+
+// ReviewB runs Phase B (source comparison) over a batch of flagged candidates.
+func (c *OpenAICompatible) ReviewB(ctx context.Context, req ReviewBRequest) (*ReviewBResult, error) {
+	answer, model, err := c.chatJSON(ctx, reviewBSystemPrompt(req), reviewBUserPrompt(req))
+	if err != nil {
+		return nil, err
+	}
+	res, err := reviewBFromJSON(answer, req.Batch)
+	if err != nil {
+		return nil, err
+	}
+	res.Model = model
+	return res, nil
+}
+
 func (c *OpenAICompatible) post(ctx context.Context, body chatRequest) (int, []byte, time.Duration, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {

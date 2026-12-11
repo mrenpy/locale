@@ -70,6 +70,30 @@ type FileResult struct {
 	Model string
 }
 
+// EvalPromptTokens estimates how many tokens the variable project context in
+// fileSystemPrompt (team rules, game notes, characters and glossary) adds to a
+// FileRequest, using the same ~3 bytes/token rule of thumb as web.lineCost.
+// Returns 0 when none of those fields are populated so bare requests keep their
+// full line budget.
+func EvalPromptTokens(req FileRequest) int {
+	n := len(strings.TrimSpace(req.Rules)) + len(strings.TrimSpace(req.GameNotes))
+	items := 0
+	for _, c := range req.Characters {
+		if c.Code != "" && (c.Name != "" || c.Note != "" || c.SpeechStyle != "") {
+			n += len(c.Code) + len(c.Name) + len(c.Note) + len(c.SpeechStyle)
+			items++
+		}
+	}
+	for _, t := range req.Glossary {
+		n += len(t.Term) + len(t.Translation) + len(t.Note)
+		items++
+	}
+	if n == 0 {
+		return 0
+	}
+	return n/3 + items*6
+}
+
 // ---------- prompt ----------
 
 func fileSystemPrompt(req FileRequest) string {

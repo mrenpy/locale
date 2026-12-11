@@ -157,12 +157,14 @@ func TestTranslateFile(t *testing.T) {
 	a.db.SaveCharacters(1, []db.Character{{Code: "m", Name: "Мэри"}})
 	a.db.SaveGlossary(1, "russian", []db.Term{{Term: "class", Translation: "занятия"}, {Term: "Mary"}})
 
-	// the form: files that have something to translate, the one being looked at chosen
+	// each file with something to translate has its own form under "⋯"; a
+	// file with nothing left says so instead
 	page := a.get("/Game/russian?file=script.rpy")
 	for _, want := range []string{
 		`action="/Game/russian/translate"`,
-		`<option value="script.rpy" selected>script.rpy — без перевода: 2</option>`,
-		`<option value="ending.rpy" >ending.rpy — без перевода: 1</option>`,
+		`<input type="hidden" name="file" value="script.rpy">`,
+		`<input type="hidden" name="file" value="ending.rpy">`,
+		"без перевода: 2", "без перевода: 1",
 		"openai-compatible at 127.0.0.1",
 	} {
 		if !strings.Contains(page, want) {

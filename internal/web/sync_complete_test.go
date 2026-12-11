@@ -36,7 +36,7 @@ func (a *app) syncSet(c *http.Client, complete bool, files map[string]string) (i
 func TestSyncWithTheWholeGame(t *testing.T) {
 	a := newApp(t, nil)
 	a.upload(a.client, "/Game/import", map[string]string{"ending.rpy": endingTL})
-	if page := a.get("/Game"); !strings.Contains(page, `name="complete"`) || !strings.Contains(page, "Это вся игра") {
+	if page := a.get("/Game/settings"); !strings.Contains(page, `name="complete"`) || !strings.Contains(page, "Это вся игра") {
 		t.Fatalf("the sync form has no box for a complete set")
 	}
 	obsolete := func() int {

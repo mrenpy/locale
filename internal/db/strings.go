@@ -111,7 +111,7 @@ const StatusObsolete = "obsolete"
 // Filter selects strings of a project for one language.
 type Filter struct {
 	Lang   string
-	Status string // "" | untranslated | translated | approved | errors | warnings | machine | obsolete
+	Status string // "" | untranslated | translated | approved | errors | warnings | machine | review | obsolete
 	Q      string
 	File   string // "" = all files
 }
@@ -143,6 +143,9 @@ func (f Filter) from(projectID int64) (string, []any) {
 		q += ` AND t.text != '' AND t.qa = 1 AND t.status != 'approved'` // see IssueCounts
 	case StatusMachine:
 		q += ` AND t.text != '' AND t.machine = 1`
+	case StatusReview:
+		q += ` AND EXISTS (SELECT 1 FROM review_findings rf WHERE rf.string_id = s.id AND rf.project_id = ? AND rf.language = ? AND rf.state IN ('open','suggested','outdated'))`
+		args = append(args, projectID, lang)
 	}
 	if f.Q != "" {
 		q += ` AND (instr(ulower(s.source_text), ?) > 0 OR instr(ulower(COALESCE(t.text,'')), ?) > 0 OR s.renpy_id = ?)`

@@ -154,7 +154,7 @@ func TestTranslatorImportsTranslationsOnly(t *testing.T) {
 	}
 
 	// the page says so
-	if _, _, page := a.fetch(bob, "GET", "/Game", nil); !strings.Contains(page, "новые строки и языки добавляет админ") || strings.Contains(page, "файлы перевода идут в строки") {
+	if _, _, page := a.fetch(bob, "GET", "/Game/settings", nil); !strings.Contains(page, "новые строки и языки добавляет админ") || strings.Contains(page, "файлы перевода идут в строки") {
 		t.Errorf("the import form does not tell a translator what is taken")
 	}
 

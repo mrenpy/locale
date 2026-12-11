@@ -24,6 +24,7 @@ var reservedSlugs = map[string]bool{
 var ReservedLanguages = map[string]bool{
 	"context": true, "import": true, "sync": true, "languages": true, "members": true,
 	"export": true, "replace": true, "files": true, "delete": true, "attachments": true,
+	"settings": true,
 }
 
 var translit = map[rune]string{

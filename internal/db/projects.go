@@ -55,9 +55,10 @@ func (d *DB) SetProjectNotes(id int64, notes string) error {
 
 // Character says who stands behind a speaker code such as `m` or `e`.
 type Character struct {
-	Code string // the Ren'Py character variable, as written before the text
-	Name string // who that is, in the translators' words
-	Note string // anything that helps: gender, manner of speech, «ты»/«вы»…
+	Code        string // the Ren'Py character variable, as written before the text
+	Name        string // who that is, in the translators' words
+	Note        string // anything that helps: gender, role, «ты»/«вы»…
+	SpeechStyle string // how the character talks: register, tone, verbal quirks
 }
 
 // SpeakerCode returns the character of a say statement: the first word of
@@ -73,7 +74,7 @@ func SpeakerCode(speaker string) string {
 
 // Characters returns what is known about the project's characters by code.
 func (d *DB) Characters(projectID int64) (map[string]Character, error) {
-	rows, err := d.read.Query(`SELECT code, name, note FROM characters WHERE project_id = ?`, projectID)
+	rows, err := d.read.Query(`SELECT code, name, note, speech_style FROM characters WHERE project_id = ?`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +82,7 @@ func (d *DB) Characters(projectID int64) (map[string]Character, error) {
 	out := map[string]Character{}
 	for rows.Next() {
 		var c Character
-		if err := rows.Scan(&c.Code, &c.Name, &c.Note); err != nil {
+		if err := rows.Scan(&c.Code, &c.Name, &c.Note, &c.SpeechStyle); err != nil {
 			return nil, err
 		}
 		out[c.Code] = c
@@ -89,7 +90,7 @@ func (d *DB) Characters(projectID int64) (map[string]Character, error) {
 	return out, rows.Err()
 }
 
-// SaveCharacters stores names and notes; an entry with neither is removed.
+// SaveCharacters stores names, notes and speech styles; an entry with none is removed.
 func (d *DB) SaveCharacters(projectID int64, chars []Character) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -100,12 +101,12 @@ func (d *DB) SaveCharacters(projectID int64, chars []Character) error {
 		if c.Code == "" {
 			continue
 		}
-		if c.Name == "" && c.Note == "" {
+		if c.Name == "" && c.Note == "" && c.SpeechStyle == "" {
 			_, err = tx.Exec(`DELETE FROM characters WHERE project_id = ? AND code = ?`, projectID, c.Code)
 		} else {
-			_, err = tx.Exec(`INSERT INTO characters(project_id, code, name, note) VALUES(?,?,?,?)
-				ON CONFLICT(project_id, code) DO UPDATE SET name = excluded.name, note = excluded.note`,
-				projectID, c.Code, c.Name, c.Note)
+			_, err = tx.Exec(`INSERT INTO characters(project_id, code, name, note, speech_style) VALUES(?,?,?,?,?)
+				ON CONFLICT(project_id, code) DO UPDATE SET name = excluded.name, note = excluded.note, speech_style = excluded.speech_style`,
+				projectID, c.Code, c.Name, c.Note, c.SpeechStyle)
 		}
 		if err != nil {
 			return err

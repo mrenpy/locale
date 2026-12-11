@@ -56,7 +56,7 @@ func TestSecurityHeaders(t *testing.T) {
 		}
 	}
 	// the pages run no inline script, which the policy would block
-	for _, page := range []string{a.get("/Game/russian/2"), a.get("/admin/server")} {
+	for _, page := range []string{a.get("/Game/russian/2"), a.get("/admin/server"), a.get("/Game/settings")} {
 		tags := regexp.MustCompile(`<script[^>]*>`).FindAllString(page, -1)
 		if len(tags) == 0 {
 			t.Fatalf("a page with no scripts at all:\n%s", page)

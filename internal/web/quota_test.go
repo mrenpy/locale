@@ -31,6 +31,14 @@ func (m *standIn) TranslateLines(ctx context.Context, req llm.FileRequest) (*llm
 	return nil, fmt.Errorf("not here")
 }
 
+func (m *standIn) ReviewA(ctx context.Context, req llm.ReviewARequest) (*llm.ReviewAResult, error) {
+	return nil, fmt.Errorf("not here")
+}
+
+func (m *standIn) ReviewB(ctx context.Context, req llm.ReviewBRequest) (*llm.ReviewBResult, error) {
+	return nil, fmt.Errorf("not here")
+}
+
 func (m *standIn) Describe() string { return "stand-in" }
 
 // A translator gets as many suggestions a day as the admin set on the Server

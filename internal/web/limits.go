@@ -179,13 +179,22 @@ func (s *Server) Close() {
 		}
 	})
 	s.jobsMu.Lock()
-	var running []*fileJob
-	for _, job := range s.jobs {
-		running = append(running, job)
+	var runningFiles []*fileJob
+	for _, job := range s.fileJobs {
+		runningFiles = append(runningFiles, job)
+	}
+	var runningRuns []*runJob
+	for _, job := range s.runJobs {
+		runningRuns = append(runningRuns, job)
 	}
 	s.jobsMu.Unlock()
-	for _, job := range running {
+	for _, job := range runningFiles {
 		job.cancel()
+	}
+	for _, job := range runningRuns {
+		if job.cancel != nil {
+			job.cancel()
+		}
 	}
 	done := make(chan struct{})
 	go func() { s.bg.Wait(); close(done) }()

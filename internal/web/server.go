@@ -109,13 +109,17 @@ type Server struct {
 	codeLogins *throttle
 	setup      *setupSecrets
 
-	// runs of the model over whole files, see translate.go
-	jobsMu        sync.Mutex
-	jobs          map[jobKey]*fileJob
-	batchLines    int
-	contextTokens int
-	jobPause      time.Duration
-	jobWaits      []time.Duration
+	// runs of the model: fileJobs for single-file translation (translate.go),
+	// runJobs for persistent project/review runs (runs.go)
+	jobsMu            sync.Mutex
+	fileJobs          map[jobKey]*fileJob
+	runJobs           map[jobKey]*runJob
+	batchLines        int
+	contextTokens     int
+	reviewABatchLines int
+	reviewBBatchLines int
+	jobPause          time.Duration
+	jobWaits          []time.Duration
 }
 
 // New builds the server. suggester may be nil: the editor then has no
@@ -181,14 +185,19 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 		suggestWait:  suggestSlotWait,
 		backupDir:    filepath.Join(dataDir, "backups"),
 		hashSlots:    make(chan struct{}, hashSlotCount()), hashWait: hashWait,
-		healthWait:  healthWait,
-		stop:        make(chan struct{}),
-		stopCtx:     stopCtx,
-		stopCancel:  stopCancel,
-		crossOrigin: http.NewCrossOriginProtection(),
-		jobs:        map[jobKey]*fileJob{},
-		batchLines:  fileBatchLines, contextTokens: fileContextTokens,
-		jobPause: filePause, jobWaits: fileWaits,
+		healthWait:        healthWait,
+		stop:              make(chan struct{}),
+		stopCtx:           stopCtx,
+		stopCancel:        stopCancel,
+		crossOrigin:       http.NewCrossOriginProtection(),
+		fileJobs:          map[jobKey]*fileJob{},
+		runJobs:           map[jobKey]*runJob{},
+		batchLines:        fileBatchLines,
+		contextTokens:     fileContextTokens,
+		reviewABatchLines: reviewABatchLinesDef,
+		reviewBBatchLines: reviewBBatchLinesDef,
+		jobPause:          filePause,
+		jobWaits:          fileWaits,
 	}
 	s.crossOrigin.SetDenyHandler(http.HandlerFunc(s.crossSiteDenied))
 	// failed logins: an address may fail 20 times, an IPv6 /48 200, an
@@ -210,6 +219,11 @@ func New(database *db.DB, dataDir string, suggester llm.Suggester) (*Server, err
 	s.codeLogins = newThrottle(5, 30*time.Second, 15*time.Minute, 24*time.Hour)
 	if s.deviceKey, err = loadDeviceKey(database); err != nil {
 		return nil, fmt.Errorf("device key: %w", err)
+	}
+	if n, err := database.MarkOrphanedRuns(); err != nil {
+		return nil, fmt.Errorf("orphaned runs: %w", err)
+	} else if n > 0 {
+		log.Printf("llm runs: paused %d interrupted run(s) from previous start", n)
 	}
 	return s, nil
 }
@@ -476,6 +490,8 @@ func statusLabel(status string) string {
 		return "с замечаниями"
 	case db.StatusMachine:
 		return "от модели"
+	case db.StatusReview:
+		return "Проверка"
 	}
 	return status
 }

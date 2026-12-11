@@ -79,6 +79,11 @@ type fileJob struct {
 	left    int    // still to be asked for
 	note    string // what the run is waiting for, or why it stopped
 	endedAt time.Time
+
+	// optional hooks used when runFileJob runs inside a project-wide run
+	// (nil for single-file runs, leaving their behavior unchanged)
+	onBatch func(written, skipped, lastSeq int)
+	onNote  func(note string)
 }
 
 // SetFileTranslation changes how a file is given to the model: lines per
@@ -99,7 +104,7 @@ func (s *Server) fileJobFor(project int64, lang string) *fileJob {
 	s.jobsMu.Lock()
 	defer s.jobsMu.Unlock()
 	key := jobKey{project, lang}
-	job := s.jobs[key]
+	job := s.fileJobs[key]
 	if job == nil {
 		return nil
 	}
@@ -107,7 +112,7 @@ func (s *Server) fileJobFor(project int64, lang string) *fileJob {
 	stale := job.state != jobRunning && time.Since(job.endedAt) > fileJobKept
 	job.mu.Unlock()
 	if stale {
-		delete(s.jobs, key)
+		delete(s.fileJobs, key)
 		return nil
 	}
 	return job
@@ -119,10 +124,10 @@ func (s *Server) fileJobFor(project int64, lang string) *fileJob {
 func (s *Server) stopFileJobs(project int64, file string) {
 	s.jobsMu.Lock()
 	var stopped []*fileJob
-	for key, job := range s.jobs {
+	for key, job := range s.fileJobs {
 		if key.project == project && (file == "" || job.file == file) {
 			stopped = append(stopped, job)
-			delete(s.jobs, key)
+			delete(s.fileJobs, key)
 		}
 	}
 	s.jobsMu.Unlock()
@@ -180,7 +185,7 @@ func (s *Server) newFileRun(p *db.Project, lang, file string) (*fileRun, error) 
 	}
 	chars, _ := s.db.Characters(p.ID)
 	for _, c := range chars {
-		run.base.Characters = append(run.base.Characters, llm.Character{Code: c.Code, Name: c.Name, Note: c.Note})
+		run.base.Characters = append(run.base.Characters, llm.Character{Code: c.Code, Name: c.Name, Note: c.Note, SpeechStyle: c.SpeechStyle})
 	}
 	glossary, _ := s.db.Glossary(p.ID, lang)
 	for _, t := range glossary {
@@ -212,6 +217,17 @@ func batchCost(b []llm.Translated) int {
 func (r *fileRun) request(batch, budget int) llm.FileRequest {
 	req := r.base
 	req.Batch = r.pending[:min(batch, len(r.pending))]
+
+	// Reserve room for the variable project context in fileSystemPrompt (team
+	// rules, game notes, characters, glossary) so large projects do not trigger
+	// KindTooLong even on small files.
+	if sysCost := llm.EvalPromptTokens(r.base); sysCost > 0 {
+		if budget > sysCost {
+			budget -= sysCost
+		} else {
+			budget = 1
+		}
+	}
 
 	whole := 0
 	for _, l := range r.lines {
@@ -387,6 +403,9 @@ func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
 		job.mu.Lock()
 		job.note = note
 		job.mu.Unlock()
+		if job.onNote != nil {
+			job.onNote(note)
+		}
 	}
 
 	batch, budget := s.batchLines, s.contextTokens
@@ -453,11 +472,15 @@ func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
 					batch = (len(req.Batch) + 1) / 2
 					continue
 				}
+				dropped := req.Batch[0]
 				run.pending = run.pending[1:]
 				job.mu.Lock()
 				job.skipped++
 				job.left = len(run.pending)
 				job.mu.Unlock()
+				if job.onBatch != nil {
+					job.onBatch(0, 1, run.pos[dropped]+1)
+				}
 				continue
 			default:
 				finish(jobFailed, fileProblem(err))
@@ -486,6 +509,15 @@ func (s *Server) runFileJob(ctx context.Context, job *fileJob, run *fileRun) {
 		job.skipped += skipped
 		job.left = len(run.pending)
 		job.mu.Unlock()
+		if job.onBatch != nil {
+			lastSeq := 0
+			for _, n := range req.Batch {
+				if pos := run.pos[n] + 1; pos > lastSeq {
+					lastSeq = pos
+				}
+			}
+			job.onBatch(written, skipped, lastSeq)
+		}
 		if gone == len(save) {
 			finish(jobFailed, "Строки этого файла удалены из проекта.")
 			return
@@ -597,6 +629,10 @@ func (s *Server) fileTranslateStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.runJobActive(p.ID, lang) {
+		refuse("Для этого языка уже идёт перевод проекта целиком. Дождитесь конца или остановите его.")
+		return
+	}
 	run, err := s.newFileRun(p, lang, file)
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
@@ -623,7 +659,7 @@ func (s *Server) fileTranslateStart(w http.ResponseWriter, r *http.Request) {
 		state: jobRunning, total: len(run.pending), left: len(run.pending),
 	}
 	s.jobsMu.Lock()
-	if old := s.jobs[jobKey{p.ID, lang}]; old != nil {
+	if old := s.fileJobs[jobKey{p.ID, lang}]; old != nil {
 		old.mu.Lock()
 		running := old.state == jobRunning
 		old.mu.Unlock()
@@ -634,7 +670,18 @@ func (s *Server) fileTranslateStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.jobs[jobKey{p.ID, lang}] = job
+	if rj := s.runJobs[jobKey{p.ID, lang}]; rj != nil {
+		rj.mu.Lock()
+		running := rj.status == db.RunStatusRunning
+		rj.mu.Unlock()
+		if running {
+			s.jobsMu.Unlock()
+			cancel()
+			refuse("Для этого языка уже идёт перевод проекта целиком.")
+			return
+		}
+	}
+	s.fileJobs[jobKey{p.ID, lang}] = job
 	s.jobsMu.Unlock()
 	log.Printf("translate %s (%s): started by %s, %d lines", file, lang, u.Username, job.total)
 	s.background("translate "+file, func() { s.runFileJob(ctx, job, run) })
@@ -698,8 +745,8 @@ func (s *Server) fileTranslateStop(w http.ResponseWriter, r *http.Request) {
 			back = projectURL(p.Slug, db.Filter{Lang: lang, File: job.file}, 1)
 		} else {
 			s.jobsMu.Lock()
-			if s.jobs[jobKey{p.ID, lang}] == job {
-				delete(s.jobs, jobKey{p.ID, lang})
+			if s.fileJobs[jobKey{p.ID, lang}] == job {
+				delete(s.fileJobs, jobKey{p.ID, lang})
 			}
 			s.jobsMu.Unlock()
 		}

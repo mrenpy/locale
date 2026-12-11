@@ -71,7 +71,8 @@ func TestProjectAddresses(t *testing.T) {
 	if !strings.Contains(page, `href="/Game/russian/2?status=untranslated"`) || strings.Contains(page, "/projects/") {
 		t.Errorf("filtered list: links lost the filter, or old addresses are left")
 	}
-	if !strings.Contains(page, `href="/Game/russian/export?format=zip"`) || !strings.Contains(page, `href="/Game/context?lang=russian"`) {
+	if !strings.Contains(page, `href="/Game/russian/export?format=zip"`) || !strings.Contains(page, `href="/Game/settings?lang=russian"`) ||
+		!strings.Contains(a.get("/Game/settings?lang=russian"), `href="/Game/context?lang=russian"`) {
 		t.Errorf("the project's tools are not linked at their new addresses")
 	}
 

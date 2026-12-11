@@ -47,23 +47,37 @@ func TestDeleteFile(t *testing.T) {
 	backups := filepath.Join(a.dataDir, "backups")
 	a.upload(a.client, "/Game/import", map[string]string{"ending.rpy": endingTL})
 
-	// the form lists the project's files with their sizes, the one being looked at chosen
+	// each file of the list has its own form under "⋯", with the warning of
+	// the copy made first; the settings page lists every file with its size
 	page := a.get("/Game/russian?file=ending.rpy")
 	for _, want := range []string{
 		`action="/Game/files/delete"`,
-		`<option value="script.rpy" >script.rpy — 3 строки</option>`,
-		`<option value="ending.rpy" selected>ending.rpy — 2 строки</option>`,
+		`<input type="hidden" name="file" value="ending.rpy">`,
+		`<input type="hidden" name="file" value="script.rpy">`,
 		"Перед удалением делается копия базы",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("project page lacks %s", want)
 		}
 	}
+	page = a.get("/Game/settings")
+	for _, want := range []string{
+		`action="/Game/files/delete"`,
+		`<option value="script.rpy">script.rpy — 3 строки</option>`,
+		`<option value="ending.rpy">ending.rpy — 2 строки</option>`,
+		"Перед удалением делается копия базы",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("settings page lacks %s", want)
+		}
+	}
 
-	// translators neither see the form nor can post it
+	// translators neither see the forms nor can post them
 	bob := a.translator()
-	if _, _, page := a.fetch(bob, "GET", "/Game/russian", nil); strings.Contains(page, "files/delete") || strings.Contains(page, `action="/Game/delete"`) {
-		t.Errorf("a translator is shown the delete forms")
+	for _, path := range []string{"/Game/russian", "/Game/settings"} {
+		if _, _, page := a.fetch(bob, "GET", path, nil); strings.Contains(page, "files/delete") || strings.Contains(page, `action="/Game/delete"`) {
+			t.Errorf("a translator is shown the delete forms on %s", path)
+		}
 	}
 	if code, _, _ := a.fetch(bob, "POST", "/Game/files/delete", url.Values{"file": {"ending.rpy"}}); code != http.StatusForbidden {
 		t.Errorf("a translator deleting a file: HTTP %d", code)
@@ -147,7 +161,10 @@ func TestDeleteNeedsACopy(t *testing.T) {
 
 	// with copies switched off the forms say there is no way back, and delete
 	a.srv.backupKeep = 0
-	if page := a.get("/Game"); !strings.Contains(page, "вернуть удалённое будет нельзя") || !strings.Contains(page, "вернуть проект будет нельзя") {
+	if page := a.get("/Game"); !strings.Contains(page, "вернуть удалённое будет нельзя") {
+		t.Errorf("the file menus do not warn that copies are off")
+	}
+	if page := a.get("/Game/settings"); !strings.Contains(page, "вернуть удалённое будет нельзя") || !strings.Contains(page, "вернуть проект будет нельзя") {
 		t.Errorf("the forms do not warn that copies are off")
 	}
 	msg := flashOf(a.post("/Game/files/delete", url.Values{"file": {"script.rpy"}}))
@@ -163,8 +180,8 @@ func TestDeleteProject(t *testing.T) {
 	a.post("/new", url.Values{"name": {"Other Game"}})
 	a.upload(a.client, "/Other_Game/import", map[string]string{"script.rpy": sampleTL})
 
-	if page := a.get("/Game"); !strings.Contains(page, `action="/Game/delete"`) || !strings.Contains(page, `placeholder="Game"`) {
-		t.Errorf("project page lacks the delete form")
+	if page := a.get("/Game/settings"); !strings.Contains(page, `action="/Game/delete"`) || !strings.Contains(page, `placeholder="Game"`) {
+		t.Errorf("settings page lacks the delete form")
 	}
 
 	// a translator cannot, whatever he types
@@ -178,10 +195,10 @@ func TestDeleteProject(t *testing.T) {
 	}
 	for _, typed := range []string{"", "Gam", "Other Game", "Game!"} {
 		code, to, _ := a.fetch(a.client, "POST", "/Game/delete", url.Values{"name": {typed}})
-		if code != http.StatusSeeOther || to != "/Game" {
+		if code != http.StatusSeeOther || to != "/Game/settings" {
 			t.Errorf("typed %q: HTTP %d to %q", typed, code, to)
 		}
-		if msg := flashOf(a.get("/Game")); !strings.Contains(msg, "Проект не удалён") || !strings.Contains(msg, "Game") {
+		if msg := flashOf(a.get("/Game/settings")); !strings.Contains(msg, "Проект не удалён") || !strings.Contains(msg, "Game") {
 			t.Errorf("typed %q: %q", typed, msg)
 		}
 	}

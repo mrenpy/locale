@@ -45,11 +45,12 @@ func describe(chars map[string]db.Character, speaker string) who {
 // characters. A character's description is as much for the model as for
 // people — who she is, how she talks, whom she calls what — and takes room.
 const (
-	maxGameNotes     = 4000
-	maxCharacterName = 80
-	maxCharacterNote = 2000
-	maxModelRules    = 4000
-	tooltipNoteLen   = 200
+	maxGameNotes            = 4000
+	maxCharacterName        = 80
+	maxCharacterNote        = 2000
+	maxCharacterSpeechStyle = 200
+	maxModelRules           = 4000
+	tooltipNoteLen          = 200
 )
 
 // modelRules is what the team asks of a model in every project (the server
@@ -110,18 +111,19 @@ func (s *Server) contextPage(w http.ResponseWriter, r *http.Request) {
 		terms = append(terms, db.Term{})
 	}
 	s.page(w, r, "context", map[string]any{
-		"Title":      "Контекст · " + p.Name,
-		"Section":    "projects",
-		"Project":    p,
-		"Speakers":   speakers,
-		"Lang":       lang,
-		"LangTabs":   langTabs,
-		"Terms":      terms,
-		"BackURL":    projectURL(p.Slug, db.Filter{Lang: lang}, 1),
-		"ContextURL": contextURL(p.Slug, lang),
-		"NotesMax":   maxGameNotes,
-		"NameMax":    maxCharacterName,
-		"NoteMax":    maxCharacterNote,
+		"Title":          "Контекст · " + p.Name,
+		"Section":        "projects",
+		"Project":        p,
+		"Speakers":       speakers,
+		"Lang":           lang,
+		"LangTabs":       langTabs,
+		"Terms":          terms,
+		"BackURL":        projectURL(p.Slug, db.Filter{Lang: lang}, 1),
+		"ContextURL":     contextURL(p.Slug, lang),
+		"NotesMax":       maxGameNotes,
+		"NameMax":        maxCharacterName,
+		"NoteMax":        maxCharacterNote,
+		"SpeechStyleMax": maxCharacterSpeechStyle,
 	})
 }
 
@@ -137,7 +139,8 @@ func (s *Server) contextSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	codes, names, notes := r.PostForm["code"], r.PostForm["name"], r.PostForm["note"]
-	if len(names) != len(codes) || len(notes) != len(codes) {
+	styles := r.PostForm["speech_style"]
+	if len(names) != len(codes) || len(notes) != len(codes) || (len(styles) != 0 && len(styles) != len(codes)) {
 		s.fail(w, r, http.StatusBadRequest, "Форма повреждена.")
 		return
 	}
@@ -146,7 +149,16 @@ func (s *Server) contextSave(w http.ResponseWriter, r *http.Request) {
 		if code == "" || len(code) > 100 {
 			continue
 		}
-		chars = append(chars, db.Character{Code: code, Name: clip(names[i], maxCharacterName), Note: clip(cleanText(notes[i]), maxCharacterNote)})
+		style := ""
+		if i < len(styles) {
+			style = clip(cleanText(styles[i]), maxCharacterSpeechStyle)
+		}
+		chars = append(chars, db.Character{
+			Code:        code,
+			Name:        clip(names[i], maxCharacterName),
+			Note:        clip(cleanText(notes[i]), maxCharacterNote),
+			SpeechStyle: style,
+		})
 	}
 	about := strings.ReplaceAll(r.PostFormValue("about"), "\r\n", "\n")
 	if err := s.db.SetProjectNotes(p.ID, clip(about, maxGameNotes)); err != nil {

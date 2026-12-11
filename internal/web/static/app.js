@@ -413,6 +413,50 @@
     }
   });
 
+  // Highlight word-level differences inside review finding diff blocks using
+  // DOM nodes only (never innerHTML). Falls back cleanly to two plain blocks
+  // without JS or on very long lines.
+  $$('[data-diff]').forEach(function (box) {
+    var curEl = $('.diff-cur', box), sugEl = $('.diff-sug', box);
+    if (!curEl || !sugEl) return;
+    var a = (curEl.textContent || '').split(/(\s+)/);
+    var b = (sugEl.textContent || '').split(/(\s+)/);
+    if (a.length * b.length > 40000) return;
+    var m = a.length, n = b.length, dp = new Array(m + 1);
+    for (var i = 0; i <= m; i++) {
+      dp[i] = new Uint16Array(n + 1);
+    }
+    for (i = m - 1; i >= 0; i--) {
+      for (var j = n - 1; j >= 0; j--) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    var oldFrag = document.createDocumentFragment(), newFrag = document.createDocumentFragment();
+    var appendMark = function (frag, cls, s) {
+      if (!s) return;
+      var mark = document.createElement('mark');
+      mark.className = cls;
+      mark.textContent = s;
+      frag.appendChild(mark);
+    };
+    i = 0; var j = 0;
+    while (i < m && j < n) {
+      if (a[i] === b[j]) {
+        oldFrag.appendChild(document.createTextNode(a[i]));
+        newFrag.appendChild(document.createTextNode(b[j]));
+        i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        appendMark(oldFrag, 'old', a[i++]);
+      } else {
+        appendMark(newFrag, 'new', b[j++]);
+      }
+    }
+    while (i < m) appendMark(oldFrag, 'old', a[i++]);
+    while (j < n) appendMark(newFrag, 'new', b[j++]);
+    curEl.textContent = ''; curEl.appendChild(oldFrag);
+    sugEl.textContent = ''; sugEl.appendChild(newFrag);
+  });
+
   // do not lose typed text by accident
   form.addEventListener('submit', function () { submitting = true; });
   window.addEventListener('beforeunload', function (e) {

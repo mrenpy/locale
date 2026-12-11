@@ -98,6 +98,30 @@ func TestFilePrompt(t *testing.T) {
 	}
 }
 
+func TestEvalPromptTokens(t *testing.T) {
+	if n := EvalPromptTokens(FileRequest{Lang: "russian", File: "script.rpy"}); n != 0 {
+		t.Errorf("bare FileRequest: got %d, want 0", n)
+	}
+	small := EvalPromptTokens(sampleFile)
+	if small <= 0 || small > 500 {
+		t.Errorf("small sampleFile system prompt estimate: %d", small)
+	}
+	big := sampleFile
+	big.Rules = strings.Repeat("Правило стиля. ", 400)
+	big.GameNotes = strings.Repeat("Заметка об игре. ", 400)
+	for i := 0; i < 40; i++ {
+		big.Characters = append(big.Characters, Character{
+			Code:        "c" + string(rune('a'+i%26)),
+			Name:        "Персонаж",
+			Note:        strings.Repeat("Описание. ", 20),
+			SpeechStyle: "резко и на «ты»",
+		})
+	}
+	if large := EvalPromptTokens(big); large < 5000 {
+		t.Errorf("large project system prompt estimate too small: %d", large)
+	}
+}
+
 func TestParseLines(t *testing.T) {
 	both := []Translated{{N: 2, Text: "Эй…"}, {N: 7, Text: "На {b}Луг{/b}"}}
 	for name, c := range map[string]struct {
