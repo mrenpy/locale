@@ -9,6 +9,11 @@
 
 ## [Не выпущено]
 
+## [0.3.3] — 2026-12-13
+
+Вкладка «Дубликаты» для поиска повторяющихся оригиналов в проекте и
+предупреждение со списком всех совпадений прямо в редакторе строк.
+
 ### Добавлено
 
 - **Вкладка «Дубликаты» (`?status=duplicates`):** на странице проекта
@@ -460,7 +465,8 @@
   для модели.
 - Резервные копии базы раз в сутки и перед массовыми изменениями.
 
-[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.2...HEAD
+[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/mrenpy/locale/releases/tag/v0.3.3
 [0.3.2]: https://github.com/mrenpy/locale/releases/tag/v0.3.2
 [0.3.1]: https://github.com/mrenpy/locale/releases/tag/v0.3.1
 [0.3.0]: https://github.com/mrenpy/locale/releases/tag/v0.3.0
