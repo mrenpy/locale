@@ -512,6 +512,15 @@ button.file-action.danger:hover { background: var(--danger-bg); }
 .dot.st-errors { background: var(--danger); }
 .dot.st-warnings { background: var(--untr-solid); }
 .dot.st-review { background: var(--accent); }
+.dot.st-duplicates { background: var(--untr-solid); }
+.duplicate-warning {
+  margin-bottom: 14px; padding: 12px 16px;
+  border-left: 4px solid var(--untr-solid);
+  background: var(--untr-bg);
+}
+.duplicate-warning-title { margin: 0 0 6px; font-size: 13px; font-weight: 700; color: var(--untr); }
+.duplicate-warning ul { margin: 0; padding-left: 18px; font-size: 13px; max-height: 180px; overflow-y: auto; display: grid; gap: 3px; }
+.duplicate-warning .none { color: var(--text-3); font-style: italic; }
 .badge.review-cat { margin-left: 6px; background: var(--accent-soft); color: var(--accent); cursor: help; }
 .finding { margin-top: 20px; border-left: 3px solid var(--accent); }
 .finding-outdated { border-left-color: var(--untr-solid); }

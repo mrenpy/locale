@@ -492,6 +492,8 @@ func statusLabel(status string) string {
 		return "от модели"
 	case db.StatusReview:
 		return "Проверка"
+	case db.StatusDuplicates:
+		return "Дубликаты"
 	}
 	return status
 }

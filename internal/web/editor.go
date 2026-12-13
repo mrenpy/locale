@@ -119,6 +119,20 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// other live strings in this project with the exact same source text,
+	// so the translator can spot and align divergent translations
+	type dupRow struct {
+		db.StringRow
+		URL string
+	}
+	var duplicates []dupRow
+	if occ, err := s.db.DuplicateOccurrences(p.ID, f.Lang, row.SourceText, row.ID); err == nil && len(occ) > 0 {
+		duplicates = make([]dupRow, len(occ))
+		for i, sr := range occ {
+			duplicates[i] = dupRow{sr, stringURL(p.Slug, sr.Num, db.Filter{Lang: f.Lang})}
+		}
+	}
+
 	langTabs := make([]link, len(langs))
 	for i, l := range langs {
 		lf := f
@@ -213,6 +227,7 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		"SaveURL":          withQuery(stringPath(p.Slug, f.Lang, row.Num, "save"), filterValues(f)),
 		"Before":           wrap(before),
 		"After":            wrap(after),
+		"Duplicates":       duplicates,
 		"Suggestions":      suggestions,
 		"Earlier":          earlier,
 		"Glossary":         s.glossaryFor(p.ID, f.Lang, row.SourceText),

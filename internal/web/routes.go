@@ -313,7 +313,7 @@ func filterFrom(lang string, q url.Values, langs []string) db.Filter {
 		f.Lang = langs[0]
 	}
 	switch f.Status {
-	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings, db.StatusMachine, db.StatusReview:
+	case "untranslated", "translated", "approved", db.StatusObsolete, db.StatusErrors, db.StatusWarnings, db.StatusMachine, db.StatusReview, db.StatusDuplicates:
 	default:
 		f.Status = ""
 	}
