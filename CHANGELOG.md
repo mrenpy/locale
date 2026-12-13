@@ -9,6 +9,11 @@
 
 ## [Не выпущено]
 
+## [0.3.4] — 2026-12-13
+
+Вкладка «Дубликаты» и предупреждение в редакторе теперь показывают только
+реальные расхождения перевода для одинакового оригинала.
+
 ### Изменено
 
 - **Вкладка «Дубликаты» показывает только расхождения перевода:** одинаково
@@ -475,7 +480,8 @@
   для модели.
 - Резервные копии базы раз в сутки и перед массовыми изменениями.
 
-[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.3...HEAD
+[Не выпущено]: https://github.com/mrenpy/locale/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/mrenpy/locale/releases/tag/v0.3.4
 [0.3.3]: https://github.com/mrenpy/locale/releases/tag/v0.3.3
 [0.3.2]: https://github.com/mrenpy/locale/releases/tag/v0.3.2
 [0.3.1]: https://github.com/mrenpy/locale/releases/tag/v0.3.1
