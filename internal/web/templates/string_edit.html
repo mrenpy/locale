@@ -27,8 +27,8 @@
 <div class="layout">
   <div>
     {{if .Duplicates}}
-    <section class="card duplicate-warning" aria-label="Дубликаты оригинала">
-      <p class="duplicate-warning-title">⚠️ Этот оригинальный текст встречается в проекте ещё {{plural (len .Duplicates) "раз" "раза" "раз"}}.</p>
+    <section class="card duplicate-warning" aria-label="Расхождения перевода дубликатов">
+      <p class="duplicate-warning-title">⚠️ Этот оригинальный текст встречается с другим переводом ещё {{plural (len .Duplicates) "раз" "раза" "раз"}}.</p>
       <ul>
         {{range .Duplicates}}
         <li><a href="{{.URL}}" target="_blank" rel="noopener">{{if .RefFile}}{{.RefFile}}{{if .RefLine}}:{{.RefLine}}{{end}}{{else}}№ {{.Num}}{{end}}</a> — <span class="muted">{{if .Text}}{{.Text}}{{else}}<i class="none">нет перевода</i>{{end}}</span></li>

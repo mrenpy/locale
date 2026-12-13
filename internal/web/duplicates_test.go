@@ -11,79 +11,97 @@ import (
 func TestDuplicatesTabAndEditorWarning(t *testing.T) {
 	a := newApp(t, nil)
 
-	// sampleTL has 3 unique lines: the "Дубликаты" tab must stay hidden.
+	// Import three "Yes" strings: initially all translated identically as "Да".
+	const sameTL = `# game/chapter2.rpy:10
+translate russian ch2_yes_1:
+
+    # "Yes"
+    "Да"
+
+# game/chapter2.rpy:20
+translate russian ch2_yes_2:
+
+    # "Yes"
+    "Да"
+
+# game/chapter3.rpy:30
+translate russian ch3_yes_3:
+
+    # "Yes"
+    "Да"
+`
+	a.upload(a.client, "/Game/import", map[string]string{"chapter2.rpy": sameTL})
+
+	// Identical translations ("Да", "Да", "Да") must NOT trigger the tab or warning.
 	page := a.get("/Game/russian")
 	if strings.Contains(page, "status=duplicates") {
-		t.Fatalf("duplicates tab should not appear when project has no duplicate sources")
+		t.Fatalf("duplicates tab should stay hidden when all duplicates have the same translation")
+	}
+	allRows, _, err := a.db.ListStrings(1, db.Filter{Lang: "russian"}, 1, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]db.StringRow{}
+	for _, r := range allRows {
+		byID[r.RenpyID] = r
+	}
+	y1, y2, y3 := byID["ch2_yes_1"], byID["ch2_yes_2"], byID["ch3_yes_3"]
+	if strings.Contains(a.get(fmt.Sprintf("/Game/russian/%d", y1.Num)), "duplicate-warning") {
+		t.Errorf("editor should not show duplicate-warning when all translations match")
 	}
 
-	// Import a second file repeating "Silence." (which is string 3 in sampleTL)
-	// plus another unique line.
-	const extraTL = `# game/chapter2.rpy:42
-translate russian ch2_silence:
+	// Diverge ch3_yes_3 to "Ага": now all three "Yes" strings appear under "Дубликаты".
+	if err := a.db.SetTranslation(y3.ID, "russian", "Ага", "translated", 1, db.SourceEdit); err != nil {
+		t.Fatal(err)
+	}
 
-    # "Silence."
-    "Тишина."
-
-# game/chapter2.rpy:50
-translate russian ch2_unique:
-
-    # "Another unique line."
-    "Другая уникальная."
-`
-	a.upload(a.client, "/Game/import", map[string]string{"chapter2.rpy": extraTL})
-
-	// The project page now shows the "Дубликаты" tab with count 2.
 	page = a.get("/Game/russian")
 	if !strings.Contains(page, `href="/Game/russian?status=duplicates"`) {
-		t.Fatalf("project page missing duplicates tab link")
+		t.Fatalf("project page missing duplicates tab link after divergence")
 	}
-	if !strings.Contains(page, `Дубликаты <span class="n">2</span>`) {
-		t.Errorf("duplicates tab missing expected count 2")
+	if !strings.Contains(page, `Дубликаты <span class="n">3</span>`) {
+		t.Errorf("duplicates tab missing expected count 3")
 	}
 
-	// Filtering by status=duplicates lists only the 2 "Silence." strings.
+	// Filtering by status=duplicates lists only the divergent "Yes" strings.
 	dupPage := a.get("/Game/russian?status=duplicates")
-	if !strings.Contains(dupPage, "Silence.") {
-		t.Errorf("duplicates filter missing repeated source text")
+	if !strings.Contains(dupPage, "Yes") {
+		t.Errorf("duplicates filter missing divergent source text")
 	}
-	if strings.Contains(dupPage, "Another unique line.") || strings.Contains(dupPage, "Hi there! How was class?") {
-		t.Errorf("duplicates filter leaked unique strings")
-	}
-
-	rows, _, err := a.db.ListStrings(1, db.Filter{Lang: "russian", Status: db.StatusDuplicates}, 1, 50)
-	if err != nil || len(rows) != 2 {
-		t.Fatalf("ListStrings duplicates: len=%d err=%v", len(rows), err)
-	}
-	// Open the untranslated occurrence (script.rpy:14) in the editor: it must warn
-	// about the duplicate at chapter2.rpy:42 with its translation "Тишина." and target="_blank".
-	var scriptRow, ch2Row db.StringRow
-	for _, r := range rows {
-		if r.RefFile == "script.rpy" {
-			scriptRow = r
-		} else {
-			ch2Row = r
-		}
-	}
-	ed := a.get(fmt.Sprintf("/Game/russian/%d", scriptRow.Num))
-	wantLink := fmt.Sprintf(`href="/Game/russian/%d" target="_blank"`, ch2Row.Num)
-	for _, want := range []string{"duplicate-warning", "ещё 1 раз", wantLink, "chapter2.rpy:42", "Тишина."} {
-		if !strings.Contains(ed, want) {
-			t.Errorf("editor for duplicate string missing %q", want)
-		}
+	if strings.Contains(dupPage, "Hi there! How was class?") {
+		t.Errorf("duplicates filter leaked unique string")
 	}
 
-	// Open the translated occurrence (chapter2.rpy:42): it must show script.rpy:14 as "нет перевода".
-	ed2 := a.get(fmt.Sprintf("/Game/russian/%d", ch2Row.Num))
-	for _, want := range []string{"duplicate-warning", "script.rpy:14", "нет перевода"} {
-		if !strings.Contains(ed2, want) {
-			t.Errorf("editor for second duplicate missing %q", want)
+	// Editor for ch2_yes_1 ("Да"): must show ONLY ch3_yes_3 ("Ага"), hiding ch2_yes_2 ("Да").
+	ed1 := a.get(fmt.Sprintf("/Game/russian/%d", y1.Num))
+	wantLink3 := fmt.Sprintf(`href="/Game/russian/%d" target="_blank"`, y3.Num)
+	for _, want := range []string{"duplicate-warning", "ещё 1 раз", wantLink3, "chapter3.rpy:30", "Ага"} {
+		if !strings.Contains(ed1, want) {
+			t.Errorf("editor for y1 ('Да') missing %q", want)
+		}
+	}
+	if strings.Contains(ed1, fmt.Sprintf(`href="/Game/russian/%d" target="_blank"`, y2.Num)) {
+		t.Errorf("editor for y1 ('Да') should not list y2 which also has 'Да'")
+	}
+
+	// Editor for ch3_yes_3 ("Ага"): must show BOTH ch2_yes_1 and ch2_yes_2 ("Да").
+	ed3 := a.get(fmt.Sprintf("/Game/russian/%d", y3.Num))
+	for _, want := range []string{
+		"duplicate-warning", "ещё 2 раза",
+		fmt.Sprintf(`href="/Game/russian/%d" target="_blank"`, y1.Num),
+		fmt.Sprintf(`href="/Game/russian/%d" target="_blank"`, y2.Num),
+		"chapter2.rpy:10", "chapter2.rpy:20", "Да",
+	} {
+		if !strings.Contains(ed3, want) {
+			t.Errorf("editor for y3 ('Ага') missing %q", want)
 		}
 	}
 
-	// Opening a unique string (Num=1) must NOT show duplicate-warning.
-	edUnique := a.get("/Game/russian/1")
-	if strings.Contains(edUnique, "duplicate-warning") {
-		t.Errorf("unique string editor should not render duplicate-warning")
+	// Unify ch3_yes_3 back to "Да": tab and warnings vanish again.
+	if err := a.db.SetTranslation(y3.ID, "russian", "Да", "translated", 1, db.SourceEdit); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(a.get("/Game/russian"), "status=duplicates") {
+		t.Errorf("duplicates tab should disappear once translations are unified")
 	}
 }

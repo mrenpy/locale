@@ -119,14 +119,14 @@ func (s *Server) stringEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// other live strings in this project with the exact same source text,
-	// so the translator can spot and align divergent translations
+	// other live strings in this project with the exact same source text whose
+	// translation differs from this string's current text
 	type dupRow struct {
 		db.StringRow
 		URL string
 	}
 	var duplicates []dupRow
-	if occ, err := s.db.DuplicateOccurrences(p.ID, f.Lang, row.SourceText, row.ID); err == nil && len(occ) > 0 {
+	if occ, err := s.db.DuplicateOccurrences(p.ID, f.Lang, row.SourceText, row.ID, tr.Text); err == nil && len(occ) > 0 {
 		duplicates = make([]dupRow, len(occ))
 		for i, sr := range occ {
 			duplicates[i] = dupRow{sr, stringURL(p.Slug, sr.Num, db.Filter{Lang: f.Lang})}

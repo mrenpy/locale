@@ -286,8 +286,8 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	if reviewCount > 0 || f.Status == db.StatusReview {
 		statusTabs = append(statusTabs, link{Label: "Проверка", Value: db.StatusReview, Count: reviewCount})
 	}
-	// strings whose source text appears more than once in the project
-	if dups, _ := s.db.DuplicateCount(p.ID, f.File); dups > 0 || f.Status == db.StatusDuplicates {
+	// strings whose source text has more than one distinct translation in this language
+	if dups, _ := s.db.DuplicateCount(p.ID, f.Lang, f.File); dups > 0 || f.Status == db.StatusDuplicates {
 		statusTabs = append(statusTabs, link{Label: "Дубликаты", Value: db.StatusDuplicates, Count: dups})
 	}
 	// strings the game no longer has

@@ -109,7 +109,7 @@ func splitRef(ref string) (file string, line, rank int) {
 const StatusObsolete = "obsolete"
 
 // StatusDuplicates is the Filter.Status that lists live strings whose source
-// text appears more than once in the same project.
+// text has more than one distinct translation in the current language.
 const StatusDuplicates = "duplicates"
 
 // Filter selects strings of a project for one language.
@@ -129,8 +129,8 @@ func (f Filter) from(projectID int64) (string, []any) {
 	q := ` FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?`
 	args := []any{lang}
 	if f.Status == StatusDuplicates {
-		q += ` JOIN (SELECT source_text FROM strings WHERE project_id = ? AND obsolete = 0 AND source_text != '' GROUP BY source_text HAVING COUNT(*) > 1) AS dup ON s.source_text = dup.source_text`
-		args = append(args, projectID)
+		q += ` JOIN (SELECT s2.source_text FROM strings s2 LEFT JOIN translations t2 ON t2.string_id = s2.id AND t2.language = ? WHERE s2.project_id = ? AND s2.obsolete = 0 AND s2.source_text != '' GROUP BY s2.source_text HAVING COUNT(DISTINCT COALESCE(t2.text, '')) > 1) AS dup ON s.source_text = dup.source_text`
+		args = append(args, lang, projectID)
 	}
 	q += ` WHERE s.project_id = ?`
 	args = append(args, projectID)
@@ -310,14 +310,21 @@ func (d *DB) TranslationForRead(stringID int64, lang string) (*Translation, erro
 }
 
 // DuplicateCount returns how many live strings in project (or in one source
-// file when file != "") share their source_text with at least one other live
-// string in the same project, matching Filter{Status: StatusDuplicates, File: file}.
-func (d *DB) DuplicateCount(projectID int64, file string) (int, error) {
+// file when file != "") share their source_text with other live strings whose
+// translation into lang differs, matching Filter{Lang: lang, Status: StatusDuplicates, File: file}.
+func (d *DB) DuplicateCount(projectID int64, lang, file string) (int, error) {
+	if lang == "" {
+		lang = "\x00"
+	}
 	q := `SELECT COUNT(*) FROM strings s
-		JOIN (SELECT source_text FROM strings WHERE project_id = ? AND obsolete = 0 AND source_text != '' GROUP BY source_text HAVING COUNT(*) > 1) AS dup
+		JOIN (SELECT s2.source_text FROM strings s2
+			LEFT JOIN translations t2 ON t2.string_id = s2.id AND t2.language = ?
+			WHERE s2.project_id = ? AND s2.obsolete = 0 AND s2.source_text != ''
+			GROUP BY s2.source_text
+			HAVING COUNT(DISTINCT COALESCE(t2.text, '')) > 1) AS dup
 		  ON s.source_text = dup.source_text
 		WHERE s.project_id = ? AND s.obsolete = 0`
-	args := []any{projectID, projectID}
+	args := []any{lang, projectID, projectID}
 	if file != "" {
 		q += ` AND s.ref_file = ?`
 		args = append(args, file)
@@ -328,9 +335,9 @@ func (d *DB) DuplicateCount(projectID int64, file string) (int, error) {
 }
 
 // DuplicateOccurrences returns the other non-obsolete strings in project with
-// the exact same sourceText, excluding excludeStringID, with their
-// translations into lang, in script order.
-func (d *DB) DuplicateOccurrences(projectID int64, lang, sourceText string, excludeStringID int64) ([]StringRow, error) {
+// the exact same sourceText whose translation into lang differs from
+// currentText, excluding excludeStringID, in script order.
+func (d *DB) DuplicateOccurrences(projectID int64, lang, sourceText string, excludeStringID int64, currentText string) ([]StringRow, error) {
 	if sourceText == "" {
 		return nil, nil
 	}
@@ -340,8 +347,9 @@ func (d *DB) DuplicateOccurrences(projectID int64, lang, sourceText string, excl
 	return d.stringRows(`SELECT `+stringCols+`, `+transCols+`
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text = ? AND s.id != ?
+		  AND COALESCE(t.text, '') != ?
 		ORDER BY `+stringOrder,
-		lang, projectID, sourceText, excludeStringID)
+		lang, projectID, sourceText, excludeStringID, currentText)
 }
 
 // Suggestion is an existing translation of the same source text.
