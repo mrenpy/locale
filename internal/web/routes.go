@@ -173,6 +173,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			lang, h = seg[1], pick(nil, s.approveMany)
 		case seg[2] == "clear":
 			lang, h = seg[1], pick(nil, s.clearMany)
+		case seg[2] == "merge-duplicates":
+			lang, h = seg[1], pick(nil, s.mergeDuplicates)
 		default:
 			lang, num, h = seg[1], seg[2], pick(s.stringEdit, nil)
 		}

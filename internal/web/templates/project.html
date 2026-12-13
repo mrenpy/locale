@@ -363,11 +363,31 @@
   </div>
   {{else if eq .F.Status "duplicates"}}
   <div class="list-note">
-    <span>Строки с одинаковым оригиналом и разным переводом в этом проекте. Откройте любую, чтобы увидеть расхождения и привести перевод к одному виду.</span>
+    <span>Группы строк с одинаковым оригиналом и разным переводом. Нажмите «Оставить этот», чтобы привести все вхождения к одному варианту, или «Оба варианта корректны», если различие нужно по контексту.</span>
   </div>
   {{end}}
 
-  {{if .Rows}}
+  {{if eq .F.Status "duplicates"}}
+  {{if .DupGroups}}
+  {{template "duplicate_groups" .}}
+  <div class="list-foot">
+    <span>{{.First}}–{{.Last}} из {{.Total}} ({{plural .Total "группа" "группы" "групп"}}){{if .Filtered}} · <a href="{{.ClearURL}}">сбросить фильтры</a>{{end}}</span>
+    {{if gt .Pages 1}}
+    <nav class="pager" aria-label="Страницы">
+      {{if gt .Page 1}}<a href="{{.PrevPage}}" rel="prev" aria-label="Предыдущая страница">←</a>{{else}}<span class="off">←</span>{{end}}
+      {{range .PageLinks}}{{if .Gap}}<span>…</span>{{else if .Cur}}<span class="cur">{{.N}}</span>{{else}}<a href="{{.URL}}">{{.N}}</a>{{end}}{{end}}
+      {{if lt .Page .Pages}}<a href="{{.NextPage}}" rel="next" aria-label="Следующая страница">→</a>{{else}}<span class="off">→</span>{{end}}
+    </nav>
+    {{end}}
+  </div>
+  {{else if .Stats.Total}}
+  <div class="empty-state">
+    <h2>Расхождений нет</h2>
+    <p>Все повторяющиеся строки в языке {{.F.Lang}} переведены одинаково.</p>
+    {{if .Filtered}}<a class="btn" href="{{.ClearURL}}">Сбросить фильтры</a>{{end}}
+  </div>
+  {{end}}
+  {{else if .Rows}}
   {{if .Picking}}
   {{/* the boxes of the rows below belong to this form by its id */}}
   <form id="bulk" class="bulk" method="post" action="{{if .CanApprove}}{{.ApproveURL}}{{else}}{{.RemoveURL}}{{end}}">
@@ -422,6 +442,59 @@
     {{if .SettingsURL}}<a class="btn" href="{{.SettingsURL}}#import">Импортировать файлы</a>{{end}}
     {{else}}<p>Строки и языки в проект добавляет админ. Когда они появятся, здесь можно будет переводить и импортировать готовые переводы.</p>{{end}}
   </div>
+  {{end}}
+</div>
+{{end}}
+
+{{/* duplicate translation groups for quick one-click merging */}}
+{{define "duplicate_groups"}}
+<div class="dup-groups">
+  {{range .DupGroups}}
+  {{$g := .}}
+  <article class="card duplicate-card" id="{{.Anchor}}">
+    <div class="dup-head">
+      <div>
+        <span class="dup-label">Оригинал</span>
+        <div class="dup-src">{{hl .SourceText}}</div>
+      </div>
+      <form method="post" action="{{$.MergeURL}}">
+        <input type="hidden" name="action" value="ignore">
+        <input type="hidden" name="source_text" value="{{.SourceText}}">
+        {{if .NextAnchor}}<input type="hidden" name="anchor" value="{{.NextAnchor}}">{{end}}
+        <button class="btn small ghost" title="Скрыть эту группу из «Дубликатов», если разный перевод нужен по контексту">Оба варианта корректны</button>
+      </form>
+    </div>
+    <div class="dup-variants"{{if .CanDiff}} data-diff{{end}}>
+      {{range .Variants}}
+      <div class="dup-variant">
+        <div class="dup-variant-head">
+          <span class="dup-variant-label">{{.Label}}</span>
+          <span class="dup-variant-count">встречается {{plural .Count "раз" "раза" "раз"}}</span>
+        </div>
+        <div class="dup-text{{if .DiffClass}} {{.DiffClass}}{{end}}">{{if .Text}}{{.Text}}{{else}}<i class="none">нет перевода</i>{{end}}</div>
+        <div class="dup-refs">
+          {{range $i, $r := .Refs}}{{if $i}}, {{end}}<a href="{{$r.URL}}" target="_blank" rel="noopener">{{$r.Label}}</a>{{end}}{{if .ExtraRefs}} <span class="faint">+ ещё {{.ExtraRefs}}</span>{{end}}
+        </div>
+        {{if .Text}}
+        <form method="post" action="{{$.MergeURL}}">
+          <input type="hidden" name="action" value="merge">
+          <input type="hidden" name="source_text" value="{{$g.SourceText}}">
+          <input type="hidden" name="winning_text" value="{{.Text}}">
+          {{if $g.NextAnchor}}<input type="hidden" name="anchor" value="{{$g.NextAnchor}}">{{end}}
+          <button class="btn small primary">Оставить этот</button>
+        </form>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+    <form method="post" action="{{$.MergeURL}}" class="dup-custom">
+      <input type="hidden" name="action" value="merge">
+      <input type="hidden" name="source_text" value="{{.SourceText}}">
+      {{if .NextAnchor}}<input type="hidden" name="anchor" value="{{.NextAnchor}}">{{end}}
+      <input class="input" type="text" name="winning_text" placeholder="Свой вариант перевода…" aria-label="Свой вариант перевода">
+      <button class="btn small">Применить свой вариант</button>
+    </form>
+  </article>
   {{end}}
 </div>
 {{end}}

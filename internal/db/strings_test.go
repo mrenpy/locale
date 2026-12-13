@@ -161,3 +161,108 @@ func TestDuplicateOccurrences(t *testing.T) {
 		t.Errorf("DuplicateOccurrences after unification = (%d, %v), want (0, nil)", len(occ), err)
 	}
 }
+
+func TestListDuplicateGroupsMergeAndIgnore(t *testing.T) {
+	d := open(t)
+	uid, _ := d.CreateUser("ann", "hash", "admin")
+	pid, _ := d.CreateProject("Game")
+	_ = d.EnsureLanguage(pid, "russian", "russian")
+
+	_, err := d.ImportEntries(pid, []rpy.Entry{
+		// Group 1 ("Yes"): 2x "Да", 1x "Ага"
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "y1", Source: "Yes", SourceRef: "game/a.rpy:10", Target: "Да", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "y2", Source: "Yes", SourceRef: "game/a.rpy:20", Target: "Ага", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "y3", Source: "Yes", SourceRef: "game/b.rpy:30", Target: "Да", HasTarget: true},
+		// Group 2 ("Right"): 1x "Верно", 1x "Направо"
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "r1", Source: "Right", SourceRef: "game/b.rpy:40", Target: "Верно", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "r2", Source: "Right", SourceRef: "game/c.rpy:50", Target: "Направо", HasTarget: true},
+		// Non-divergent group ("Same"): 2x "Одинаково" (must not appear)
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "s1", Source: "Same", SourceRef: "game/a.rpy:60", Target: "Одинаково", HasTarget: true},
+		{Kind: rpy.KindDialog, Lang: "russian", RenpyID: "s2", Source: "Same", SourceRef: "game/b.rpy:60", Target: "Одинаково", HasTarget: true},
+	}, false, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := d.DuplicateGroupCount(pid, "russian", ""); err != nil || n != 2 {
+		t.Fatalf("DuplicateGroupCount(all) = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := d.DuplicateGroupCount(pid, "russian", "c.rpy"); err != nil || n != 1 {
+		t.Fatalf("DuplicateGroupCount(c.rpy) = (%d, %v), want (1, nil)", n, err)
+	}
+
+	groups, err := d.ListDuplicateGroups(pid, "russian")
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("ListDuplicateGroups: len=%d err=%v", len(groups), err)
+	}
+	if groups[0].SourceText != "Yes" || groups[1].SourceText != "Right" {
+		t.Fatalf("group order = [%q, %q], want [Yes, Right]", groups[0].SourceText, groups[1].SourceText)
+	}
+	// Group "Yes": more frequent variant ("Да", 2) comes before ("Ага", 1).
+	if len(groups[0].Variants) != 2 || groups[0].Variants[0].Text != "Да" || len(groups[0].Variants[0].StringIDs) != 2 {
+		t.Fatalf("Yes variants = %+v, want [Да(2), Ага(1)]", groups[0].Variants)
+	}
+	if groups[0].Variants[0].Refs[0] != "a.rpy:10" || groups[0].Variants[0].Refs[1] != "b.rpy:30" {
+		t.Errorf("Yes[0].Refs = %v, want [a.rpy:10 b.rpy:30]", groups[0].Variants[0].Refs)
+	}
+	if groups[0].Variants[1].Text != "Ага" || len(groups[0].Variants[1].StringIDs) != 1 || groups[0].Variants[1].Refs[0] != "a.rpy:20" {
+		t.Errorf("Yes[1] = %+v, want Ага(1) at a.rpy:20", groups[0].Variants[1])
+	}
+
+	// Pagination: 1 group per page.
+	p1, total, err := d.ListDuplicateGroupsPage(pid, Filter{Lang: "russian"}, 1, 1)
+	if err != nil || total != 2 || len(p1) != 1 || p1[0].SourceText != "Yes" {
+		t.Fatalf("page 1 = (%+v, total=%d, err=%v)", p1, total, err)
+	}
+	p2, total, err := d.ListDuplicateGroupsPage(pid, Filter{Lang: "russian"}, 2, 1)
+	if err != nil || total != 2 || len(p2) != 1 || p2[0].SourceText != "Right" {
+		t.Fatalf("page 2 = (%+v, total=%d, err=%v)", p2, total, err)
+	}
+
+	// Search filter narrows groups by source or translation text.
+	qGroups, qTotal, err := d.ListDuplicateGroupsPage(pid, Filter{Lang: "russian", Q: "направо"}, 1, 50)
+	if err != nil || qTotal != 1 || len(qGroups) != 1 || qGroups[0].SourceText != "Right" {
+		t.Fatalf("search Q='направо' = (%+v, total=%d, err=%v)", qGroups, qTotal, err)
+	}
+
+	// Merge "Yes" -> "Да": only y2 ("Ага") should be updated (1 string).
+	y2ID := groups[0].Variants[1].StringIDs[0]
+	y1ID := groups[0].Variants[0].StringIDs[0]
+	histBefore, _ := d.History(y1ID, "russian", 10)
+	updated, err := d.MergeDuplicates(pid, "russian", "Yes", "Да", uid)
+	if err != nil || updated != 1 {
+		t.Fatalf("MergeDuplicates(Yes -> Да) = (%d, %v), want (1, nil)", updated, err)
+	}
+	trY2, _ := d.TranslationFor(y2ID, "russian")
+	if trY2.Text != "Да" || trY2.Status != "translated" || trY2.Machine {
+		t.Errorf("y2 after merge = %+v", trY2)
+	}
+	histY2, _ := d.History(y2ID, "russian", 5)
+	if len(histY2) == 0 || histY2[0].Text != "Да" || histY2[0].Source != SourceEdit {
+		t.Errorf("y2 history after merge = %+v", histY2)
+	}
+	histY1After, _ := d.History(y1ID, "russian", 10)
+	if len(histY1After) != len(histBefore) {
+		t.Errorf("already matching string y1 history grew from %d to %d", len(histBefore), len(histY1After))
+	}
+
+	// Ignore "Right": disappears from groups, counts, Filter.from, and DuplicateOccurrences.
+	if err := d.IgnoreDuplicate(pid, "Right"); err != nil {
+		t.Fatalf("IgnoreDuplicate: %v", err)
+	}
+	if n, err := d.DuplicateGroupCount(pid, "russian", ""); err != nil || n != 0 {
+		t.Errorf("DuplicateGroupCount after merge+ignore = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := d.DuplicateCount(pid, "russian", ""); err != nil || n != 0 {
+		t.Errorf("DuplicateCount after merge+ignore = (%d, %v), want (0, nil)", n, err)
+	}
+	r1ID := groups[1].Variants[0].StringIDs[0]
+	if occ, err := d.DuplicateOccurrences(pid, "russian", "Right", r1ID, "Верно"); err != nil || len(occ) != 0 {
+		t.Errorf("DuplicateOccurrences on ignored duplicate = (%d, %v), want (0, nil)", len(occ), err)
+	}
+	// Translations of "Right" remain untouched.
+	trR1, _ := d.TranslationFor(r1ID, "russian")
+	if trR1.Text != "Верно" {
+		t.Errorf("ignored duplicate translation altered: %q", trR1.Text)
+	}
+}

@@ -521,6 +521,27 @@ button.file-action.danger:hover { background: var(--danger-bg); }
 .duplicate-warning-title { margin: 0 0 6px; font-size: 13px; font-weight: 700; color: var(--untr); }
 .duplicate-warning ul { margin: 0; padding-left: 18px; font-size: 13px; max-height: 180px; overflow-y: auto; display: grid; gap: 3px; }
 .duplicate-warning .none { color: var(--text-3); font-style: italic; }
+.dup-groups { display: grid; gap: 12px; padding: 14px; }
+.duplicate-card { padding: 14px 16px; display: grid; gap: 12px; scroll-margin-top: 68px; }
+.dup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.dup-head > div { min-width: 0; flex: 1; }
+.dup-label { display: block; font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--text-3); margin-bottom: 3px; }
+.dup-src { font-size: 15px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dup-variants { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 720px) { .dup-variants { grid-template-columns: minmax(0, 1fr); } }
+.dup-variant { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.dup-variant-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.dup-variant-label { font-weight: 700; color: var(--text-2); }
+.dup-variant-count { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.dup-text { font-size: 14.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dup-variant .diff-cur, .dup-variant .diff-sug { padding: 0; border: 0; border-radius: 0; background: none; }
+.dup-variant mark.old { background: var(--untr-bg); color: var(--untr); text-decoration: none; font-weight: 600; }
+.dup-variant mark.new { background: var(--tr-bg); color: var(--tr); font-weight: 600; }
+.dup-text .none { color: var(--text-3); font-style: italic; }
+.dup-refs { font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.dup-variant form { margin-top: auto; }
+.dup-custom { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); }
+.dup-custom .input { flex: 1; min-width: 200px; }
 .badge.review-cat { margin-left: 6px; background: var(--accent-soft); color: var(--accent); cursor: help; }
 .finding { margin-top: 20px; border-left: 3px solid var(--accent); }
 .finding-outdated { border-left-color: var(--untr-solid); }

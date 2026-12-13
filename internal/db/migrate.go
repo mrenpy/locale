@@ -184,6 +184,12 @@ CREATE TABLE IF NOT EXISTS review_findings(
 );
 CREATE INDEX IF NOT EXISTS idx_review_findings_live ON review_findings(project_id, language, state);
 CREATE INDEX IF NOT EXISTS idx_review_findings_string ON review_findings(string_id, language, id DESC);
+CREATE TABLE IF NOT EXISTS ignored_duplicates(
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_text TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(project_id, source_text)
+);
 `); err != nil {
 		return err
 	}

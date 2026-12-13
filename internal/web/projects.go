@@ -162,7 +162,17 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	f := filterFrom(lang, r.URL.Query(), langs)
 	page := atoiDef(r.URL.Query().Get("page"), 1)
 
-	rows, total, err := s.db.ListStrings(p.ID, f, page, perPage)
+	var (
+		rows      []db.StringRow
+		dupGroups []db.DuplicateGroup
+		total     int
+		err       error
+	)
+	if f.Status == db.StatusDuplicates {
+		dupGroups, total, err = s.db.ListDuplicateGroupsPage(p.ID, f, page, perPage)
+	} else {
+		rows, total, err = s.db.ListStrings(p.ID, f, page, perPage)
+	}
 	if err != nil {
 		s.fail(w, r, http.StatusInternalServerError, err.Error())
 		return
@@ -286,8 +296,8 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 	if reviewCount > 0 || f.Status == db.StatusReview {
 		statusTabs = append(statusTabs, link{Label: "Проверка", Value: db.StatusReview, Count: reviewCount})
 	}
-	// strings whose source text has more than one distinct translation in this language
-	if dups, _ := s.db.DuplicateCount(p.ID, f.Lang, f.File); dups > 0 || f.Status == db.StatusDuplicates {
+	// distinct source texts with more than one translation in this language
+	if dups, _ := s.db.DuplicateGroupCount(p.ID, f.Lang, f.File); dups > 0 || f.Status == db.StatusDuplicates {
 		statusTabs = append(statusTabs, link{Label: "Дубликаты", Value: db.StatusDuplicates, Count: dups})
 	}
 	// strings the game no longer has
@@ -360,6 +370,88 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		return withQuery(toolURL(p.Slug, f.Lang, action), v)
 	}
 
+	type dupRefView struct {
+		Label string
+		URL   string
+	}
+	type dupVariantView struct {
+		Label     string
+		Text      string
+		Count     int
+		Refs      []dupRefView
+		ExtraRefs int
+		DiffClass string
+	}
+	type dupGroupView struct {
+		Anchor     string
+		NextAnchor string
+		SourceText string
+		CanDiff    bool
+		Variants   []dupVariantView
+	}
+	var dupList []dupGroupView
+	if len(dupGroups) > 0 {
+		variantLetters := []string{"А", "Б", "В", "Г", "Д"}
+		const maxShownRefs = 4
+		dupList = make([]dupGroupView, len(dupGroups))
+		for i, g := range dupGroups {
+			canDiff := len(g.Variants) >= 2 && g.Variants[0].Text != "" && g.Variants[1].Text != ""
+			vs := make([]dupVariantView, len(g.Variants))
+			for j, v := range g.Variants {
+				label := fmt.Sprintf("Вариант %d", j+1)
+				if j < len(variantLetters) {
+					label = "Вариант " + variantLetters[j]
+				}
+				shown := len(v.Refs)
+				extra := 0
+				if shown > maxShownRefs {
+					extra = shown - maxShownRefs
+					shown = maxShownRefs
+				}
+				refs := make([]dupRefView, shown)
+				for k := 0; k < shown; k++ {
+					refs[k] = dupRefView{
+						Label: v.Refs[k],
+						URL:   stringURL(p.Slug, v.Nums[k], db.Filter{Lang: f.Lang}),
+					}
+				}
+				diffClass := ""
+				if canDiff {
+					if j == 0 {
+						diffClass = "diff-cur"
+					} else if j == 1 {
+						diffClass = "diff-sug"
+					}
+				}
+				vs[j] = dupVariantView{
+					Label:     label,
+					Text:      v.Text,
+					Count:     len(v.StringIDs),
+					Refs:      refs,
+					ExtraRefs: extra,
+					DiffClass: diffClass,
+				}
+			}
+			dupList[i] = dupGroupView{
+				Anchor:     duplicateAnchor(g.SourceText),
+				SourceText: g.SourceText,
+				CanDiff:    canDiff,
+				Variants:   vs,
+			}
+		}
+		for i := range dupList {
+			if i+1 < len(dupList) {
+				dupList[i].NextAnchor = dupList[i+1].Anchor
+			} else if i > 0 {
+				dupList[i].NextAnchor = dupList[i-1].Anchor
+			}
+		}
+	}
+	shownCount := len(rows)
+	if f.Status == db.StatusDuplicates {
+		shownCount = len(dupGroups)
+	}
+
 	data := map[string]any{
 		"Title":       p.Name,
 		"Section":     "projects",
@@ -370,9 +462,11 @@ func (s *Server) projectPage(w http.ResponseWriter, r *http.Request) {
 		"ClearURL":    projectURL(p.Slug, db.Filter{Lang: f.Lang}, 1),
 		"ListURL":     projectURL(p.Slug, db.Filter{Lang: f.Lang}, 1), // where the search form sends its filters
 		"Rows":        list,
+		"DupGroups":   dupList,
+		"MergeURL":    bulkURL("merge-duplicates"),
 		"Total":       total,
 		"First":       (page-1)*perPage + 1,
-		"Last":        (page-1)*perPage + len(rows),
+		"Last":        (page-1)*perPage + shownCount,
 		"Page":        page,
 		"Pages":       pages,
 		"PageLinks":   pageLinks(page, pages, func(n int) string { return projectURL(p.Slug, f, n) }),

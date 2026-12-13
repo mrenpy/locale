@@ -3,11 +3,14 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -617,4 +620,80 @@ func (s *Server) stringObsolete(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, "toast", "Строка возвращена в работу")
 	}
 	http.Redirect(w, r, stringURL(p.Slug, row.Num, f), http.StatusSeeOther)
+}
+
+var reGroupAnchor = regexp.MustCompile(`^group-[0-9a-f]{12}$`)
+
+// duplicateAnchor returns a deterministic HTML element id for a duplicate group
+// card so the page can scroll back to the next group after a merge or ignore.
+func duplicateAnchor(sourceText string) string {
+	sum := sha256.Sum256([]byte(sourceText))
+	return "group-" + hex.EncodeToString(sum[:6])
+}
+
+// mergeDuplicates handles POST /{project}/{lang}/merge-duplicates from the
+// Duplicates tab: action=merge unifies every live occurrence of source_text in
+// lang to winning_text; action=ignore marks source_text as an intentional
+// contextual divergence.
+func (s *Server) mergeDuplicates(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.project(w, r, false)
+	if !ok {
+		return
+	}
+	lang, langs, ok := s.language(w, r, p)
+	if !ok {
+		return
+	}
+	f := filterFrom(lang, r.URL.Query(), langs)
+	f.Status = db.StatusDuplicates
+	page := atoiDef(r.URL.Query().Get("page"), 1)
+	back := projectURL(p.Slug, f, page)
+	if anchor := r.FormValue("anchor"); reGroupAnchor.MatchString(anchor) {
+		back += "#" + anchor
+	}
+
+	sourceText := cleanText(r.FormValue("source_text"))
+	if sourceText == "" {
+		s.setFlash(w, "err", "Не указан исходный текст для объединения.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+
+	switch r.FormValue("action") {
+	case "merge":
+		winningText := cleanText(r.FormValue("winning_text"))
+		if strings.TrimSpace(winningText) == "" {
+			s.setFlash(w, "err", "Введите непустой вариант перевода.")
+			http.Redirect(w, r, back, http.StatusSeeOther)
+			return
+		}
+		if len(winningText) > maxTranslation {
+			s.setFlash(w, "err", fmt.Sprintf("Перевод длиннее %d КБ — применить нельзя.", maxTranslation>>10))
+			http.Redirect(w, r, back, http.StatusSeeOther)
+			return
+		}
+		u := s.currentUser(r)
+		updated, err := s.db.MergeDuplicates(p.ID, lang, sourceText, winningText, u.ID)
+		if err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.audit(r, "strings merged", "project=%s lang=%s strings=%d", p.Slug, lang, updated)
+		if updated > 0 {
+			s.setFlash(w, "toast", fmt.Sprintf("Объединено: %s", plural(updated, "строка", "строки", "строк")))
+		} else {
+			s.setFlash(w, "toast", "Изменений нет")
+		}
+		http.Redirect(w, r, back, http.StatusSeeOther)
+	case "ignore":
+		if err := s.db.IgnoreDuplicate(p.ID, sourceText); err != nil {
+			s.fail(w, r, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.audit(r, "duplicate ignored", "project=%s lang=%s", p.Slug, lang)
+		s.setFlash(w, "toast", "Помечено как корректное расхождение")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+	default:
+		s.fail(w, r, http.StatusBadRequest, "Неизвестное действие.")
+	}
 }

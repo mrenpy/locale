@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,7 +130,7 @@ func (f Filter) from(projectID int64) (string, []any) {
 	q := ` FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?`
 	args := []any{lang}
 	if f.Status == StatusDuplicates {
-		q += ` JOIN (SELECT s2.source_text FROM strings s2 LEFT JOIN translations t2 ON t2.string_id = s2.id AND t2.language = ? WHERE s2.project_id = ? AND s2.obsolete = 0 AND s2.source_text != '' GROUP BY s2.source_text HAVING COUNT(DISTINCT COALESCE(t2.text, '')) > 1) AS dup ON s.source_text = dup.source_text`
+		q += ` JOIN (SELECT s2.source_text FROM strings s2 LEFT JOIN translations t2 ON t2.string_id = s2.id AND t2.language = ? WHERE s2.project_id = ? AND s2.obsolete = 0 AND s2.source_text != '' AND NOT EXISTS (SELECT 1 FROM ignored_duplicates ig WHERE ig.project_id = s2.project_id AND ig.source_text = s2.source_text) GROUP BY s2.source_text HAVING COUNT(DISTINCT COALESCE(t2.text, '')) > 1) AS dup ON s.source_text = dup.source_text`
 		args = append(args, lang, projectID)
 	}
 	q += ` WHERE s.project_id = ?`
@@ -311,7 +312,8 @@ func (d *DB) TranslationForRead(stringID int64, lang string) (*Translation, erro
 
 // DuplicateCount returns how many live strings in project (or in one source
 // file when file != "") share their source_text with other live strings whose
-// translation into lang differs, matching Filter{Lang: lang, Status: StatusDuplicates, File: file}.
+// translation into lang differs, excluding ignored duplicates, matching
+// Filter{Lang: lang, Status: StatusDuplicates, File: file}.
 func (d *DB) DuplicateCount(projectID int64, lang, file string) (int, error) {
 	if lang == "" {
 		lang = "\x00"
@@ -320,6 +322,7 @@ func (d *DB) DuplicateCount(projectID int64, lang, file string) (int, error) {
 		JOIN (SELECT s2.source_text FROM strings s2
 			LEFT JOIN translations t2 ON t2.string_id = s2.id AND t2.language = ?
 			WHERE s2.project_id = ? AND s2.obsolete = 0 AND s2.source_text != ''
+			  AND NOT EXISTS (SELECT 1 FROM ignored_duplicates ig WHERE ig.project_id = s2.project_id AND ig.source_text = s2.source_text)
 			GROUP BY s2.source_text
 			HAVING COUNT(DISTINCT COALESCE(t2.text, '')) > 1) AS dup
 		  ON s.source_text = dup.source_text
@@ -334,9 +337,282 @@ func (d *DB) DuplicateCount(projectID int64, lang, file string) (int, error) {
 	return n, err
 }
 
+// DuplicateGroupCount returns how many distinct source texts in project have
+// divergent translations into lang (excluding ignored duplicates), optionally
+// narrowed to groups that appear in file.
+func (d *DB) DuplicateGroupCount(projectID int64, lang, file string) (int, error) {
+	if lang == "" {
+		lang = "\x00"
+	}
+	q := `SELECT COUNT(*) FROM (
+		SELECT 1 FROM strings s
+		LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+		WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text != ''
+		  AND NOT EXISTS (SELECT 1 FROM ignored_duplicates ig WHERE ig.project_id = s.project_id AND ig.source_text = s.source_text)
+		GROUP BY s.source_text
+		HAVING COUNT(DISTINCT COALESCE(t.text, '')) > 1`
+	args := []any{lang, projectID}
+	if file != "" {
+		q += ` AND MAX(CASE WHEN s.ref_file = ? THEN 1 ELSE 0 END) = 1`
+		args = append(args, file)
+	}
+	q += `)`
+	var n int
+	err := d.read.QueryRow(q, args...).Scan(&n)
+	return n, err
+}
+
+// DuplicateVariant is one distinct translation of a repeated source text.
+type DuplicateVariant struct {
+	Text      string
+	StringIDs []int64  // IDs of live strings with this translation
+	Nums      []int    // project string numbers matching StringIDs, for editor URLs
+	Refs      []string // RefFile:RefLine (or "№ N" if no source location)
+}
+
+// DuplicateGroup is a source text that has more than one distinct translation
+// in a language, with its occurrences grouped by translation text.
+type DuplicateGroup struct {
+	SourceText string
+	Variants   []DuplicateVariant
+}
+
+// ListDuplicateGroups returns every divergent duplicate group in project for
+// lang, excluding ignored duplicates, ordered by first appearance in script order.
+func (d *DB) ListDuplicateGroups(projectID int64, lang string) ([]DuplicateGroup, error) {
+	groups, _, err := d.ListDuplicateGroupsPage(projectID, Filter{Lang: lang}, 1, 0)
+	return groups, err
+}
+
+// ListDuplicateGroupsPage returns one page of divergent duplicate groups
+// matching f (Lang, File, Q), excluding ignored duplicates, in script order,
+// along with the total number of matching groups. perPage <= 0 returns all.
+func (d *DB) ListDuplicateGroupsPage(projectID int64, f Filter, page, perPage int) ([]DuplicateGroup, int, error) {
+	lang := f.Lang
+	if lang == "" {
+		lang = "\x00"
+	}
+	base := ` FROM strings s
+		LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+		WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text != ''
+		  AND NOT EXISTS (SELECT 1 FROM ignored_duplicates ig WHERE ig.project_id = s.project_id AND ig.source_text = s.source_text)
+		GROUP BY s.source_text
+		HAVING COUNT(DISTINCT COALESCE(t.text, '')) > 1`
+	args := []any{lang, projectID}
+	if f.File != "" {
+		base += ` AND MAX(CASE WHEN s.ref_file = ? THEN 1 ELSE 0 END) = 1`
+		args = append(args, f.File)
+	}
+	if f.Q != "" {
+		needle := strings.ToLower(f.Q)
+		base += ` AND (instr(ulower(s.source_text), ?) > 0 OR MAX(CASE WHEN instr(ulower(COALESCE(t.text, '')), ?) > 0 THEN 1 ELSE 0 END) = 1 OR MAX(CASE WHEN s.renpy_id = ? THEN 1 ELSE 0 END) = 1)`
+		args = append(args, needle, needle, f.Q)
+	}
+
+	var total int
+	if err := d.read.QueryRow(`SELECT COUNT(*) FROM (SELECT 1`+base+`)`, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return nil, 0, nil
+	}
+
+	q := `SELECT s.source_text` + base + ` ORDER BY MIN(s.ref_rank), MIN(s.ref_file), MIN(s.ref_line), MIN(s.id)`
+	pageArgs := append([]any(nil), args...)
+	if perPage > 0 {
+		if page < 1 {
+			page = 1
+		}
+		q += ` LIMIT ? OFFSET ?`
+		pageArgs = append(pageArgs, perPage, (page-1)*perPage)
+	}
+	srows, err := d.read.Query(q, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	var sources []string
+	for srows.Next() {
+		var src string
+		if err := srows.Scan(&src); err != nil {
+			srows.Close()
+			return nil, 0, err
+		}
+		sources = append(sources, src)
+	}
+	srows.Close()
+	if err := srows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(sources) == 0 {
+		return nil, total, nil
+	}
+
+	groups := make([]DuplicateGroup, len(sources))
+	bySource := make(map[string]int, len(sources))
+	varIdx := make([]map[string]int, len(sources))
+	for i, src := range sources {
+		groups[i].SourceText = src
+		bySource[src] = i
+		varIdx[i] = map[string]int{}
+	}
+
+	// Load occurrences in bounded chunks so large projects never hit SQLite's parameter limit.
+	const chunk = 500
+	for start := 0; start < len(sources); start += chunk {
+		end := min(start+chunk, len(sources))
+		batch := sources[start:end]
+		in := `(?` + strings.Repeat(",?", len(batch)-1) + `)`
+		bargs := make([]any, 0, 2+len(batch))
+		bargs = append(bargs, lang, projectID)
+		for _, src := range batch {
+			bargs = append(bargs, src)
+		}
+		rows, err := d.read.Query(`SELECT s.id, s.num, s.source_text, s.ref_file, s.ref_line, COALESCE(t.text, '')
+			FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+			WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text IN `+in+`
+			ORDER BY `+stringOrder, bargs...)
+		if err != nil {
+			return nil, 0, err
+		}
+		for rows.Next() {
+			var id int64
+			var num, refLine int
+			var src, refFile, text string
+			if err := rows.Scan(&id, &num, &src, &refFile, &refLine, &text); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			gi, ok := bySource[src]
+			if !ok {
+				continue
+			}
+			ref := fmt.Sprintf("№ %d", num)
+			if refFile != "" {
+				if refLine > 0 {
+					ref = fmt.Sprintf("%s:%d", refFile, refLine)
+				} else {
+					ref = refFile
+				}
+			}
+			vi, exists := varIdx[gi][text]
+			if !exists {
+				vi = len(groups[gi].Variants)
+				varIdx[gi][text] = vi
+				groups[gi].Variants = append(groups[gi].Variants, DuplicateVariant{Text: text})
+			}
+			v := &groups[gi].Variants[vi]
+			v.StringIDs = append(v.StringIDs, id)
+			v.Nums = append(v.Nums, num)
+			v.Refs = append(v.Refs, ref)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+
+	// Non-empty translations first, then more frequent variants first (stable on script order).
+	for i := range groups {
+		vs := groups[i].Variants
+		sort.SliceStable(vs, func(a, b int) bool {
+			aEmpty, bEmpty := vs[a].Text == "", vs[b].Text == ""
+			if aEmpty != bEmpty {
+				return !aEmpty
+			}
+			return len(vs[a].StringIDs) > len(vs[b].StringIDs)
+		})
+	}
+	return groups, total, nil
+}
+
+// MergeDuplicates updates every live string in project with sourceText whose
+// translation into lang differs from winningText to winningText, recording a
+// fresh QA verdict and history entry (SourceEdit) in one write transaction.
+// Strings that already match winningText are left untouched. Returns the number
+// of updated strings.
+func (d *DB) MergeDuplicates(projectID int64, lang, sourceText, winningText string, userID int64) (int, error) {
+	if sourceText == "" {
+		return 0, nil
+	}
+	status := "translated"
+	if winningText == "" {
+		status = "untranslated"
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	type target struct {
+		id   int64
+		kind string
+	}
+	rows, err := tx.Query(`SELECT s.id, s.kind
+		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
+		WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text = ?
+		  AND COALESCE(t.text, '') != ?`,
+		lang, projectID, sourceText, winningText)
+	if err != nil {
+		return 0, err
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if err := rows.Scan(&t.id, &t.kind); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		targets = append(targets, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+	var user any
+	if userID > 0 {
+		user = userID
+	}
+	for _, t := range targets {
+		if _, err := tx.Exec(`INSERT INTO translations(string_id, language, text, status, qa, updated_by, updated_at)
+			VALUES(?,?,?,?,?,?,datetime('now'))
+			ON CONFLICT(string_id, language) DO UPDATE SET
+				text = excluded.text, status = excluded.status, qa = excluded.qa, machine = 0,
+				updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+			t.id, lang, winningText, status, verdict(t.kind, sourceText, winningText), user); err != nil {
+			return 0, err
+		}
+		if err := addHistory(tx, t.id, lang, winningText, status, userID, SourceEdit); err != nil {
+			return 0, err
+		}
+	}
+	return len(targets), tx.Commit()
+}
+
+// IgnoreDuplicate marks sourceText in project as an intentional duplicate so
+// it no longer appears in the Duplicates tab or editor duplicate warnings.
+func (d *DB) IgnoreDuplicate(projectID int64, sourceText string) error {
+	if sourceText == "" {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO ignored_duplicates(project_id, source_text) VALUES(?, ?)`,
+		projectID, sourceText); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // DuplicateOccurrences returns the other non-obsolete strings in project with
 // the exact same sourceText whose translation into lang differs from
-// currentText, excluding excludeStringID, in script order.
+// currentText, excluding excludeStringID and ignored duplicates, in script order.
 func (d *DB) DuplicateOccurrences(projectID int64, lang, sourceText string, excludeStringID int64, currentText string) ([]StringRow, error) {
 	if sourceText == "" {
 		return nil, nil
@@ -348,6 +624,7 @@ func (d *DB) DuplicateOccurrences(projectID int64, lang, sourceText string, excl
 		FROM strings s LEFT JOIN translations t ON t.string_id = s.id AND t.language = ?
 		WHERE s.project_id = ? AND s.obsolete = 0 AND s.source_text = ? AND s.id != ?
 		  AND COALESCE(t.text, '') != ?
+		  AND NOT EXISTS (SELECT 1 FROM ignored_duplicates ig WHERE ig.project_id = s.project_id AND ig.source_text = s.source_text)
 		ORDER BY `+stringOrder,
 		lang, projectID, sourceText, excludeStringID, currentText)
 }
